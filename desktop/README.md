@@ -40,6 +40,8 @@ API Key 和模型配置保存在 macOS 应用支持目录的 `.env`；会话记�
 
 恢复会话只读取已保存的 Checkpointer 消息。删除单条记录保留会话记忆，删除整个会话会清理关联记录和 Checkpointer 数据。清空运行记录仅作用于历史窗口中选定的范围，保存的会话仍可继续。
 
+整库备份与隔离恢复见根目录 [`README.md`](../README.md)。桌面数据目录是 `~/Library/Application Support/com.fmq.automationagent/data`。从仓库根目录执行 `uv run --frozen python -m runtime.data_backup backup "$HOME/Library/Application Support/com.fmq.automationagent/data" /path/to/new-backup`，再执行 `uv run --frozen python -m runtime.data_backup restore /path/to/new-backup /path/to/new-restored-data`。两个目标目录必须尚不存在。先验证隔离恢复结果；若要替换日用数据，退出 App 并保留原目录，再手动切换。
+
 窗口载入工作台后，聊天页顶部也提供“连接服务 / 重试连接”按钮。它只重新打开 WebSocket，不会自动重发之前的任务；连接中断时任务最终状态可能未确认，需先查看服务端或日志再决定是否手动重发。
 
 ## 项目边界
