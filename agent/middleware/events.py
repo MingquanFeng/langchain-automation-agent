@@ -86,6 +86,13 @@ _REPAIR_BLOCKED_PARTS = frozenset({".github", ".gitlab", "alembic", "deploy", "d
 _INTENTIONAL_FAILURE_MARKERS = ("QA 固定失败：用于验证三轮上限", "intentional failure fixture for repair limit")
 
 
+def _redact(value: object) -> str:
+    """延迟导入运行时脱敏模块，避免中间件装配阶段形成循环依赖。"""
+    from runtime.redaction import redact_sensitive_text
+
+    return redact_sensitive_text(value)
+
+
 def _repair_payload(session: object | None) -> dict[str, str | None]:
     """将已关闭的修复会话附到工具事件，供工作台立即展示终态。"""
     status = getattr(session, "terminal_status", "") if session is not None else ""
@@ -276,7 +283,7 @@ class EventBridgeMiddleware(AgentMiddleware):
             approval_preview = prepare_approval_preview(name, call_id, args, ctx)
         except Exception as exc:
             approval_preview = None
-            preview_error = f"无法生成编辑预览：{type(exc).__name__}: {exc}"
+            preview_error = _redact(f"无法生成编辑预览：{type(exc).__name__}: {exc}")
         else:
             preview_error = approval_preview.error
         event_args = approval_preview.args if approval_preview is not None else {}
@@ -395,7 +402,7 @@ class EventBridgeMiddleware(AgentMiddleware):
                 "type": "tool.error",
                 "name": name,
                 "call_id": call_id,
-                "message": f"{type(exc).__name__}: {exc}",
+                "message": _redact(f"{type(exc).__name__}: {exc}"),
                 **_repair_payload(session),
             })
             # 继续往外抛 —— 中间件不吞异常。
@@ -446,7 +453,7 @@ class EventBridgeMiddleware(AgentMiddleware):
                 "type": "tool.error",
                 "name": name,
                 "call_id": call_id,
-                "message": str(getattr(result, "content", "")),
+                "message": _redact(str(getattr(result, "content", ""))),
                 "duration_ms": duration_ms,
                 "command_result": command_result,
                 **_repair_payload(session),
@@ -459,7 +466,7 @@ class EventBridgeMiddleware(AgentMiddleware):
             "call_id": call_id,
             "ok": True,
             "duration_ms": duration_ms,
-            "result_preview": _preview(result),
+            "result_preview": _redact(_preview(result)),
             "command_result": command_result,
             **_repair_payload(session),
         })

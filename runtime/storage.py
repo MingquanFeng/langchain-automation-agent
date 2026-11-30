@@ -381,7 +381,8 @@ class RuntimeStore:
                 ) VALUES (?, ?, ?, ?, ?, 'running', ?)
                 """,
                 (
-                    run_id, thread_id, task_name, trigger, redact_sensitive_text(instruction),
+                    run_id, thread_id, redact_sensitive_text(task_name), trigger,
+                    redact_sensitive_text(instruction),
                     started_at if started_at is not None else time.time(),
                 ),
             )

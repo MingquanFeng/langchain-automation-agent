@@ -76,6 +76,7 @@ from .events import BaseEvent, RunError, RunStart, RunProgress, THINK_RE
 # RunBusyError / RunManager：run 的生命周期管理。
 from .runs import RunBusyError, RunManager
 from .concurrency import THREAD_RUNS
+from .redaction import install_log_redaction, redact_sensitive_text
 
 # list_jobs / start_scheduler / stop_scheduler：调度器接口。
 from .scheduler import list_jobs, start_scheduler, stop_scheduler
@@ -132,6 +133,7 @@ async def lifespan(app: FastAPI):
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
+    install_log_redaction("uvicorn", "uvicorn.error", "uvicorn.access")
     store = get_runtime_store()
     store.initialize()
     store.mark_interrupted_runs()
@@ -551,7 +553,7 @@ def _serialize_checkpoint_message_list(raw_messages: list) -> list[dict]:
         if not text:
             continue
 
-        item = {"role": role, "content": text}
+        item = {"role": role, "content": redact_sensitive_text(text)}
         if role == "tool" and name:
             item["name"] = str(name)
         messages.append(item)
@@ -865,10 +867,12 @@ async def websocket_events(websocket: WebSocket) -> None:
     if access is not None:
         origin = websocket.headers.get("origin")
         protocols = websocket.scope.get("subprotocols", [])
-        credential = next(
-            (protocol.removeprefix("bearer.") for protocol in protocols if protocol.startswith("bearer.")),
-            "",
-        )
+        bearer_protocols = [
+            protocol.removeprefix("bearer.")
+            for protocol in protocols
+            if protocol.startswith("bearer.")
+        ]
+        credential = bearer_protocols[0] if len(bearer_protocols) == 1 else ""
         if (
             (origin is not None and origin not in DESKTOP_ORIGINS)
             or DESKTOP_WS_PROTOCOL not in protocols

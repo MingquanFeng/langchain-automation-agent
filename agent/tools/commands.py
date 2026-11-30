@@ -346,7 +346,7 @@ def run_command(
         record_result("cancelled", None)
         raise
     except OSError as exc:
-        message = f"无法启动命令：{type(exc).__name__}: {exc}"
+        message = _redact(f"无法启动命令：{type(exc).__name__}: {exc}")
         audit_store.finish_command_execution(
             audit_id, status="failed", exit_code=None, output_summary=message,
         )

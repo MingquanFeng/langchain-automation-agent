@@ -201,27 +201,64 @@ def test_first_terminal_state_wins_over_a_late_terminal_event(tmp_path):
 def test_run_records_redact_credentials_but_keep_diagnostic_context(tmp_path):
     """历史记录不可保存凭据，但仍保留错误类型和可操作的上下文。"""
     store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    argv_secret = "sk-" + "dummy-argv-1234567890ab"
     store.start_run(
         run_id="run-redaction",
         thread_id="thread-redaction",
-        task_name="脱敏测试",
+        task_name="task LLM_API_KEY=sk-dummy-task-1234567890ab",
         trigger="test",
-        instruction="检查 api_key=sk-secret-value 是否可用",
+        instruction='检查 api_key=sk-secret-value 和 {"access_token": "tok-json-secret"} 是否可用',
+    )
+    exec_id = store.start_command_execution(
+        run_id="run-redaction",
+        call_id="call-cmd-redact",
+        category="python_test",
+        argv=f'["pytest", "LLM_API_KEY={argv_secret}"]',
+        cwd="sub",
+        timeout_seconds=60,
+    )
+    store.finish_command_execution(
+        exec_id,
+        status="failed",
+        exit_code=2,
+        output_summary="AssertionError: Authorization: Bearer cmd-bearer-secret https://bob:urlpass@example.test/api",
     )
     store.finish_run(
         "run-redaction",
         status="failed",
         output="Authorization: Bearer token-secret-value",
-        error="ProviderError: password=hunter2 请求失败",
+        error="ProviderError: password=hunter2 sk-standalone-secret-1234567890 请求失败",
     )
 
     row = store.list_runs(limit=1)[0]
-    serialized = "\n".join(str(row[key]) for key in ("instruction", "output", "error"))
-    assert "sk-secret-value" not in serialized
-    assert "token-secret-value" not in serialized
-    assert "hunter2" not in serialized
+    serialized = "\n".join(str(row[key]) for key in ("task_name", "instruction", "output", "error"))
+    for secret in (
+        "sk-dummy-task-1234567890ab",
+        "sk-secret-value",
+        "tok-json-secret",
+        "token-secret-value",
+        "hunter2",
+        "sk-standalone-secret-1234567890",
+    ):
+        assert secret not in serialized
+    assert row["run_id"] == "run-redaction"
+    assert row["status"] == "failed"
     assert "ProviderError" in row["error"]
     assert "[已隐藏]" in serialized
+
+    checks = store.get_run_checks("run-redaction")
+    assert len(checks) == 1
+    check = checks[0]
+    check_text = f"{check['argv']} {check['output_summary']}"
+    for secret in (argv_secret, "cmd-bearer-secret", "urlpass"):
+        assert secret not in check_text
+    assert check["call_id"] == "call-cmd-redact"
+    assert check["category"] == "python_test"
+    assert check["cwd"] == "sub"
+    assert check["status"] == "failed"
+    assert check["exit_code"] == 2
+    assert "AssertionError" in check["output_summary"]
+    assert "[已隐藏]" in check_text
 
 
 def test_database_file_is_private_on_posix(tmp_path):

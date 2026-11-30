@@ -254,6 +254,8 @@ class TimingMiddleware(AgentMiddleware):
             「调用 0 次」会让人误以为模型根本没被调用。
         """
         ctx = _ctx(runtime)
+        from runtime.redaction import redact_sensitive_text
+        task_label = redact_sensitive_text(ctx.task_name)
         messages = state.get("messages", [])
         usage = [
             m.usage_metadata
@@ -263,14 +265,14 @@ class TimingMiddleware(AgentMiddleware):
         if usage:
             total_tokens = sum(u.get("total_tokens", 0) for u in usage)
             print(
-                f"[{ctx.task_name}] 模型调用 {len(usage)} 次，"
+                f"[{task_label}] 模型调用 {len(usage)} 次，"
                 f"累计 token {total_tokens}，消息 {len(messages)} 条"
             )
         else:
             # 有些供应商的流式响应不返回 usage（如 MiniMax），别打印假的 0
             replies = sum(1 for m in messages if isinstance(m, AIMessage))
             print(
-                f"[{ctx.task_name}] 助手消息 {replies} 条，"
+                f"[{task_label}] 助手消息 {replies} 条，"
                 f"token 用量不可用（供应商未返回），消息 {len(messages)} 条"
             )
         return None

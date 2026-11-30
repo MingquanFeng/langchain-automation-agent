@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import logging
+
 # threading：条件变量在工作线程间交接队首，同时接收事件循环送来的决定。
 import threading
 
@@ -30,9 +32,12 @@ from typing import Any, Callable
 
 # 审批超时由 broker 直接通知界面，不必等并行工具执行完才收起卡片。
 from runtime.events import ApprovalExpired, ApprovalRequest, BaseEvent
+from runtime.redaction import redact_sensitive_text, redact_value
 
 # TOOL_RISK_LEVELS：为授权事件附上该工具登记的风险等级。
 from agent.tools.risk import TOOL_RISK_LEVELS
+
+logger = logging.getLogger(__name__)
 
 
 # 用户未作决定时，最多等待一分钟；超时后安全地按拒绝处理。
@@ -123,11 +128,12 @@ class ApprovalBroker:
                 pending.expires_at = deadline
 
             # 事件里包含工具名、参数和风险等级，供用户判断具体操作。
+            safe_args = redact_value(args)
             self.emit(ApprovalRequest(
                 run_id=self.run_id,
                 call_id=call_id,
                 name=name,
-                args=args,
+                args=safe_args,
                 risk_level=TOOL_RISK_LEVELS[name],
             ))
             with self._turn:
@@ -139,15 +145,32 @@ class ApprovalBroker:
                 if pending.approved is not None or self.cancel_event.is_set():
                     if self.cancel_event.is_set():
                         self.outcomes[call_id] = "cancelled"
+                        logger.info(
+                            "审批审计：run_id=%s call_id=%s tool=%s outcome=cancelled",
+                            self.run_id, call_id, redact_sensitive_text(name),
+                        )
                         return False
-                    self.outcomes[call_id] = "approved" if pending.approved is True else "rejected"
+                    outcome = "approved" if pending.approved is True else "rejected"
+                    self.outcomes[call_id] = outcome
+                    logger.info(
+                        "审批审计：run_id=%s call_id=%s tool=%s outcome=%s",
+                        self.run_id, call_id, redact_sensitive_text(name), outcome,
+                    )
                     return pending.approved is True
             self.emit(ApprovalExpired(run_id=self.run_id, call_id=call_id))
             self.outcomes[call_id] = "timed_out"
+            logger.info(
+                "审批审计：run_id=%s call_id=%s tool=%s outcome=timed_out",
+                self.run_id, call_id, redact_sensitive_text(name),
+            )
             return False
         except Exception:
             # 事件未能送达时按拒绝处理，finally 仍会交接到下一项。
             self.outcomes[call_id] = "failed"
+            logger.warning(
+                "审批审计：run_id=%s call_id=%s tool=%s outcome=failed",
+                self.run_id, call_id, redact_sensitive_text(name),
+            )
             return False
         finally:
             with self._turn:

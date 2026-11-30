@@ -34,7 +34,6 @@ from starlette.websockets import WebSocketDisconnect
 
 # 项目内部。
 import runtime.server as server_mod
-from runtime.server import app
 
 
 # ---------- fixtures ----------
@@ -81,7 +80,7 @@ def fake_agent(monkeypatch):
 @pytest.fixture
 def client(fake_agent):
     """一个 TestClient（已注入假模型）。"""
-    with TestClient(app) as c:
+    with TestClient(server_mod.app) as c:
         yield c
 
 
@@ -539,7 +538,7 @@ def test_cancel_during_approval_prevents_write(client, monkeypatch):
 def test_disconnect_during_approval_cleans_pending_request(client, monkeypatch):
     """WebSocket 断开会取消等待中的授权，并清理 run 与 pending 记录。"""
     target = _install_write_agent(monkeypatch)
-    manager = app.state.run_manager
+    manager = server_mod.app.state.run_manager
     try:
         with client.websocket_connect("/ws") as ws:
             ws.send_json({"type": "run.start", "instruction": "写入文件"})
@@ -586,7 +585,7 @@ def desktop_access(monkeypatch, tmp_path):
     monkeypatch.setattr(workspaces_mod, "APP_HOME", app_home)
     # Starlette State 将业务属性保存在内部映射中；上一次 monkeypatch
     # 回收后该动态属性可能不存在，因此允许在这里重新创建。
-    monkeypatch.setattr(app.state, "desktop_access", access, raising=False)
+    monkeypatch.setattr(server_mod.app.state, "desktop_access", access, raising=False)
     return access
 
 
@@ -624,18 +623,218 @@ def test_desktop_http_requires_token_but_allows_health_and_preflight(client, des
 
 
 def test_desktop_websocket_requires_token_and_checks_origin(client, desktop_access):
-    """握手缺凭证、凭证错误或网页来源不符时，均在接收命令前拒绝。"""
+    """握手缺凭证、凭证错误、重复凭证或网页来源不符时，均在接收命令前拒绝。"""
     protocol = server_mod.DESKTOP_WS_PROTOCOL
     credentials = f"bearer.{desktop_access.token}"
     for protocols, origin in (
         ([protocol], "tauri://localhost"),
         ([protocol, "bearer.wrong"], "tauri://localhost"),
+        ([protocol, "bearer.wrong", credentials], "tauri://localhost"),
+        ([protocol, credentials, "bearer.wrong"], "tauri://localhost"),
         ([protocol, credentials], "https://example.test"),
     ):
         with pytest.raises(WebSocketDisconnect) as error:
             with client.websocket_connect("/ws", subprotocols=protocols, headers={"Origin": origin}):
                 pytest.fail("拒绝的握手不应进入 WebSocket 会话")
         assert error.value.code == 1008
+
+
+def test_desktop_credential_rotation_rejects_old_http_and_ws_tokens(client, desktop_access):
+    """服务重启轮换凭证后，旧凭证请求在 HTTP 与 WebSocket 均被拒绝，新凭证可用。"""
+    old_token = desktop_access.token
+    old_readiness = desktop_access.readiness
+    rotated = server_mod.DesktopAccess("c" * 64, "d" * 64)
+    server_mod.app.state.desktop_access = rotated
+
+    health = client.get("/health").json()
+    assert health == {"status": "ok", "scheduler": False, "readiness": rotated.readiness}
+    assert old_readiness != rotated.readiness
+    assert rotated.token not in str(health)
+
+    for headers in (
+        {},
+        {"Authorization": f"Basic {rotated.token}"},
+        {"Authorization": f"Bearer {old_token}"},
+    ):
+        resp = client.get("/runs", headers=headers)
+        assert resp.status_code == 401
+        assert resp.headers["www-authenticate"] == "Bearer"
+        assert resp.headers["cache-control"] == "no-store"
+
+    protocol = server_mod.DESKTOP_WS_PROTOCOL
+    with pytest.raises(WebSocketDisconnect) as error:
+        with client.websocket_connect("/ws", subprotocols=[protocol, f"bearer.{old_token}"], headers={"Origin": "tauri://localhost"}):
+            pytest.fail("旧凭证不应通过 WebSocket 握手")
+    assert error.value.code == 1008
+
+    assert client.get("/runs", headers={"Authorization": f"Bearer {rotated.token}"}).status_code == 200
+    with client.websocket_connect("/ws", subprotocols=[protocol, f"bearer.{rotated.token}"], headers={"Origin": "tauri://localhost"}) as ws:
+        assert ws.accepted_subprotocol == protocol
+
+
+def test_fictitious_credentials_redacted_across_logs_approvals_and_history(client, desktop_access, monkeypatch, tmp_path):
+    """虚构凭据不会进入日志、审批事件和运行历史，同时仍可定位失败操作。"""
+    import io
+    import logging
+    from langchain_core.messages import AIMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from agent.graph import build_agent
+    from fakes import FakeModel
+    from runtime.redaction import RedactingFormatter
+    import runtime.workspaces as workspaces_mod
+
+    dummy_secrets = [
+        "sk-dummy-secret-1234567890abcdef",
+        "tok-dummy-bearer-998877",
+        "dummy-url-pass-4455",
+        "dummy-json-secret-6677",
+    ]
+    project_root = Path(__file__).resolve().parent.parent
+    (workspaces_mod.APP_HOME / "working-directory.txt").write_text(f"{project_root}\n", encoding="utf-8")
+    note_path = Path("tests") / f"_redact_probe_{uuid.uuid4().hex[:8]}.txt"
+    note_abs = (project_root / note_path).resolve()
+
+    log_stream = io.StringIO()
+    log_handler = logging.StreamHandler(log_stream)
+    log_handler.setFormatter(RedactingFormatter(fmt="%(levelname)s %(name)s: %(message)s"))
+    root_logger = logging.getLogger()
+    old_level = root_logger.level
+    root_logger.setLevel(logging.INFO)
+    root_logger.addHandler(log_handler)
+
+    try:
+        # 构造写文件审批 + 失败命令审计：均携带虚构凭据。
+        write_call = AIMessage(
+            content="",
+            tool_calls=[{
+                "name": "write_file",
+                "args": {
+                    "path": str(note_path),
+                    "content": f"LLM_API_KEY={dummy_secrets[0]} password={dummy_secrets[3]}",
+                },
+                "id": "call-write-secret",
+                "type": "tool_call",
+            }],
+        )
+        # 使用白名单内命令取得第二次审批，拒绝后模拟含凭据的模型错误。
+        cmd_call = AIMessage(
+            content="",
+            tool_calls=[{
+                "name": "run_command",
+                "args": {
+                    "argv": ["python3", "-m", "pytest", "--version"],
+                    "cwd": ".",
+                    "timeout_seconds": 30,
+                },
+                "id": "call-cmd-secret",
+                "type": "tool_call",
+            }],
+        )
+
+        class FailingAfterToolModel(FakeModel):
+            def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+                try:
+                    yield from super()._stream(messages, stop=stop, run_manager=run_manager, **kwargs)
+                except RuntimeError as exc:
+                    if "generator raised StopIteration" not in str(exc):
+                        raise
+                    raise RuntimeError(
+                        f"UpstreamError: Authorization: Bearer {dummy_secrets[1]} "
+                        f"https://alice:{dummy_secrets[2]}@api.example.test/v1"
+                    )
+
+        test_agent = build_agent(
+            model=FailingAfterToolModel(messages=iter([write_call, cmd_call])),
+            checkpointer=InMemorySaver(),
+        )
+        monkeypatch.setattr(server_mod, "get_agent", lambda: test_agent)
+
+        protocol = server_mod.DESKTOP_WS_PROTOCOL
+        auth_headers = {
+            "Authorization": f"Bearer {desktop_access.token}",
+            "X-Agent-Workspace": str(project_root),
+        }
+        thread_id = f"thread-redact-{uuid.uuid4().hex[:8]}"
+
+        with client.websocket_connect("/ws", subprotocols=[protocol, f"bearer.{desktop_access.token}"]) as ws:
+            ws.send_json({
+                "type": "run.start",
+                "thread_id": thread_id,
+                "workspace": str(project_root),
+                "task_name": f"check api_key={dummy_secrets[0]}",
+                "instruction": f"检测 LLM_API_KEY={dummy_secrets[0]} Bearer {dummy_secrets[1]}",
+            })
+            events = _drain_until(ws, {"approval.request"})
+            write_approval = events[-1]
+            assert write_approval["name"] == "write_file"
+            # 审批事件本身不得暴露虚构凭据，但仍保留定位路径。
+            assert write_approval["args"]["path"] == str(note_path)
+            for secret in dummy_secrets:
+                assert secret not in str(write_approval)
+
+            # 拒绝写文件并让模型继续触发下一个带凭据参数的工具审批。
+            ws.send_json({
+                "type": "approval.respond",
+                "run_id": write_approval["run_id"],
+                "call_id": write_approval["call_id"],
+                "approved": False,
+            })
+            events2 = _drain_until(ws, {"approval.request"})
+            cmd_approval = events2[-1]
+            assert cmd_approval["name"] == "run_command"
+            assert cmd_approval["args"]["cwd"] == "."
+            for secret in dummy_secrets:
+                assert secret not in str(cmd_approval)
+
+            # 拒绝命令审批，随后模型抛含凭据异常，触发 run.error 终态。
+            ws.send_json({
+                "type": "approval.respond",
+                "run_id": cmd_approval["run_id"],
+                "call_id": cmd_approval["call_id"],
+                "approved": False,
+            })
+            tail_events = _drain_until(ws, {"run.error", "run.end"})
+            assert tail_events[-1]["type"] == "run.error"
+            assert "RuntimeError" in tail_events[-1]["message"]
+            for event in [*events, *events2, *tail_events]:
+                if event["type"] == "run.start":
+                    continue
+                for secret in dummy_secrets:
+                    assert secret not in str(event)
+
+        # 主动记录一次带凭据的异常堆栈，验证日志脱敏格式化器。
+        try:
+            raise ValueError(f"http://bob:{dummy_secrets[2]}@host.test api_key={dummy_secrets[0]}")
+        except ValueError:
+            logging.getLogger("runtime.test_audit").exception("模拟失败操作 run_id=%s", write_approval["run_id"])
+
+        # 检查运行历史与会话历史接口。
+        runs_resp = client.get("/runs", headers=auth_headers)
+        assert runs_resp.status_code == 200
+        run_record = next(r for r in runs_resp.json() if r["run_id"] == write_approval["run_id"])
+        assert run_record["status"] == "failed"
+        assert "RuntimeError" in run_record["error"]
+        assert "[已隐藏]" in run_record["error"]
+        for secret in dummy_secrets:
+            assert secret not in str(run_record)
+
+        msgs_resp = client.get("/threads/messages", params={"thread_id": thread_id}, headers=auth_headers)
+        assert msgs_resp.status_code == 200
+        for secret in dummy_secrets:
+            assert secret not in msgs_resp.text
+
+        logs_text = log_stream.getvalue()
+        assert f"run_id={write_approval['run_id']}" in logs_text
+        assert "call_id=call-write-secret" in logs_text
+        assert "call_id=call-cmd-secret" in logs_text
+        assert "outcome=rejected" in logs_text
+        assert "ValueError" in logs_text
+        for secret in dummy_secrets:
+            assert secret not in logs_text
+    finally:
+        root_logger.removeHandler(log_handler)
+        root_logger.setLevel(old_level)
+        note_abs.unlink(missing_ok=True)
 
 
 def test_desktop_websocket_validates_commands_and_requires_approval(client, desktop_access, monkeypatch):
@@ -698,7 +897,7 @@ def test_disconnect_cancels_the_run(client):
     with client.websocket_connect("/ws") as ws:
         ws.send_json({"type": "run.start", "instruction": "用一句话介绍你自己"})
         _drain_until(ws, {"run.start"})
-        manager = app.state.run_manager
+        manager = server_mod.app.state.run_manager
         assert len(manager.active()) == 1
 
     # 退出 with 块 = 断开连接。

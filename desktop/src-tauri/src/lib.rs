@@ -257,6 +257,24 @@ mod workspace_tests {
         assert_eq!(final_list, [a, b]);
     }
 
+    #[test]
+    fn startup_credentials_rotate_and_health_checks_readiness() {
+        let (token1, readiness1) = generate_startup_credentials().unwrap();
+        let (token2, readiness2) = generate_startup_credentials().unwrap();
+
+        assert_eq!(token1.len(), 64);
+        assert_eq!(readiness1.len(), 64);
+        assert!(token1.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_ne!(token1, readiness1);
+        assert_ne!(token1, token2);
+        assert_ne!(readiness1, readiness2);
+
+        let valid_body = format!(r#"{{"status":"ok","scheduler":false,"readiness":"{readiness2}"}}"#);
+        assert!(health_response_matches("HTTP/1.1 200 OK\r\n", &valid_body, &readiness2));
+        assert!(!health_response_matches("HTTP/1.1 200 OK\r\n", &valid_body, &readiness1));
+        assert!(!health_response_matches("HTTP/1.1 401 Unauthorized\r\n", &valid_body, &readiness2));
+    }
+
 }
 
 #[tauri::command]
@@ -477,7 +495,7 @@ fn create_runtime_state(app: &tauri::AppHandle) -> Result<Arc<RuntimeState>, Str
     }))
 }
 
-fn start_runtime(app: &tauri::AppHandle, state: &Arc<RuntimeState>) -> Result<(), String> {
+fn generate_startup_credentials() -> Result<(String, String), String> {
     // 每次启动轮换凭证。健康检查验证独立标记，不向探测端口发送访问凭证。
     let mut startup_random = [0_u8; 64];
     getrandom::fill(&mut startup_random)
@@ -485,8 +503,17 @@ fn start_runtime(app: &tauri::AppHandle, state: &Arc<RuntimeState>) -> Result<()
     let encode = |bytes: &[u8]| -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     };
-    let access_token = encode(&startup_random[..32]);
-    let readiness = encode(&startup_random[32..]);
+    Ok((encode(&startup_random[..32]), encode(&startup_random[32..])))
+}
+
+fn health_response_matches(status_line: &str, body: &str, readiness: &str) -> bool {
+    status_line.starts_with("HTTP/1.1 200 ")
+        && body.contains("\"status\":\"ok\"")
+        && body.contains(&format!("\"readiness\":\"{readiness}\""))
+}
+
+fn start_runtime(app: &tauri::AppHandle, state: &Arc<RuntimeState>) -> Result<(), String> {
+    let (access_token, readiness) = generate_startup_credentials()?;
 
     let port = TcpListener::bind(("127.0.0.1", 0))
         .and_then(|listener| listener.local_addr())
@@ -617,8 +644,7 @@ fn health_check(service_url: &str, readiness: &str) -> bool {
         return false;
     }
     let body = String::from_utf8_lossy(&body);
-    body.contains("\"status\":\"ok\"")
-        && body.contains(&format!("\"readiness\":\"{readiness}\""))
+    health_response_matches(&status_line, &body, readiness)
 }
 
 fn stop_runtime(state: &RuntimeState) {

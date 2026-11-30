@@ -33,6 +33,7 @@ import uvicorn
 
 # RUNTIME：应用运行配置，提供 host/port 默认值。
 from agent.config import RUNTIME
+from runtime.redaction import install_log_redaction
 
 
 def main(*, desktop_credentials: tuple[str, str] | None = None) -> None:
@@ -80,6 +81,7 @@ def main(*, desktop_credentials: tuple[str, str] | None = None) -> None:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
+    install_log_redaction()
 
     # --------------------------------------------------------
     # 2. 调度开关的生效时机

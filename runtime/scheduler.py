@@ -41,6 +41,8 @@ from .runner import run_task
 from .tasks import ScheduledTask, all_tasks
 
 # 模块级 logger，名字会自动带上 "runtime.scheduler"。
+from .redaction import redact_sensitive_text
+
 logger = logging.getLogger(__name__)
 
 # 进程内唯一的调度器实例。
@@ -68,7 +70,8 @@ def _execute(task: ScheduledTask) -> None:
     所以定时任务拿不到增量输出，
     只有跑完之后的一条最终结果。
     """
-    logger.info("定时任务开始：%s", task.name)
+    task_label = redact_sensitive_text(task.name)
+    logger.info("定时任务开始：%s", task_label)
     try:
         result = run_task(
             instruction=task.instruction,
@@ -81,10 +84,10 @@ def _execute(task: ScheduledTask) -> None:
             # 这样「每日待办汇总」每天跑都知道自己昨天推过什么。
             thread_id=f"cron-{task.name}",
         )
-        logger.info("定时任务完成：%s -> %s", task.name, result["output"][:200])
+        logger.info("定时任务完成：%s -> %s", task_label, redact_sensitive_text(result["output"][:200]))
     except Exception:
         # logger.exception 会连同堆栈一起打出来，方便定位。
-        logger.exception("定时任务失败：%s", task.name)
+        logger.exception("定时任务失败：%s", task_label)
 
 
 # ============================================================

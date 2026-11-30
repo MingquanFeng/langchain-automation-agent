@@ -380,6 +380,20 @@ def _prepare_restore(args: dict[str, Any]) -> tuple[_PreparedChange | None, str]
     ), ""
 
 
+def _redact(value: object) -> str:
+    """延迟导入运行时脱敏模块，避免工具装配阶段形成循环依赖。"""
+    from runtime.redaction import redact_sensitive_text
+
+    return redact_sensitive_text(value)
+
+
+def _redact_value(value: Any) -> Any:
+    """延迟导入运行时脱敏模块，递归清理审批展示参数。"""
+    from runtime.redaction import redact_value
+
+    return redact_value(value)
+
+
 def prepare_approval_preview(
     tool_name: str,
     call_id: str,
@@ -393,16 +407,19 @@ def prepare_approval_preview(
         change, err = _prepare_restore(args)
     elif tool_name == "run_command":
         display, err = prepare_command_preview(args)
-        return ApprovalPreview(args=display, error=err)
+        return ApprovalPreview(args=display, error=_redact(err) if err else None)
     else:
-        return ApprovalPreview(args=dict(args))
+        return ApprovalPreview(args=_redact_value(dict(args)))
     if change is None:
-        return ApprovalPreview(args={"path": args.get("path", "")}, error=err)
+        return ApprovalPreview(
+            args=_redact_value({"path": args.get("path", "")}),
+            error=_redact(err) if err else None,
+        )
     _store_prepared(context, call_id, change)
     display = {
         "path": change.path,
         "summary": change.summary,
-        "diff": change.diff,
+        "diff": _redact(change.diff),
     }
     if change.source_backup_id:
         display["backup_id"] = change.source_backup_id

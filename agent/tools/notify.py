@@ -111,10 +111,16 @@ def _deliver(channel: str, text: str, title: str) -> str:
     # 好处是没配 webhook 也能把整条流程跑通，
     # 不用为了调试专门去申请一个机器人地址。
     if channel != "webhook" or not RUNTIME.notify_webhook:
+        from runtime.redaction import redact_sensitive_text
 
         # 用等号框住内容，是为了在终端日志里一眼分辨出通知块，
         # 免得和模型输出的日志混在一起。
-        print(f"\n{'=' * 60}\n[{title}]\n{text}\n{'=' * 60}")
+        print(
+            f"\n{'=' * 60}\n"
+            f"[{redact_sensitive_text(title)}]\n"
+            f"{redact_sensitive_text(text)}\n"
+            f"{'=' * 60}"
+        )
         return "已输出到终端（未配置 webhook）"
 
     # 组装请求体。

@@ -108,3 +108,78 @@ def test_normal_mode_passes_app_object(monkeypatch):
 
     assert captured["reload"] is False
     assert captured["target"] is not "runtime.server:app"
+
+
+def test_desktop_mode_enforces_loopback_and_disables_reload(monkeypatch):
+    """桌面托管凭证模式下只允许监听 127.0.0.1 且禁用热重载。"""
+    import pytest
+    import runtime.__main__ as entry
+
+    for bad_argv in (
+        ["runtime", "--host", "0.0.0.0", "--no-schedule"],
+        ["runtime", "--host", "127.0.0.1", "--reload"],
+    ):
+        monkeypatch.setattr(sys, "argv", bad_argv)
+        with pytest.raises(SystemExit) as exc:
+            entry.main(desktop_credentials=("a" * 64, "b" * 64))
+        assert exc.value.code == 2
+
+    captured: dict = {}
+
+    def fake_run(target, **kwargs):
+        captured["target"] = target
+        captured["host"] = kwargs.get("host")
+        captured["port"] = kwargs.get("port")
+        captured["reload"] = kwargs.get("reload")
+
+    monkeypatch.setattr(entry.uvicorn, "run", fake_run)
+    monkeypatch.setattr(sys, "argv", ["runtime", "--host", "127.0.0.1", "--port", "60123", "--no-schedule"])
+    try:
+        entry.main(desktop_credentials=("a" * 64, "b" * 64))
+        assert captured["host"] == "127.0.0.1"
+        assert captured["port"] == 60123
+        assert captured["reload"] is False
+        assert captured["target"].state.desktop_access.token == "a" * 64
+        assert captured["target"].state.desktop_access.readiness == "b" * 64
+    finally:
+        if "target" in captured:
+            captured["target"].state.desktop_access = None
+        monkeypatch.delenv("__CLI_SCHEDULER_ENABLED__", raising=False)
+        import agent.config as config
+        importlib.reload(config)
+
+
+def test_sidecar_entrypoint_validates_and_strips_credentials(monkeypatch):
+    """sidecar 入口校验 64 位十六进制凭证，并在导入 runtime 前从环境移除。"""
+    import os
+    import runpy
+    import types
+    import pytest
+
+    sidecar_path = Path(__file__).resolve().parent.parent / "desktop" / "runtime_sidecar.py"
+
+    monkeypatch.setenv("AUTOMATION_AGENT_SIDECAR_TOKEN", "short")
+    monkeypatch.setenv("AUTOMATION_AGENT_SIDECAR_READINESS", "b" * 64)
+    with pytest.raises(SystemExit, match="缺少有效的桌面运行时启动凭证"):
+        runpy.run_path(str(sidecar_path), run_name="__main__")
+
+    received: dict = {}
+    fake_main_mod = types.ModuleType("runtime.__main__")
+
+    def fake_main(*, desktop_credentials=None):
+        received["desktop_credentials"] = desktop_credentials
+        received["token_in_env"] = "AUTOMATION_AGENT_SIDECAR_TOKEN" in os.environ
+        received["readiness_in_env"] = "AUTOMATION_AGENT_SIDECAR_READINESS" in os.environ
+
+    fake_main_mod.main = fake_main
+    monkeypatch.setitem(sys.modules, "runtime.__main__", fake_main_mod)
+    monkeypatch.setenv("AUTOMATION_AGENT_SIDECAR_TOKEN", "a" * 64)
+    monkeypatch.setenv("AUTOMATION_AGENT_SIDECAR_READINESS", "b" * 64)
+
+    runpy.run_path(str(sidecar_path), run_name="__main__")
+
+    assert received == {
+        "desktop_credentials": ("a" * 64, "b" * 64),
+        "token_in_env": False,
+        "readiness_in_env": False,
+    }
