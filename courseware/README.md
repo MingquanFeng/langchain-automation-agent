@@ -54,7 +54,7 @@ LangChain 课件讲「怎么用 `create_agent`」，这套讲「`create_agent` �
 | `01-LangGraph基础入门.md` | 1-3 | StateGraph、State 与 reducer、`AgentState`、Graph vs Functional API | 概念层：项目没手写 `StateGraph`，但 `AgentState`/reducer 在中间件里天天用 |
 | `02-LangGraph控制流与节点执行.md` | 4-5 | 顺序/分支/循环、条件边、节点容错与重试、超时、缓存 | 对应 `create_agent` 生成的 `model → tools` 条件边循环 |
 | `03-LangGraph持久化与记忆管理.md` | 6-7 | checkpointer、持久化模式、`thread_id`、store、运行时上下文 | **重合度最高的一篇** —— 6.2/7.1/7.3 正好是项目的 `_build_checkpointer()` / store / `AgentContext` |
-| `04-LangGraph中断与工具与部署.md` | 8-10 | `interrupt()` 中断、静态断点、`langgraph dev` 部署、`ToolNode` | 项目未用；04 的中断正是 `DESKTOP_AGENT_PLAN.md` 第一步「取消」要的东西 |
+| `04-LangGraph中断与工具与部署.md` | 8-10 | `interrupt()` 中断、静态断点、`langgraph dev` 部署、`ToolNode` | 项目未用；04 的中断与 `PLAN.md` 阶段 1 的取消机制相关 |
 | `05-LangGraph高级特性.md` | 11-13 | `stream`/`astream`、`astream_events`、子图、运行图设计模式 | 流式部分项目在用（`stream_mode`）；子图与设计模式未碰 |
 
 配套的 `langgraph-runtime-viz/index.html` 是「LangGraph Runtime 运行图」的离线可视化页面。

@@ -185,7 +185,7 @@ __start__ → model → tools → model → … → __end__
    *跳过附录 A（PostgreSQL）*，项目用 SQLite。
 2. **01 章 2.1-2.4 + 3.2 reducer** —— 自己手写一张最小 `StateGraph`（放 scratch，别改项目），
    再用 `get_graph()` 把项目这张图画出来对比。**跳过 00 章**：项目已有 `langchain1.2` 环境，模型走 `.env` 的 `LLM_API_KEY`。
-3. **04 章中断 + 05 章流式** —— 正好是 `DESKTOP_AGENT_PLAN.md` 第一步要的东西（事件流 + 取消）。
+3. **04 章中断 + 05 章流式** —— 对应 `PLAN.md` 阶段 1 的事件流与取消。
 
 **这套课件里项目还没碰的**：02 章的 `RetryPolicy` / 节点超时 / 节点缓存（项目重试走中间件）、
 04 章的 `interrupt()` 中断与 `langgraph dev` 部署、05 章的子图与设计模式。
@@ -209,7 +209,7 @@ LangGraph 专项课件（`courseware/langGraph/`）里还没接入的：
 | 课件小节 | 项目现状 | 怎么接 |
 |---|---|---|
 | 02 章 5.2 重试 / 5.3 超时 / 5.5 节点缓存 | 失败重试走 `ModelRetryMiddleware` / `ToolRetryMiddleware`（中间件层），没用图节点级的 `RetryPolicy` | 节点级重试更细（可按节点配），但中间件已够用；想换就改 `graph.py` 的 `RETRY` |
-| 04 章 8.1 动态中断 / 8.2 静态断点 | 没有任何 `interrupt()` 调用 | `DESKTOP_AGENT_PLAN.md` 第一步的「取消」要么用 `interrupt()` 做暂停点，要么走独立的取消通道 |
+| 04 章 8.1 动态中断 / 8.2 静态断点 | 没有任何 `interrupt()` 调用 | `PLAN.md` 阶段 1 采用独立的取消通道 |
 | 04 章 9.1 本地部署（`langgraph dev` / AgentChatUI） | 用 FastAPI 自建服务（`runtime/server.py`） | `langgraph dev` 需要模块导出图对象，本项目导出的是 FastAPI `app`，套不上 |
 | 05 章 12 子图 | 单张图，没有子图 | 现在没必要；等任务表长出多步骤工作流再拆 |
 | 05 章 13 运行图设计模式（路由 / 编排者-工人 / 评估者-优化者） | 单一 ReAct 循环 | 同一个 `create_agent` 循环就是「路由」模式；编排者-工人需要手写 `StateGraph` |

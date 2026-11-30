@@ -119,7 +119,7 @@ print(run_task(instruction='列出数据目录下的文件', allow_write=True)['
 "
 ```
 
-更完整的桌面版路线见 [DESKTOP_AGENT_PLAN.md](DESKTOP_AGENT_PLAN.md)。
+完整的桌面 Agent 开发路线见 [PLAN.md](PLAN.md)。
 
 ## 代码导览
 

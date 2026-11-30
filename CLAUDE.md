@@ -77,7 +77,7 @@ $PY -m runtime --host 0.0.0.0 --port 8080
 | DELETE | `/threads?thread_id=...` | 删除会话记忆及关联运行记录 |
 | WS | `/ws` | 桌面版事件流。收 `run.start` / `cancel`，推结构化事件 |
 
-Tauri 从应用包内加载 `desktop/web/workbench.html`，通过 loopback HTTP API 与 WebSocket `/ws` 连接 sidecar；Python 调用方可用 `runtime/runner.py` 的 `run_task()`，定时任务由 `runtime/scheduler.py` 触发。FastAPI 不再托管聊天页面；运行历史支持会话恢复与记录清理，后续运行可靠性、工具集扩张和长期记忆见 `DESKTOP_AGENT_PLAN.md`。
+Tauri 从应用包内加载 `desktop/web/workbench.html`，通过 loopback HTTP API 与 WebSocket `/ws` 连接 sidecar；Python 调用方可用 `runtime/runner.py` 的 `run_task()`，定时任务由 `runtime/scheduler.py` 触发。FastAPI 不再托管聊天页面；运行历史支持会话恢复与记录清理，桌面 Agent 的完整开发路线见 `PLAN.md`。
 
 首次使用需 `cp .env.example .env` 并填 `LLM_API_KEY`。环境变量全清单见 `.env.example`。
 
@@ -120,7 +120,7 @@ LANGSMITH_PROJECT=automation-agent
 - `LEARNING.md` — **源码索引**：课件章节 ↔ 源码位置的对照表。想学这个项目先看它。共 6 条主线，第 6 条是 LangGraph 底层。
 - `KNOWLEDGE.md` — **知识点总结**：只讲本项目实际用到的 API 是什么、怎么写、坑在哪。当速查手册用。
 - `courseware/` — 课件原文，两个子目录：`langChain/`（LangChain 1.x 的 10 章 PDF）+ `langGraph/`（LangGraph 专项课件 6 篇 Markdown）。索引见 `courseware/README.md`。
-- `DESKTOP_AGENT_PLAN.md` — 事件流后端与连续对话调试工作台的设计、现状及后续路线图。
+- `PLAN.md` — 桌面 Agent 从事件流到后续多文件修复的开发路线、验收与状态。
 
 ## 架构
 
@@ -172,7 +172,7 @@ runtime/   — 运行时外壳（课件未覆盖，需自行实现）
 
 - 别改成 `create_react_agent` 或手写 `StateGraph` —— 会绕开现有中间件栈（限次 / 重试 / 只读闸门 / 上下文注入）。
 - 别指望 `langgraph_sdk` 提供 cron —— 本地没有内置 cron（实测 `langgraph_sdk 0.3.9` 未导出 cron），定时靠 APScheduler。
-- `interrupt()` / `Command` / `Send` / `RetryPolicy` 这些高级 API 项目**当前一个都没用**，引入前先看 `DESKTOP_AGENT_PLAN.md` 的设计。
+- `interrupt()` / `Command` / `Send` / `RetryPolicy` 这些高级 API 项目**当前一个都没用**，引入前先看 `PLAN.md` 的设计。
 
 ## 换模型须知
 
