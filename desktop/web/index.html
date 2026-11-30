@@ -49,46 +49,61 @@
     .workspace { position: relative; min-height: 0; }
     #workbench { display: block; width: 100%; height: 100%; border: 0; background: #f4f6f8; }
     #workbench[hidden] { display: none; }
-    /* 启动页沿用阿序图标的紫蓝轨道；动画只存在于等待服务启动的阶段。 */
+    /* 星环只在原始图片外部运动，Logo 内的图案始终保持原样。 */
     .launch-scene {
-      position: absolute; inset: 0; display: grid; place-items: center; overflow: hidden;
-      background: radial-gradient(circle at 54% 36%, #3836ac 0, #191c62 42%, #101638 100%);
-      color: #fff;
+      position: absolute; z-index: 1; inset: 0; display: grid; place-items: center; overflow: hidden;
+      background: radial-gradient(circle at 50% 43%, #1c2850 0, #101a33 43%, #090f20 100%);
+      color: #f3f6ff; opacity: 1; transition: opacity 300ms ease;
     }
-    .launch-scene[hidden] { display: none; }
+    .launch-scene::before {
+      content: ""; position: absolute; width: min(570px, 80vw); aspect-ratio: 1; border-radius: 50%;
+      background: radial-gradient(circle, #666cdb28 0, #5263c412 38%, transparent 69%);
+      opacity: 0; animation: halo-enter 500ms ease-out forwards;
+    }
+    .launch-scene[data-state="ready"] { opacity: 0; pointer-events: none; }
+    .launch-scene[data-state="ready"] .launch-orbit { transform: scale(1.13); opacity: 0; }
+    .launch-scene[data-state="ready"] .launch-logo { filter: drop-shadow(0 0 19px #a8b8ff8c); }
     .workspace:not([data-mode="loading"]) .launch-scene { display: none; }
-    .launch-content { position: relative; width: min(100%, 740px); padding: 32px; text-align: center; }
-    .launch-art { position: relative; height: 260px; margin: 0 auto 22px; overflow: hidden; }
-    .launch-art::after {
-      content: ""; position: absolute; right: 3%; bottom: 35px; left: 3%; height: 2px;
-      background: linear-gradient(90deg, transparent, #7978ff 22%, #60c8ff 76%, transparent);
-      box-shadow: 0 9px 28px #63aaff9c;
+    .launch-content { position: relative; width: min(100%, 520px); padding: 28px 20px; text-align: center; }
+    .launch-brand { margin: 0 0 31px; color: #c3cef0; font: 600 12px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .28em; }
+    .launch-art { position: relative; display: grid; place-items: center; width: 220px; height: 220px; margin: 0 auto 26px; }
+    .launch-orbit {
+      position: absolute; inset: 8px; border: 1px solid #a8b8ff42; border-radius: 50%;
+      box-shadow: 0 0 28px #7589ed16, inset 0 0 23px #7589ed12;
+      animation: orbit-breathe 6s ease-in-out infinite; transition: transform 300ms ease, opacity 300ms ease;
     }
-    .launch-runner { position: absolute; z-index: 1; width: 200px; height: 200px; left: calc(50% - 100px); bottom: 30px; animation: sprint-bob .43s ease-in-out infinite alternate; filter: drop-shadow(0 15px 20px #060a3473); }
-    .launch-runner .stride-front { transform-origin: 102px 143px; animation: stride-front .43s ease-in-out infinite alternate; }
-    .launch-runner .stride-back { transform-origin: 98px 143px; animation: stride-back .43s ease-in-out infinite alternate; }
-    .launch-runner .arm-front { transform-origin: 74px 111px; animation: stride-back .43s ease-in-out infinite alternate; }
-    .launch-runner .arm-back { transform-origin: 128px 108px; animation: stride-front .43s ease-in-out infinite alternate; }
-    .speed-line { position: absolute; height: 3px; border-radius: 5px; background: linear-gradient(90deg, transparent, #9b8aff); opacity: .72; animation: speed-line .9s linear infinite; }
-    .speed-line:nth-child(1) { width: 170px; top: 58px; left: 8%; }
-    .speed-line:nth-child(2) { width: 240px; top: 115px; left: 0; animation-delay: -.35s; }
-    .speed-line:nth-child(3) { width: 130px; top: 172px; left: 17%; animation-delay: -.65s; }
-    .speed-line:nth-child(4) { width: 150px; top: 88px; right: 0; animation-delay: -.5s; }
-    .launch-label { margin: 0; color: #99baff; font: 700 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .22em; }
-    .launch-title { margin: 9px 0 5px; font-size: clamp(27px, 5vw, 39px); font-weight: 750; letter-spacing: -.04em; }
-    .launch-status { margin: 0; min-height: 23px; color: #c8d6fa; font-size: 13px; line-height: 1.65; }
-    .launch-track { width: min(260px, 70%); height: 3px; margin: 25px auto 0; overflow: hidden; border-radius: 4px; background: #ffffff2b; }
-    .launch-track::before { content: ""; display: block; width: 36%; height: 100%; border-radius: inherit; background: #83d7ff; animation: track-run 1.5s ease-in-out infinite; }
-    @keyframes sprint-bob { from { transform: translateY(4px) rotate(-2deg); } to { transform: translateY(-5px) rotate(2deg); } }
-    @keyframes stride-front { from { transform: rotate(-25deg); } to { transform: rotate(28deg); } }
-    @keyframes stride-back { from { transform: rotate(29deg); } to { transform: rotate(-28deg); } }
-    @keyframes speed-line { from { transform: translateX(65px); opacity: 0; } 25% { opacity: .72; } to { transform: translateX(-115px); opacity: 0; } }
-    @keyframes track-run { from { transform: translateX(-100%); } to { transform: translateX(280%); } }
+    .launch-orbit::after {
+      content: ""; position: absolute; inset: -5px; border-radius: 50%;
+      border: 1px solid transparent; border-top-color: #9db7ff69; border-right-color: #998aff38;
+      animation: orbit-turn 14s linear infinite;
+    }
+    .launch-logo {
+      position: relative; width: 148px; height: 148px; display: block; object-fit: contain;
+      opacity: 0; animation: logo-enter 500ms ease-out forwards, logo-float 3s ease-in-out 500ms infinite;
+      transition: filter 300ms ease;
+    }
+    .launch-title { margin: 0 0 11px; font-size: clamp(26px, 4vw, 28px); font-weight: 550; letter-spacing: -.025em; }
+    .launch-status { margin: 0; min-height: 20px; color: #aab8d3; font-size: 13px; line-height: 1.6; }
+    .launch-track { width: 210px; height: 2px; margin: 27px auto 0; overflow: hidden; border-radius: 3px; background: #aab8d32a; }
+    .launch-track::before { content: ""; display: block; width: 35%; height: 100%; background: linear-gradient(90deg, #777ee9, #a5c7ff); animation: track-run 1.8s ease-in-out infinite; }
+    .launch-scene[data-state="ready"] .launch-track::before { animation: none; width: 100%; }
+    @keyframes halo-enter { to { opacity: 1; } }
+    @keyframes logo-enter { from { opacity: 0; transform: scale(.85); } to { opacity: 1; transform: scale(1); } }
+    @keyframes logo-float { 50% { transform: translateY(-4px); } }
+    @keyframes orbit-breathe { 50% { opacity: .58; transform: scale(1.025); } }
+    @keyframes orbit-turn { to { transform: rotate(360deg); } }
+    @keyframes track-run { from { transform: translateX(-100%); } to { transform: translateX(290%); } }
     .workspace[data-mode="loading"] .setup-card { display: none; }
     @media (prefers-reduced-motion: reduce) {
-      .launch-runner, .launch-runner .stride-front, .launch-runner .stride-back,
-      .launch-runner .arm-front, .launch-runner .arm-back, .speed-line, .launch-track::before { animation: none; }
-      .speed-line { opacity: .25; }
+      .launch-scene, .launch-orbit, .launch-logo { transition: none; }
+      .launch-scene::before, .launch-orbit, .launch-orbit::after, .launch-logo, .launch-track::before { animation: none; }
+      .launch-scene::before, .launch-logo { opacity: 1; }
+    }
+    @media (max-height: 480px) {
+      .launch-brand { margin-bottom: 8px; }
+      .launch-art { width: 176px; height: 176px; margin-bottom: 8px; }
+      .launch-logo { width: 128px; height: 128px; }
+      .launch-track { margin-top: 14px; }
     }
     .setup-card {
       position: absolute; z-index: 1; top: 50%; left: 50%; width: min(470px, calc(100vw - 32px));
@@ -178,24 +193,11 @@
     <iframe id="workbench" title="Agent 聊天工作台" hidden></iframe>
     <section class="launch-scene" id="launchScene" aria-labelledby="launchTitle">
       <div class="launch-content">
+        <p class="launch-brand">AXU · 阿序</p>
         <div class="launch-art" aria-hidden="true">
-          <span class="speed-line"></span><span class="speed-line"></span><span class="speed-line"></span><span class="speed-line"></span>
-          <svg class="launch-runner" viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg">
-            <defs>
-              <linearGradient id="axu-body" x1=".2" y1="0" x2=".8" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#c8d0ff"/></linearGradient>
-              <linearGradient id="axu-ring" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#e5a2ff"/><stop offset="1" stop-color="#69b8ff"/></linearGradient>
-            </defs>
-            <ellipse cx="100" cy="179" rx="63" ry="9" fill="#090d3c" opacity=".55"/>
-            <g class="stride-back"><path d="M86 138 Q70 160 53 168" fill="none" stroke="#b3bfff" stroke-width="17" stroke-linecap="round"/><path d="M53 168 l-18 2" fill="none" stroke="#e0e7ff" stroke-width="10" stroke-linecap="round"/></g>
-            <g class="stride-front"><path d="M110 141 Q128 160 148 165" fill="none" stroke="#dae1ff" stroke-width="18" stroke-linecap="round"/><path d="M148 165 l18 -2" fill="none" stroke="#fff" stroke-width="11" stroke-linecap="round"/></g>
-            <g class="arm-back"><path d="M128 106 Q151 111 157 91" fill="none" stroke="#c2caff" stroke-width="15" stroke-linecap="round"/></g>
-            <path d="M48 133 Q56 48 91 38 Q131 27 149 74 Q157 99 151 136 Q140 151 122 142 Q106 153 92 144 Q66 155 48 133Z" fill="url(#axu-body)"/>
-            <path d="M43 113 Q93 138 159 99" fill="none" stroke="url(#axu-ring)" stroke-width="9" stroke-linecap="round" opacity=".92"/>
-            <path d="M81 77 l3 16 M117 74 l3 16" fill="none" stroke="#34288e" stroke-width="9" stroke-linecap="round"/>
-            <g class="arm-front"><path d="M73 111 Q53 103 47 123" fill="none" stroke="#edf0ff" stroke-width="15" stroke-linecap="round"/></g>
-          </svg>
+          <span class="launch-orbit"></span>
+          <img class="launch-logo" src="./assets/automation-agent-logo-source.png" alt="" width="148" height="148">
         </div>
-        <p class="launch-label">AXU / STARTING</p>
         <h1 class="launch-title" id="launchTitle">阿序，正在赶来</h1>
         <p class="launch-status" id="launchStatus" role="status" aria-live="polite">正在启动本机服务…</p>
         <div class="launch-track" aria-hidden="true"></div>
@@ -267,6 +269,7 @@
     const addressInput = $("#serviceAddress");
     const connectButton = $("#connectButton");
     const status = $("#setupStatus");
+    const launchScene = $("#launchScene");
     const launchStatus = $("#launchStatus");
     const connection = $("#connection");
     const connectionText = $("#connectionText");
@@ -303,6 +306,8 @@
     let frameLoaded = false;
     let attemptId = 0;
     let frameTimer = null;
+    let runtimePollTimer = null;
+    let pageActive = true;
 
     function updateSettingsEntry() {
       setupSettingsToggle.hidden = !nativeInvoke || frameLoaded;
@@ -320,6 +325,28 @@
       status.dataset.state = state;
       status.textContent = text;
       launchStatus.textContent = text;
+    }
+
+    function finishLaunch() {
+      if (workspace.dataset.mode !== "loading" || launchScene.dataset.state === "ready") return;
+      setStatus("connected", "准备就绪");
+      launchScene.dataset.state = "ready";
+      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) workspace.dataset.mode = "app";
+    }
+
+    function onLaunchTransitionEnd(event) {
+      if (event.target === launchScene && event.propertyName === "opacity" &&
+          launchScene.dataset.state === "ready" && workspace.dataset.mode === "loading") {
+        workspace.dataset.mode = "app";
+      }
+    }
+    launchScene.addEventListener("transitionend", onLaunchTransitionEnd);
+
+    function failLaunch() {
+      if (workspace.dataset.mode !== "loading") return;
+      launchScene.dataset.state = "";
+      workspace.dataset.mode = "setup";
+      showSettings(true);
     }
 
     function setModelStatus(state, text) {
@@ -383,6 +410,7 @@
         if (id === attemptId) {
           setStatus("error", "工作台没有确认连接。可检查服务状态后重试；任务不会自动重发。");
           setConnection("error", "Agent 未连接", currentOrigin);
+          failLaunch();
           connectButton.disabled = false;
           connectButton.textContent = "保存并连接";
         }
@@ -404,6 +432,10 @@
       connectButton.disabled = true;
       connectButton.textContent = "正在连接…";
       setConnection("connecting", "正在连接本机服务", origin);
+      if (workspace.dataset.mode === "setup") {
+        launchScene.dataset.state = "";
+        workspace.dataset.mode = "loading";
+      }
 
       if (frameLoaded && currentOrigin === origin) {
         requestWorkbenchReconnect(id);
@@ -411,6 +443,7 @@
         if (frameLoaded && currentOrigin !== origin && !managed) {
           const switchConfirmed = window.confirm("切换服务会断开当前工作台连接，可能取消正在执行的任务。是否继续？");
           if (!switchConfirmed || id !== attemptId) {
+            workspace.dataset.mode = "app";
             connectButton.disabled = false;
             connectButton.textContent = "保存并连接";
             setStatus("connected", "仍在使用当前工作台；没有切换服务。");
@@ -425,6 +458,7 @@
           catch { /* 地址仍可在本次运行中使用；无法保存时下次启动恢复默认值。 */ }
         }
         setStatus("", "正在载入桌面内置工作台…");
+        launchScene.dataset.state = "";
         workspace.dataset.mode = "loading";
         frameLoaded = false;
         updateSettingsEntry();
@@ -444,12 +478,12 @@
         frame.src = "./workbench.html";
       }
       serviceLabel.textContent = `· ${origin}`;
-      workspace.dataset.mode = frameLoaded ? "app" : "loading";
+      if (!frameLoaded) workspace.dataset.mode = "loading";
       showSettings(true);
       // 重连的确认事件或首次载入事件会清除按钮的忙碌状态。
     }
 
-    window.addEventListener("message", (event) => {
+    function onWorkbenchMessage(event) {
       if (event.source !== frame.contentWindow || event.origin !== window.location.origin) return;
       const message = event.data;
       if (message?.type === "automation-agent.open-settings") {
@@ -466,7 +500,6 @@
         clearTimeout(frameTimer);
         frameLoaded = true;
         updateSettingsEntry();
-        workspace.dataset.mode = "app";
         setConnection("connecting", "正在连接 Agent", currentOrigin);
         setStatus("", "工作台已载入，正在建立 Agent 连接…");
         showSettings(false);
@@ -475,11 +508,13 @@
         setConnection(message.state, message.label || "Agent 状态已更新", currentOrigin);
         if (message.state === "connected") {
           clearTimeout(frameTimer);
-          setStatus("connected", "Agent 已连接。重连不会重发任务。");
+          setStatus("connected", workspace.dataset.mode === "loading" ? "准备就绪" : "Agent 已连接。重连不会重发任务。");
+          finishLaunch();
           connectButton.disabled = false;
           connectButton.textContent = "保存并连接";
         } else if (message.state === "error" || message.state === "idle") {
           setStatus("error", "Agent 连接已断开，可点击顶部“重试”重新连接；不会重发任务。");
+          failLaunch();
         }
       } else if (message?.type === "automation-agent.connection" && message.request_id === attemptId) {
         clearTimeout(frameTimer);
@@ -487,15 +522,25 @@
         connectButton.textContent = "保存并连接";
         if (message.connected) {
           setConnection("connected", "已连接", currentOrigin);
-          setStatus("connected", "WebSocket 已重新连接；没有重发任务。");
+          setStatus("connected", workspace.dataset.mode === "loading" ? "准备就绪" : "WebSocket 已重新连接；没有重发任务。");
+          finishLaunch();
           showSettings(false);
         } else {
           setConnection("error", "连接失败", currentOrigin);
           setStatus("error", message.error || "WebSocket 重连失败；任务不会自动重发。");
+          failLaunch();
           showSettings(true);
         }
       }
-    });
+    }
+    window.addEventListener("message", onWorkbenchMessage);
+    window.addEventListener("pagehide", () => {
+      pageActive = false;
+      clearTimeout(frameTimer);
+      clearTimeout(runtimePollTimer);
+      window.removeEventListener("message", onWorkbenchMessage);
+      launchScene.removeEventListener("transitionend", onLaunchTransitionEnd);
+    }, { once: true });
 
     retryWorkbenchButton.addEventListener("click", () => requestWorkbenchReconnect());
 
@@ -550,7 +595,7 @@
     async function waitForManagedRuntime() {
       managedRuntime = null;
       const deadline = Date.now() + 95000;
-      while (Date.now() < deadline) {
+      while (pageActive && Date.now() < deadline) {
         const info = await nativeInvoke("runtime_info");
         runtimeDetails.hidden = false;
         runtimeDetails.textContent = `配置文件：${info.configPath}\n启动日志：${info.logPath}`;
@@ -577,8 +622,9 @@
           showSettings(true);
           return;
         }
-        await new Promise((resolve) => setTimeout(resolve, 300));
+        await new Promise((resolve) => { runtimePollTimer = setTimeout(resolve, 300); });
       }
+      if (!pageActive) return;
       setStatus("error", "等待本机 Agent 服务启动超时。可查看启动日志后重试。");
       setConnection("error", "本机服务启动超时");
       workspace.dataset.mode = "setup";
