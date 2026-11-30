@@ -49,6 +49,47 @@
     .workspace { position: relative; min-height: 0; }
     #workbench { display: block; width: 100%; height: 100%; border: 0; background: #f4f6f8; }
     #workbench[hidden] { display: none; }
+    /* 启动页沿用阿序图标的紫蓝轨道；动画只存在于等待服务启动的阶段。 */
+    .launch-scene {
+      position: absolute; inset: 0; display: grid; place-items: center; overflow: hidden;
+      background: radial-gradient(circle at 54% 36%, #3836ac 0, #191c62 42%, #101638 100%);
+      color: #fff;
+    }
+    .launch-scene[hidden] { display: none; }
+    .workspace:not([data-mode="loading"]) .launch-scene { display: none; }
+    .launch-content { position: relative; width: min(100%, 740px); padding: 32px; text-align: center; }
+    .launch-art { position: relative; height: 260px; margin: 0 auto 22px; overflow: hidden; }
+    .launch-art::after {
+      content: ""; position: absolute; right: 3%; bottom: 35px; left: 3%; height: 2px;
+      background: linear-gradient(90deg, transparent, #7978ff 22%, #60c8ff 76%, transparent);
+      box-shadow: 0 9px 28px #63aaff9c;
+    }
+    .launch-runner { position: absolute; z-index: 1; width: 200px; height: 200px; left: calc(50% - 100px); bottom: 30px; animation: sprint-bob .43s ease-in-out infinite alternate; filter: drop-shadow(0 15px 20px #060a3473); }
+    .launch-runner .stride-front { transform-origin: 102px 143px; animation: stride-front .43s ease-in-out infinite alternate; }
+    .launch-runner .stride-back { transform-origin: 98px 143px; animation: stride-back .43s ease-in-out infinite alternate; }
+    .launch-runner .arm-front { transform-origin: 74px 111px; animation: stride-back .43s ease-in-out infinite alternate; }
+    .launch-runner .arm-back { transform-origin: 128px 108px; animation: stride-front .43s ease-in-out infinite alternate; }
+    .speed-line { position: absolute; height: 3px; border-radius: 5px; background: linear-gradient(90deg, transparent, #9b8aff); opacity: .72; animation: speed-line .9s linear infinite; }
+    .speed-line:nth-child(1) { width: 170px; top: 58px; left: 8%; }
+    .speed-line:nth-child(2) { width: 240px; top: 115px; left: 0; animation-delay: -.35s; }
+    .speed-line:nth-child(3) { width: 130px; top: 172px; left: 17%; animation-delay: -.65s; }
+    .speed-line:nth-child(4) { width: 150px; top: 88px; right: 0; animation-delay: -.5s; }
+    .launch-label { margin: 0; color: #99baff; font: 700 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .22em; }
+    .launch-title { margin: 9px 0 5px; font-size: clamp(27px, 5vw, 39px); font-weight: 750; letter-spacing: -.04em; }
+    .launch-status { margin: 0; min-height: 23px; color: #c8d6fa; font-size: 13px; line-height: 1.65; }
+    .launch-track { width: min(260px, 70%); height: 3px; margin: 25px auto 0; overflow: hidden; border-radius: 4px; background: #ffffff2b; }
+    .launch-track::before { content: ""; display: block; width: 36%; height: 100%; border-radius: inherit; background: #83d7ff; animation: track-run 1.5s ease-in-out infinite; }
+    @keyframes sprint-bob { from { transform: translateY(4px) rotate(-2deg); } to { transform: translateY(-5px) rotate(2deg); } }
+    @keyframes stride-front { from { transform: rotate(-25deg); } to { transform: rotate(28deg); } }
+    @keyframes stride-back { from { transform: rotate(29deg); } to { transform: rotate(-28deg); } }
+    @keyframes speed-line { from { transform: translateX(65px); opacity: 0; } 25% { opacity: .72; } to { transform: translateX(-115px); opacity: 0; } }
+    @keyframes track-run { from { transform: translateX(-100%); } to { transform: translateX(280%); } }
+    .workspace[data-mode="loading"] .setup-card { display: none; }
+    @media (prefers-reduced-motion: reduce) {
+      .launch-runner, .launch-runner .stride-front, .launch-runner .stride-back,
+      .launch-runner .arm-front, .launch-runner .arm-back, .speed-line, .launch-track::before { animation: none; }
+      .speed-line { opacity: .25; }
+    }
     .setup-card {
       position: absolute; z-index: 1; top: 50%; left: 50%; width: min(470px, calc(100vw - 32px));
       max-height: calc(100% - 24px); overflow: auto; transform: translate(-50%, -50%); border: 1px solid #e1e5ea; border-radius: 14px;
@@ -135,6 +176,31 @@
   </header>
   <main class="workspace" id="workspace" data-mode="loading">
     <iframe id="workbench" title="Agent 聊天工作台" hidden></iframe>
+    <section class="launch-scene" id="launchScene" aria-labelledby="launchTitle">
+      <div class="launch-content">
+        <div class="launch-art" aria-hidden="true">
+          <span class="speed-line"></span><span class="speed-line"></span><span class="speed-line"></span><span class="speed-line"></span>
+          <svg class="launch-runner" viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <linearGradient id="axu-body" x1=".2" y1="0" x2=".8" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#c8d0ff"/></linearGradient>
+              <linearGradient id="axu-ring" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#e5a2ff"/><stop offset="1" stop-color="#69b8ff"/></linearGradient>
+            </defs>
+            <ellipse cx="100" cy="179" rx="63" ry="9" fill="#090d3c" opacity=".55"/>
+            <g class="stride-back"><path d="M86 138 Q70 160 53 168" fill="none" stroke="#b3bfff" stroke-width="17" stroke-linecap="round"/><path d="M53 168 l-18 2" fill="none" stroke="#e0e7ff" stroke-width="10" stroke-linecap="round"/></g>
+            <g class="stride-front"><path d="M110 141 Q128 160 148 165" fill="none" stroke="#dae1ff" stroke-width="18" stroke-linecap="round"/><path d="M148 165 l18 -2" fill="none" stroke="#fff" stroke-width="11" stroke-linecap="round"/></g>
+            <g class="arm-back"><path d="M128 106 Q151 111 157 91" fill="none" stroke="#c2caff" stroke-width="15" stroke-linecap="round"/></g>
+            <path d="M48 133 Q56 48 91 38 Q131 27 149 74 Q157 99 151 136 Q140 151 122 142 Q106 153 92 144 Q66 155 48 133Z" fill="url(#axu-body)"/>
+            <path d="M43 113 Q93 138 159 99" fill="none" stroke="url(#axu-ring)" stroke-width="9" stroke-linecap="round" opacity=".92"/>
+            <path d="M81 77 l3 16 M117 74 l3 16" fill="none" stroke="#34288e" stroke-width="9" stroke-linecap="round"/>
+            <g class="arm-front"><path d="M73 111 Q53 103 47 123" fill="none" stroke="#edf0ff" stroke-width="15" stroke-linecap="round"/></g>
+          </svg>
+        </div>
+        <p class="launch-label">AXU / STARTING</p>
+        <h1 class="launch-title" id="launchTitle">阿序，正在赶来</h1>
+        <p class="launch-status" id="launchStatus" role="status" aria-live="polite">正在启动本机服务…</p>
+        <div class="launch-track" aria-hidden="true"></div>
+      </div>
+    </section>
     <section class="setup-card" id="setupCard" data-open="true" aria-labelledby="setupTitle">
       <div class="setup-heading">
         <h1 id="setupTitle">连接本机 Agent 服务</h1>
@@ -201,6 +267,7 @@
     const addressInput = $("#serviceAddress");
     const connectButton = $("#connectButton");
     const status = $("#setupStatus");
+    const launchStatus = $("#launchStatus");
     const connection = $("#connection");
     const connectionText = $("#connectionText");
     const serviceLabel = $("#serviceLabel");
@@ -252,6 +319,7 @@
     function setStatus(state, text) {
       status.dataset.state = state;
       status.textContent = text;
+      launchStatus.textContent = text;
     }
 
     function setModelStatus(state, text) {
@@ -513,6 +581,7 @@
       }
       setStatus("error", "等待本机 Agent 服务启动超时。可查看启动日志后重试。");
       setConnection("error", "本机服务启动超时");
+      workspace.dataset.mode = "setup";
       runtimeActions.hidden = false;
       restartRuntimeButton.hidden = false;
       addressInput.value = DEFAULT_ADDRESS;
@@ -669,6 +738,7 @@
           runtimeActions.hidden = false;
           setStatus("error", `无法读取本机服务状态：${error.message || error}`);
           setConnection("error", "本机服务状态不可用");
+          workspace.dataset.mode = "setup";
           addressInput.value = DEFAULT_ADDRESS;
           addressInput.disabled = false;
           connectButton.disabled = false;
