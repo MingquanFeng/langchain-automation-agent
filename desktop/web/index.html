@@ -60,8 +60,8 @@
       background: radial-gradient(circle, #666cdb28 0, #5263c412 38%, transparent 69%);
       opacity: 0; animation: halo-enter 500ms ease-out forwards;
     }
-    .launch-scene[data-state="ready"] { opacity: 0; pointer-events: none; }
-    .launch-scene[data-state="ready"] .launch-orbit { transform: scale(1.13); opacity: 0; }
+    .launch-scene[data-state="ready"] { opacity: 0; pointer-events: none; transition: opacity 250ms ease 100ms; }
+    .launch-scene[data-state="ready"] .launch-orbit { animation: orbit-release 300ms ease-out forwards; }
     .launch-scene[data-state="ready"] .launch-logo { filter: drop-shadow(0 0 19px #a8b8ff8c); }
     .workspace:not([data-mode="loading"]) .launch-scene { display: none; }
     .launch-content { position: relative; width: min(100%, 520px); padding: 28px 20px; text-align: center; }
@@ -84,20 +84,26 @@
     }
     .launch-title { margin: 0 0 11px; font-size: clamp(26px, 4vw, 28px); font-weight: 550; letter-spacing: -.025em; }
     .launch-status { margin: 0; min-height: 20px; color: #aab8d3; font-size: 13px; line-height: 1.6; }
-    .launch-track { width: 210px; height: 2px; margin: 27px auto 0; overflow: hidden; border-radius: 3px; background: #aab8d32a; }
-    .launch-track::before { content: ""; display: block; width: 35%; height: 100%; background: linear-gradient(90deg, #777ee9, #a5c7ff); animation: track-run 1.8s ease-in-out infinite; }
-    .launch-scene[data-state="ready"] .launch-track::before { animation: none; width: 100%; }
+    .launch-track { position: relative; width: 210px; height: 2px; margin: 27px auto 0; overflow: hidden; border-radius: 3px; background: #aab8d32a; }
+    .launch-track::before, .launch-track::after { content: ""; position: absolute; left: 0; top: 0; height: 100%; background: linear-gradient(90deg, #777ee9, #a5c7ff); }
+    .launch-track::before { width: 35%; animation: track-run 1.8s ease-in-out infinite; }
+    .launch-track::after { width: 100%; opacity: 0; transform: scaleX(.15); transform-origin: left; transition: transform 230ms ease-out, opacity 120ms ease; }
+    .launch-scene[data-state="ready"] .launch-track::before { opacity: 0; }
+    .launch-scene[data-state="ready"] .launch-track::after { opacity: 1; transform: scaleX(1); }
     @keyframes halo-enter { to { opacity: 1; } }
     @keyframes logo-enter { from { opacity: 0; transform: scale(.85); } to { opacity: 1; transform: scale(1); } }
     @keyframes logo-float { 50% { transform: translateY(-4px); } }
     @keyframes orbit-breathe { 50% { opacity: .58; transform: scale(1.025); } }
     @keyframes orbit-turn { to { transform: rotate(360deg); } }
+    @keyframes orbit-release { to { opacity: 0; transform: scale(1.14); } }
     @keyframes track-run { from { transform: translateX(-100%); } to { transform: translateX(290%); } }
     .workspace[data-mode="loading"] .setup-card { display: none; }
     @media (prefers-reduced-motion: reduce) {
       .launch-scene, .launch-orbit, .launch-logo { transition: none; }
       .launch-scene::before, .launch-orbit, .launch-orbit::after, .launch-logo, .launch-track::before { animation: none; }
       .launch-scene::before, .launch-logo { opacity: 1; }
+      .launch-scene[data-state="ready"] .launch-orbit { animation: none; }
+      .launch-track::after { transition: none; }
     }
     @media (max-height: 480px) {
       .launch-brand { margin-bottom: 8px; }
