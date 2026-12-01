@@ -177,3 +177,5 @@ def test_concurrent_workspace_contexts_keep_file_reads_and_writes_isolated(tmp_p
     assert (projects[1] / "out/result.txt").read_text(encoding="utf-8") == "结果1"
     assert "已写入 out/result.txt" in results[0][1]
     assert "已写入 out/result.txt" in results[1][1]
+    assert f"绝对路径：{projects[0] / 'out/result.txt'}" in results[0][1]
+    assert f"绝对路径：{projects[1] / 'out/result.txt'}" in results[1][1]

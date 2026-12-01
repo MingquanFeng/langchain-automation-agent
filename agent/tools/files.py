@@ -805,7 +805,7 @@ def write_file(path: str, content: str) -> str:
         content: 要写入的完整文本。
 
     Returns:
-        写入后的相对路径和字符数。
+        写入后的相对路径、绝对路径和字符数。
     """
     target, err = _resolve_safe(path)
     if target is None:
@@ -813,7 +813,10 @@ def write_file(path: str, content: str) -> str:
     # parents=True 递归建父目录，exist_ok=True 目录已存在也不报错。
     target.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write(target, content)
-    return f"已写入 {target.relative_to(workspace_root())}（{len(content)} 字符）"
+    return (
+        f"已写入 {target.relative_to(workspace_root())}（{len(content)} 字符）；"
+        f"绝对路径：{target}"
+    )
 
 
 @tool(parse_docstring=True)
