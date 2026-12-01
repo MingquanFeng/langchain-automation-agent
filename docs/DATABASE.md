@@ -1,0 +1,60 @@
+# 数据库设计
+
+## 20. 数据库设计需求
+
+### 20.1 核心数据表
+
+当前采用三份本地 SQLite 数据库：LangGraph Checkpointer 保存会话状态，SQLite Store 保存长期记忆，`runtime.sqlite3` 保存运行记录和调度数据。运行库现有 `scheduled_tasks`、`agent_runs`、`thread_workspaces`、`command_executions`、`repair_sessions`、`repair_change_groups`、`repair_change_files` 等表。
+
+下表是目标数据模型，列出的表不代表当前已经建成。新增实体应优先沿用现有数据库和兼容迁移机制；LangGraph 管理的表继续由对应持久化组件维护。
+
+| 数据表 | 用途 |
+|---|---|
+| sessions | 会话信息 |
+| messages | 消息展示记录 |
+| workspaces | 工作空间 |
+| runs | 任务运行实例 |
+| task_items | 子任务记录 |
+| tool_calls | 工具调用记录 |
+| model_calls | 模型调用记录 |
+| approvals | 人工审批记录 |
+| memories | 长期记忆 |
+| schedules | 定时任务配置 |
+| schedule_runs | 定时任务执行记录 |
+| artifacts | 任务生成成果 |
+| events | 必要的业务事件记录 |
+| model_configs | 模型非敏感配置 |
+| mcp_servers | MCP 服务配置 |
+| skills | 技能配置 |
+| settings | 应用设置 |
+| eval_cases | 评估测试用例 |
+| eval_runs | 评估运行结果 |
+
+LangGraph Checkpointer 所需的数据结构由对应持久化组件管理。
+
+应用层消息展示记录与 Agent 状态应明确数据来源，避免形成两个相互冲突的状态系统。
+
+### 20.2 核心实体关系
+
+- 一个工作空间可以关联多个会话。
+- 一个会话可以包含多条消息。
+- 一个会话可以产生多个任务运行实例。
+- 一个任务可以包含多个子任务。
+- 一个任务可以包含多次模型调用。
+- 一个任务可以包含多次工具调用。
+- 一个任务可以产生多个成果文件。
+- 一个定时任务可以产生多次执行记录。
+
+### 20.3 数据管理
+
+支持：
+
+- 数据库版本迁移。
+- 数据备份。
+- 数据恢复。
+- 历史记录清理。
+- 日志保留周期。
+- 孤立数据清理。
+- 用户主动删除数据。
+
+---

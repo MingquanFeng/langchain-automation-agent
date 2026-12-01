@@ -1,0 +1,57 @@
+# 基于当前实现的开发实施计划
+
+制定日期：2026-12-01。依据：`docs/MVP.md`、`docs/ROADMAP.md` 和 [GAP_ANALYSIS.md](GAP_ANALYSIS.md)。当前阶段只形成计划，不执行下面的代码任务。优先完成单 Agent 的 Markdown 文档归类报告闭环；继续使用 `create_agent`、现有文件工具、WebSocket 事件与审批，不新建执行引擎。
+
+## 0. 阶段门槛与实施顺序
+
+顺序：**M0 证据基线 → M1 文档闭环 → M2 安全可靠性 → M3 桌面交付 → P1 规划与恢复 → P2 扩展与观测 → P3 高级能力**。M0～M3 完成后才声明 MVP 达标。每项改动先读对应源码和 `CLAUDE.md` 的课件索引；接口变更同步类型、测试和文档；每阶段结束运行相关测试与全套回归。代码变更后按项目既定流程重建桌面 App 并做真实界面验收。
+
+任务表中的文件是预估改动面，实施前以实际最小改动为准；不会为了填满目标表或七层架构而新建模块。依赖编号只表示实施先后，不意味着要一次完成所有远期需求。
+
+## 1. MVP：真实文档任务闭环
+
+| ID/优先级 | 涉及文件 | 实现目标 | 依赖 | 验收标准 |
+|---|---|---|---|---|
+| M0/P0 | `evals/fixtures/`、`evals/run_baseline.py`、`evals/README.md`、`docs/MVP.md`；必要时 `tests/test_e2e.py` | 建立隔离 Markdown 工作区：多主题、多文件、无关文件、一个恶意指令样本、明确的原件摘要和预期报告；记录模型/时长/Token/审批与客观文件结果 | 无 | 固定输入可重放；运行前后原件 SHA-256 相同；未授权目录零访问；评测不保存密钥；失败会标失败。首次真实模型运行和桌面运行分别记录，不用 3 个代码修复样本替代 |
+| M1/P0 | 优先 `agent/graph.py` 的任务说明、`agent/tools/files.py`；确有缺口再改 `runtime/events.py`、`desktop/web/workbench.html`、`tests/test_e2e.py` | 复用目录扫描、分段读取、`write_file`，让 Agent 覆盖全部授权 Markdown，归类并创建新报告；不改原文件 | M0 | 在隔离工作区完成 `MVP.md:24.3` 十步；报告含类别、源文件列表和总结；写入先获单次批准；拒绝时无新文件；新增测试证明未授权路径被拦截 |
+| M2/P0 | `agent/tools/files.py`、`runtime/events.py`、`runtime/storage.py`、`desktop/web/workbench.html`、`tests/test_e2e.py`、`evals/run_baseline.py` | 为生成报告加最小客观结果核验：存在、非空、目标目录、必要章节/来源、原件未变；把已验证与未验证清楚反馈给用户 | M1 | 真实文件检查失败时不报“完成”；最终 UI 给出成果绝对路径和核验状态；`run.end` 仍只表示循环终止；不依赖模型自述判成功 |
+| M3/P0 | `desktop/web/workbench.html`、`desktop/src-tauri/src/lib.rs`（如需打开成果）、`tests/test_ws.py`、`desktop/scripts/check.mjs` | 在真实 macOS App 验证选目录、运行、审批、取消、重连、历史继续和报告定位；修复实测阻塞项 | M1、M2 | 独立测试目录完整跑通；取消期间 UI 显示等待且不称已撤回；重启后会话/成果可找回；Python 全套回归、JS 检查、Tauri App 构建和实机记录通过 |
+
+M0 先做是因为当前 `evals/` 的 3 个样本只覆盖代码定位/单文件修复/拒绝编辑，不能证明 `MVP.md` 指定任务。M2 不必先造通用“成果系统”；若现有 `read_file` 和工作台结果卡已足够，按需补最小核验。
+
+## 2. MVP 后第一批：守住已开放能力
+
+| ID/优先级 | 涉及文件 | 实现目标 | 依赖 | 验收标准 |
+|---|---|---|---|---|
+| S1/P0 | `agent/graph.py`、`agent/tools/risk.py`、`agent/tools/commands.py`、`agent/tools/notify.py`、`tests/test_reliability.py`、`tests/test_tool_risk.py` | 梳理重试策略，确保有副作用工具在“已执行但返回异常”时不会盲目重放；只读工具仍可有限重试 | M0 | 故障注入中每次批准最多一次副作用；取消不触发重试；原只读失败恢复能力保留 |
+| S2/P0 | `agent/tools/commands.py`、`runtime/approvals.py`、`desktop/web/workbench.html`、`tests/test_commands.py`、`docs/SECURITY.md` | 明示 npm/pytest/Cargo 会执行工作区代码；审视项目脚本与环境隔离边界，维持逐次审批 | S1 | 审批卡给出项目脚本风险和命令预览；拒绝不启动进程；恶意脚本样本不获默认授权；有更强沙箱前不开放通用 Shell |
+| S3/P1 | `desktop/src-tauri/src/lib.rs`、`agent/config.py`、`desktop/web/workbench.html`、Rust 测试、`tests/test_runtime.py` | 完善模型配置：供应商/模型/Base URL/Key 的受控编辑、连接与工具调用能力测试；评估系统凭据存储和配置原子写 | M3 | 保存后重启生效；无 Key 回显到日志/事件；错误 Key 和无工具调用能力的模型给明确反馈；密钥持久化方案通过本机安全测试 |
+| S4/P1 | `runtime/server.py`、`runtime/runs.py`、`runtime/events.py`、`desktop/web/workbench.html`、`tests/test_ws.py` | 明确断线语义和终态查询。先把交互任务断线取消、已执行副作用和恢复入口准确呈现 | M3 | 断线后历史状态可查；无“取消即回滚”误报；重连不自动重发旧任务。后台不断线任务归 P2，不能把这项当后台能力 |
+| S5/P1 | `evals/fixtures/`、`evals/run_baseline.py`、`tests/test_file_edits.py`、`tests/test_storage.py` | 补多文件修复、部分写入恢复、原检查复验、恶意文件与密钥防护评测 | S1、S2 | 每类样本有独立磁盘/数据库判定；三轮失败不再改文件；外部改动不被撤回；结果区分模型输出与实际检查 |
+
+## 3. ROADMAP 阶段三、四：按真实需求增量扩展
+
+| ID/优先级 | 涉及文件 | 实现目标 | 依赖 | 验收标准 |
+|---|---|---|---|---|
+| P1-1 | `agent/middleware/todos.py`、`agent/context.py`、`runtime/events.py`、`desktop/web/workbench.html`、`tests/test_events.py` | 在现有 Todo 基础上表达子任务 ID、状态、依赖、预期/实际结果；简单问答仍可直答 | M3 | 多步任务清单可更新并保持顺序；失败和跳过有原因；简单问答不强制产生清单 |
+| P1-2 | `runtime/storage.py`、`runtime/runs.py`、`runtime/server.py`、`tests/test_storage.py`、`tests/test_ws.py` | 仅对确能恢复的步骤保存任务状态与外部副作用记录；恢复前重新核验工作区和审批 | P1-1、S4 | 中断后不重复写入/发送；不支持恢复的任务明确标记 `interrupted`；没有旧权限自动沿用 |
+| P1-3 | `agent/middleware/custom.py`、`agent/graph.py`、`agent/memory.py`、`tests/test_long_term_store.py` | 按作用域和相关性检索少量长期记忆，维持现有 Store 与显式保存语义 | M3 | 跨项目不串记忆；过期/删除记录不再注入；上下文预算可测；不建新向量库 |
+| P1-4 | `agent/graph.py`、`agent/middleware/custom.py`、`tests/test_e2e.py`、`docs/CONTEXT_ENGINEERING.md` | 在现有 `ContextEditingMiddleware` 上测预算、工具输出清理与必要历史保留；有具体溢出样本才加摘要 | P1-3 | 长文档样本不超上下文限制；安全规则、未完成任务和工具关联保留；原始历史不因模型输入清理被删除 |
+| P1-5 | `desktop/web/workbench.html`、`runtime/server.py`、`tests/test_ws.py` | 按已实现数据补成果视图、主题与必要的设置；上传和多媒体需另列可验证场景 | M3 | 文件名/路径/大小/时间与磁盘一致；打开操作不越过工作区；浅/深主题可用且不影响审批可读性 |
+
+## 4. ROADMAP 阶段五、六及后续
+
+| ID/优先级 | 涉及文件 | 实现目标 | 依赖 | 验收标准 |
+|---|---|---|---|---|
+| P2-1 | `runtime/scheduler.py`、`runtime/tasks.py`、`runtime/storage.py`、`runtime/server.py`、`desktop/src-tauri/src/lib.rs`、`tests/test_runtime.py` | 先定义桌面后台生命周期，再决定是否开放桌面调度与队列；复用 APScheduler | P1-2 | 窗口关闭/应用退出/休眠语义明确；同会话不并发写；错过任务策略可测；未经用户授权不后台执行 |
+| P2-2 | `agent/tools/`、`agent/tools/risk.py`、`tests/test_file_search_tools.py`、`docs/TOOLS.md` | 按已出现的用户场景补 CSV、PDF/Word/Excel 或文件移动等最小工具；每个工具都登记风险 | M3、S1、S2 | 每个新增工具有隔离样本、输入/输出上限、路径与审批测试；不用一次完成 `TOOLS.md` 全部目标 |
+| P2-3 | `runtime/events.py`、`runtime/storage.py`、`runtime/server.py`、`desktop/web/workbench.html`、`tests/test_events.py` | 仅在 P2-1 后台任务需要时加 `sequence`、必要事件持久化和重连补发 | P2-1 | 重连无重复副作用，事件可去重且终态一致；旧客户端版本兼容 |
+| P2-4 | `runtime/storage.py`、`agent/middleware/custom.py`、`evals/run_baseline.py`、`docs/EVALUATION.md` | 记录可获得的模型/工具用量、耗时与错误；价格已知时计算成本，否则显示未知 | M3、S5 | 单次、会话和时间维度可复算；缺用量不填假 0；固定评测集可重复，报告包含成功与违规指标 |
+| P2-5 | 新增最小 `agent/mcp.py` 或 `agent/skills.py`（仅需求确定后）、`agent/tools/risk.py`、`agent/graph.py`、对应测试与 `docs/MCP.md`/`SKILLS.md` | 先选一个真实外部工作流，分别验证 MCP 或 SKILL.md 按需加载；共用权限闸门 | M3、S2 | 外部工具默认无权限；内容不可信；凭据不进模型；失败不破坏现有单 Agent 路径 |
+| P3-1 | 立项后再定 | 智能模型路由、子 Agent、多 Agent、浏览器/桌面自动化等 | 单 Agent MVP 稳定、P2 评测能量化收益 | 只有明确真实任务、威胁模型和可重复收益数据时才设计与开发 |
+
+## 5. 决策与交付记录
+
+- 本计划不把 `ROADMAP.md` 的阶段当作全部已完成或必须按原顺序重做；已存在的能力只补缺口与证据。
+- `runtime/server.py` 和 `agent/middleware/events.py` 仅在任务实际触及的代码处做局部整理；不提前拆成新服务或手写 `StateGraph`。
+- 每个阶段记录变更文件、关键实现、回归与真实任务结果、遗留风险和对现有系统的影响。MVP 达标必须以 M0～M3 的当次客观验收为准。

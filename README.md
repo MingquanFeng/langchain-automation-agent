@@ -18,7 +18,7 @@
 - **1.x 新写法**：`create_agent` + 中间件体系 + `state`/`store`/`checkpointer`
 - **中间件栈完整**：事件桥接 → 限次 → 重试 → 任务拆解 → 上下文清理 → 脱敏 → 自定义守卫，顺序可考
 - **测试零成本**：测试使用假模型，不调用真实模型 API
-- **学习材料齐备**：`LEARNING.md` 源码索引，课件章节 ↔ 源码位置一一对应；`KNOWLEDGE.md` 把相关知识点浓缩成速查手册
+- **学习材料齐备**：[`docs/LEARNING_GUIDE.md`](docs/LEARNING_GUIDE.md) 汇集源码索引与知识笔记
 
 ## 快速开始
 
@@ -107,7 +107,7 @@ Agent 不提供通用 shell 或任意命令执行工具。`run_command` 仅接�
 
 桌面托管服务要求本次启动的连接凭证，拒绝 WebSocket 请求中的整轮授权。有副作用的工具须逐次审批。独立启动的服务继续兼容旧客户端显式传递的布尔值 `allow_write: true`，Python API 和定时任务也保留原有设置。
 
-桌面开发检查支持从失败运行历史启动受控修复。每次源码编辑和原检查复跑都需单独批准，最多三轮；历史记录会保留终态、实际轮数与可恢复备份标识。真实桌面验收已覆盖修复成功、三轮失败停止、App 重启后历史恢复、项目间记录隔离，以及备份恢复：重启后定位备份、查看反向 diff、逐次批准恢复、验证原文恢复和恢复前版本备份。开发环境的完整验收步骤见 [`PLAN.md`](PLAN.md) 与 [`desktop/README.md`](desktop/README.md)。
+桌面开发检查支持从失败运行历史启动受控修复。每次源码编辑和原检查复跑都需单独批准，最多三轮；历史记录会保留终态、实际轮数与可恢复备份标识。真实桌面验收已覆盖修复成功、三轮失败停止、App 重启后历史恢复、项目间记录隔离，以及备份恢复：重启后定位备份、查看反向 diff、逐次批准恢复、验证原文恢复和恢复前版本备份。既有开发验收步骤见 [`docs/IMPLEMENTATION_HISTORY.md`](docs/IMPLEMENTATION_HISTORY.md) 与 [`desktop/README.md`](desktop/README.md)。
 
 REST 接口管理定时任务、查询运行状态和历史；桌面工作台通过 WebSocket `/ws` 触发交互式任务。也可以从 Python 直接调用：
 
@@ -119,11 +119,11 @@ print(run_task(instruction='列出数据目录下的文件', allow_write=True)['
 "
 ```
 
-完整的桌面 Agent 开发路线见 [PLAN.md](PLAN.md)。
+当前开发任务见 [DEVELOPMENT_PLAN.md](docs/DEVELOPMENT_PLAN.md)；既有实施记录见 [IMPLEMENTATION_HISTORY.md](docs/IMPLEMENTATION_HISTORY.md)。
 
 ## 代码导览
 
-从 [LEARNING.md](LEARNING.md) 开始。它把教程章节和源码位置串成六条主线：
+从 [LEARNING_GUIDE.md](docs/LEARNING_GUIDE.md) 的学习地图开始。它把教程章节和源码位置串成六条主线：
 
 1. **模型怎么变成 Agent** —— `create_agent` 的参数注入模型、工具、中间件、记忆
 2. **工具** —— `@tool` 装饰器、docstring 如何影响模型选工具、沙箱边界
@@ -133,7 +133,7 @@ print(run_task(instruction='列出数据目录下的文件', allow_write=True)['
 6. **LangGraph 底层** —— checkpointer / store / 运行时上下文 / 图的路由
 
 每条主线给出源码位置、对应课件章节和这个知识点的关键认知。
-只想拿结论、不想通读课件的话，看 [KNOWLEDGE.md](KNOWLEDGE.md)。
+只想拿结论、不想通读课件的话，看同一份[学习指南的知识点总结](docs/LEARNING_GUIDE.md#知识点总结)。
 
 ## 目录结构
 

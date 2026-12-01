@@ -1,11 +1,254 @@
-# 知识点总结 —— 本项目用到的 LangChain 1.x 知识
+# 学习指南
+
+本文件合并原 `LEARNING.md` 的源码与课件索引、原 `KNOWLEDGE.md` 的知识笔记。路径和行号按原笔记保留，代码变化后应重新核对。
+
+## 学习地图
+
+这个项目把 **langchain 1.x agent 开发的每个知识点都落到了可运行的代码上**。
+它的价值不在业务功能，而在于「每段代码都标了对应课件章节，每个知识点都有对应的实现」。
+
+### 怎么用这张地图
+
+源码注释里的「对应课件 XX 章 X.X 节」就是索引。本文档把两样东西串起来：
+
+```
+课件小节  →  该读哪几个文件（按顺序）
+```
+
+每条主线先给源码位置，再给这个知识点的关键认知和容易踩的坑 —— 看代码时对照着看，
+比通读课件更快定位到自己要用的那部分。
+
+课件原文就在本仓库的 `courseware/` 目录（尚硅谷 LangChain 1.x 的 10 章 PDF 原件），
+文件名的数字即章号 —— `courseware/langChain/尚硅谷-05-Tools.pdf` 就是课件 05 章。
+章节与源码的对应索引见 `courseware/README.md`。
+
+另外 `courseware/langGraph/` 是一套 **LangGraph 专项课件**（6 篇 Markdown，章节号 1-13 连续），
+讲的是 `create_agent` 底下那层图运行时 —— 对应关系见下面「主线 6」。
+
+> **不想通读 10 章课件、只想拿结论**：直接看下文「知识点总结」——那是把课件里与本项目相关的部分
+> 压缩后的知识本体（API 签名 + 项目用法 + 坑），按「一次调用发生了什么」组织，不是章节摘抄。
+
+---
+
+### 主线 1：模型怎么变成 Agent（课件 02 / 04 / 07 章）
+
+**读源码**：`agent/graph.py` → `agent/config.py`
+
+| 位置 | 看什么 | 对应课件 |
+|---|---|---|
+| `agent/graph.py:424` `build_agent()` | 唯一创建 Agent 的地方。`create_agent(model, tools, system_prompt, middleware, checkpointer, store, context_schema, name)` | 07 章 1.4.2「全新的调用」 |
+| `agent/graph.py:653` `SYSTEM_PROMPT` | 系统提示词就是普通字符串，Agent 的一切行为从它开始 | 07 章 6 |
+| `agent/config.py:187` `ModelConfig.build()` | `init_chat_model(model=..., model_provider=...)`。换模型只改 `.env` 三行，见 `CLAUDE.md` 的「换模型须知」 | 02 章 2.2「兼容用法」 |
+| `runtime/runner.py:166` | `HumanMessage` 构造输入 | 04 章 1.5.2 |
+
+**关键认知**：「Agent」不是一个需要实例化的类，而是一次 `create_agent()` 调用返回的**编译好的图**。
+模型、工具、中间件、记忆全是**注入参数** —— 所以换模型/换工具不用改调用方，这就是 `build_agent()` 存在的意义。
+
+**延伸**：课件 07 章 8.2 讲了 7 种 `stream_mode`（values / updates / messages / tasks / debug / checkpoints / custom）。
+**项目已有流式消费者**：`runtime/consumer.py` 在工作线程中运行 `agent.stream()`，并消费 `values`、`messages` 与 `custom` 三种模式（见主线 5）。
+
+---
+
+### 主线 2：工具（课件 05 章）
+
+**读源码**：`agent/tools/files.py` → `agent/tools/notify.py` → `agent/tools/__init__.py`
+
+| 位置 | 看什么 | 对应课件 |
+|---|---|---|
+| `agent/tools/files.py:307` `@tool(parse_docstring=True)` | 装饰器把函数变成工具。**docstring 就是给模型看的工具说明**；开了 `parse_docstring` 后 `Args:` 段会进 schema 的参数说明 | 05 章 2.2「工具描述的各部分」/ 3.1 |
+| `agent/tools/files.py:105` `_resolve()` / `:126` `_resolve_safe()` | 沙箱。越界时工具层返回中文说明（不抛异常，避免被重试 3 次） | 05 章 1.3「工具调用的整体流程」 |
+| `agent/tools/files.py:418` `save_json` | 参数标了 `dict | list`，langchain 自动转成 JSON schema | 05 章 2.2.4「参数类型」 |
+| `agent/tools/notify.py:99` `_deliver()` | 通知有 webhook 和终端两条路，未配置时降级 | — |
+
+**关键认知**：模型**不执行你的 Python 函数**。它只输出一段结构化的 `tool_calls`（名字 + JSON 参数 + id），
+由框架代为执行，再把返回值包成 `ToolMessage` 回灌进对话 —— 这个来回就是 agent 循环。
+
+**两条工具设计规范**：
+- 工具数量 **2-5 个最佳**（**07 章** P21：「只给 Agent 需要的工具，工具太多会混淆。一般 2-5 个工具最佳」）—— 本项目有 17 个（9 个基础文件 + 3 个结构化编辑 + 3 个长期记忆 + 2 个通知），已经偏多，模型选错工具的概率会上升。
+- docstring 要写 **Google 风格**（参数逐个说明，**05 章** 3.1）—— 项目现在 17 个工具全部开了 `parse_docstring=True` 且写成 Google 风格，参数说明会进 schema 的 `properties.<arg>.description`，模型不用靠参数名猜。
+
+---
+
+### 主线 3：中间件（课件 08 章）—— 本项目精华
+
+**读源码**：`agent/graph.py:472-510`（内置栈的组装处）→ `agent/middleware/custom.py`（三个自定义）→ `agent/middleware/pii.py`（脱敏）
+
+内置中间件栈（事件桥接在最外层，包住整个「工具调用 + 重试」）：
+
+| 位置 | 中间件 | 作用 | 对应课件 |
+|---|---|---|---|
+| `agent/graph.py:251` `LIMITS` | `ModelCallLimitMiddleware` / `ToolCallLimitMiddleware` | **最前**，先挡住跑飞，防止无人值守时烧钱 | 08 章 3.1 / 3.2 |
+| `agent/graph.py:194` `RETRY` | `ModelRetryMiddleware` / `ToolRetryMiddleware` | 模型/工具失败时重试 | 08 章 3.6 / 3.5 |
+| `agent/graph.py:638` `TODO` | `TodoListMiddleware` | 注入 `write_todos` 工具，让模型拆解多步任务 | 08 章 2.4 |
+| `agent/graph.py:155` `CONTEXT_EDITING` | `ContextEditingMiddleware(edits=[ClearToolUsesEdit(trigger=120_000, keep=3)])` | 上下文超限时清理旧工具结果 | 08 章 3.8 |
+| `agent/middleware/custom.py:271` `CUSTOM_MIDDLEWARE` | TaskGate / ContextInjection / Timing | **最后**，能看到前面所有中间件的结果 | 08 章 5 |
+| `agent/middleware/pii.py` | PII 脱敏。邮箱 / 信用卡 / 手机号 / 身份证号，`redact` 策略，开关 `PII_MASKING` | 放在自定义中间件**之前** —— 先脱敏，后面几个看到的就是干净内容 | 08 章 2.3 |
+
+自定义中间件覆盖了课件 08 章第 5 节的两种写法：
+
+| 中间件 | 钩子 | 演示的能力 | 对应课件 |
+|---|---|---|---|
+| `TaskGateMiddleware` | `after_model` | 检查本轮有没有写工具调用，有就拦下 | 08 章 5.3 Node-style hooks |
+| `ContextInjectionMiddleware` | `before_model` + `wrap_model_call` | 把运行时上下文注入系统提示词 | 08 章 5.3 + 5.4（两种钩子对比） |
+| `TimingMiddleware` | `after_agent` | 统计 token 与耗时 | 08 章 5.3 |
+
+**关键认知 —— 执行顺序（课件 08 章 5.6）**：
+> `before_*` 从前到后执行，`after_*` 从后往前执行，`wrap_*` 是洋葱式包裹（最外层先进入）。
+
+这条规则解释了为什么 `LIMITS` 必须放最前：它的限次检查是 `before_model` 型，
+放最前 = 最先检查 = 能在模型跑飞之前拦住。放最后就晚了。
+
+**可加的内置中间件**（课件 08 章 2.x 都讲过）：
+- `PIIMiddleware(pii_type="email", strategy="mask")` —— 自动脱敏，防止把敏感信息发给模型
+- `SummarizationMiddleware(model=..., trigger=..., keep=...)` —— 上下文满了自动摘要
+- `HumanInTheLoopMiddleware(interrupt_on={...})` —— 危险工具调用前人工审批（和「无人值守」定位冲突，但做本地工具很有用）
+
+---
+
+### 主线 4：上下文与记忆（课件 09 章）
+
+**读源码**：`agent/context.py` → `agent/graph.py:292` `_build_checkpointer()` → `runtime/runner.py:148`
+
+| 位置 | 看什么 | 对应课件 |
+|---|---|---|
+| `context.py` `AgentContext` | 每次调用的**静态**运行时配置 | 09 章 4「Static runtime Context」 |
+| `agent/graph.py:292` | 记忆后端二选一：`sqlite`（`data/memory.sqlite`，进程级持久）或 `memory`（重启即失） | 09 章 2.1 / 2.2 / 2.3 |
+| `runtime/runner.py:148` | thread_id 决定记忆隔离 | 09 章 2.1.4「工作原理」 |
+| `agent/middleware/custom.py:48` `_ctx()` | `runtime.context` **可能是 None**，所有钩子都要兜底 | 09 章 4.1 |
+
+**关键认知 —— 三个层次别混淆（课件 09 章 1.2.2）**：
+
+| 层次 | 是什么 | 本项目的载体 |
+|---|---|---|
+| 动态运行时上下文 | state，随对话变化 | `AgentState`（messages / jump_to） |
+| 动态跨会话上下文 | store，跨 thread 共享 | `SqliteStore`（默认持久化；只接受用户明确保存的偏好和事实） |
+| **静态运行时上下文** | context，每次调用传入、不持久 | `AgentContext` |
+
+**课件 09 章 4.1 讲了三种在钩子里读 context 的方式**，项目实现了两种：
+- ✅ Node-style hooks（`before_model` / `after_model`）—— `TaskGateMiddleware` 用了
+- ✅ Wrap-style hooks（`wrap_model_call` / `wrap_tool_call`）—— `ContextInjectionMiddleware` 用了
+- ❌ `dynamic_prompt` —— **项目没实现**，这是动态改写系统提示词的官方方式
+
+**记忆治理（课件 09 章 2.4）**：消息裁剪 / 消息删除 / 摘要。
+项目做的是**工具结果清理**（`ContextEditingMiddleware` + `ClearToolUsesEdit`，属于 08 章 3.8），
+而不是消息裁剪 —— 这条路还没走。
+
+---
+
+### 主线 5：运行时外壳（课件未覆盖，自研部分）
+
+**读源码**：`runtime/runner.py` → `runtime/scheduler.py` → `runtime/tasks.py` → `runtime/events.py` → `runtime/consumer.py` → `runtime/runs.py` → `runtime/server.py` → `desktop/web/workbench.html`
+
+| 位置 | 看什么 |
+|---|---|
+| `runtime/runner.py` `get_agent()` / `run_task()` | `_AGENT` 单例保留 checkpointer 记忆；定时任务与 Python 调用方走同步 `run_task()`，WebSocket 消费器复用同一 Agent 做流式执行 |
+| `runtime/scheduler.py:141` | `CronTrigger.from_crontab` —— 5 段 cron，按 `SCHEDULER_TIMEZONE` 解释。**LangGraph 1.x 本地没有内置 cron**，`langgraph_sdk` 也没导出，那是云端 Platform 的能力 |
+| `runtime/server.py` `/`、`/health` | 根路径提供连续对话调试工作台；`/health` 返回探活与调度器状态 |
+| `runtime/tasks.py:109` `TASKS` | 改这个文件就改 Agent 每天自动做什么。注意它是**内存字典，不落盘** |
+| `runtime/events.py` `StreamNormalizer` | 把 `agent.stream()` 多模式输出转换为带版本的结构化事件；过滤思考块、提示节点和工具消息 | — |
+| `runtime/consumer.py` `StreamConsumer` | 在工作线程运行 `agent.stream()`，把事件送入 asyncio 队列；队列容量与在途上限共同提供背压 | — |
+| `runtime/runs.py` `RunManager` | 管理 WebSocket run 生命周期、取消与清理。**run_id 是一次执行的身份，thread_id 是会话的记忆隔离键** | — |
+| `runtime/server.py` `/ws` | WebSocket 事件流端点。收 `run.start` / `cancel`，推结构化事件；连接断开会取消活跃 run | — |
+| `desktop/web/workbench.html` | 随 Tauri 应用打包的连续聊天工作台；通过 loopback API 与 `/ws` 连接 sidecar，后续消息沿用当前 `thread_id` | — |
+
+---
+
+### 主线 6：LangGraph 底层（`courseware/langGraph/`，6 篇）
+
+**读源码**：`agent/graph.py`（checkpointer / store 注入）→ `agent/middleware/custom.py`（Runtime）→ `runtime/events.py`（流式元数据处理）
+
+LangChain 课件讲的是「怎么用 `create_agent`」，这套课件讲的是「`create_agent` 底下跑的是什么」。
+本项目每个 Agent 都是一张 **LangGraph 状态图**，只是图是 `create_agent` 替你画的。
+
+> 概念细节（State/Reducer、条件边、checkpointer、节点容错）见 下文「知识点总结」 第八章「LangGraph 图运行时」。
+
+| 位置 | 看什么 | 对应课件 |
+|---|---|---|
+| `agent/graph.py:424` `build_agent()` | `create_agent()` 返回 `CompiledStateGraph`（底层 Pregel）。项目用的每一张图都是它画的 | 01 章 2.2「编译状态图」 |
+| `agent/graph.py:292` `_build_checkpointer()` | 短期记忆：`SqliteSaver` / `InMemorySaver` 二选一 | 03 章 6.2「启用可恢复执行」/ 7.1 |
+| `agent/graph.py` `SqliteStore` | 长期记忆：跨 thread 的键值存储，默认落盘到独立的 `data/store.sqlite`；用户级与项目级命名空间见 `agent/memory.py` | 03 章 7.2「长期记忆」 |
+| `agent/middleware/custom.py:38` `Runtime` | `runtime.context` 就是 LangGraph 的运行时上下文 | 03 章 7.3「运行时上下文」 |
+| `agent/middleware/custom.py:98` `after_model` | 钩子插在 `model` 与 `tools` **两个节点之间**，所以它能拦下写工具 | 02 章 4.2「分支结构」 |
+| `runtime/events.py` `ThinkFilter` | 滤掉模型混在正文里的 `<think>` 思考块（MiniMax 这类推理模型） | 05 章 11.2 `stream`/`astream` |
+| `runtime/events.py` `is_hint_node` | 流式元数据里的 `langgraph_node`，用来滤掉中间件插入的例行提示 | 05 章 11.2 |
+
+**关键认知 —— 项目跑的那张图长这样**（实测 `agent.get_graph()`）：
+
+```
+__start__ → model → tools → model → … → __end__
+              │        └──── 条件边：model 这轮有 tool_calls 就走 tools
+              └───────────── 条件边：model 给了最终答案就走 __end__
+```
+
+顺序、分支、循环三件事 `create_agent` 全替你办了 —— 这正是课件 01 章「图的构建」和 02 章「控制流」讲的，
+只是项目没手写 `StateGraph`。想看节点和边，直接 `agent.get_graph().draw_mermaid()`。
+
+**学习顺序建议**（先补原理，再补没做过的）：
+
+1. **03 章 6.1-6.3 + 7.1-7.3** —— 与项目重合度最高。读完能把 CLAUDE.md 陷阱 3/6/14 的成因讲清楚。
+   *跳过附录 A（PostgreSQL）*，项目用 SQLite。
+2. **01 章 2.1-2.4 + 3.2 reducer** —— 自己手写一张最小 `StateGraph`（放 scratch，别改项目），
+   再用 `get_graph()` 把项目这张图画出来对比。**跳过 00 章**：项目已有 `langchain1.2` 环境，模型走 `.env` 的 `LLM_API_KEY`。
+3. **04 章中断 + 05 章流式** —— 对应 `IMPLEMENTATION_HISTORY.md` 阶段 1 的事件流与取消。
+
+**这套课件里项目还没碰的**：02 章的 `RetryPolicy` / 节点超时 / 节点缓存（项目重试走中间件）、
+04 章的 `interrupt()` 中断与 `langgraph dev` 部署、05 章的子图与设计模式。
+
+**抄代码注意**：课件手写 `StateGraph`、项目用 `create_agent` 封装，概念相通但 API 不同。
+别抄 `create_react_agent` —— 那会绕开项目现有的中间件栈。
+
+---
+
+### 课件里有、这个项目还没接入的
+
+| 课件章 | 项目现状 | 怎么接 |
+|---|---|---|
+| 06 结构化输出 | 只有手写的 `save_json` | 用 `model.with_structured_output(PydanticModel)` 让模型直接返回结构化对象，比让模型「输出 JSON 字符串再解析」可靠得多。四种模式见课件 06 章 2.1-2.4（Pydantic / TypedDict / JSON Schema / dataclass） |
+| 07 章 7.3 `ToolStrategy` | 没用 `response_format` | 让 Agent 直接返回结构化对象。注意 1.x **必须显式** `ToolStrategy(Schema)`，直接传 `Schema` 会报错 |
+| 09 章 3 长期记忆 | 已接入持久化 `SqliteStore`、用户/项目命名空间、显式记忆工具与桌面管理界面；记录来源、过期策略和修订号冲突控制已落地 | 只接受用户明确要求保存的偏好或事实，不自动复制整段对话；过期记录由查询惰性清理 |
+| 10 RAG | requirements 里被注释掉了 | 需要向量库 + 切分，最后再碰 |
+
+LangGraph 专项课件（`courseware/langGraph/`）里还没接入的：
+
+| 课件小节 | 项目现状 | 怎么接 |
+|---|---|---|
+| 02 章 5.2 重试 / 5.3 超时 / 5.5 节点缓存 | 失败重试走 `ModelRetryMiddleware` / `ToolRetryMiddleware`（中间件层），没用图节点级的 `RetryPolicy` | 节点级重试更细（可按节点配），但中间件已够用；想换就改 `graph.py` 的 `RETRY` |
+| 04 章 8.1 动态中断 / 8.2 静态断点 | 没有任何 `interrupt()` 调用 | `IMPLEMENTATION_HISTORY.md` 阶段 1 采用独立的取消通道 |
+| 04 章 9.1 本地部署（`langgraph dev` / AgentChatUI） | 用 FastAPI 自建服务（`runtime/server.py`） | `langgraph dev` 需要模块导出图对象，本项目导出的是 FastAPI `app`，套不上 |
+| 05 章 12 子图 | 单张图，没有子图 | 现在没必要；等任务表长出多步骤工作流再拆 |
+| 05 章 13 运行图设计模式（路由 / 编排者-工人 / 评估者-优化者） | 单一 ReAct 循环 | 同一个 `create_agent` 循环就是「路由」模式；编排者-工人需要手写 `StateGraph` |
+
+LangSmith 追踪（LangChain 03 章 / LangGraph 04 章 9.1）**已经接入，默认关** —— 改 `.env` 三行即可开启，
+用法见 `CLAUDE.md` 的「调试：LangSmith 追踪」。
+
+---
+
+### 常见卡点速查
+
+完整版在 `CLAUDE.md` 的「关键 API 陷阱」，这里只列最容易撞的：
+
+1. `context` 是 `invoke` 的独立参数，**不在 config 里**。放错位置 `runtime.context` 就是 `None`。
+2. `runtime.context` 可能为 `None`，钩子里必须兜底。
+3. `ModelRequest` 不可变，改字段用 `override()`；`override` 是**替换**语义，追加内容要自己拼。
+4. `create_agent` 收中间件**实例**，不是类。
+5. 假模型必须实现 `bind_tools`，否则 `NotImplementedError`。
+6. `SqliteSaver.from_conn_string()` 是上下文管理器，直接传给 `create_agent` 会报 `Invalid checkpointer`。
+7. `hook_config` 只用于 `can_jump_to`，不能写成无参装饰器。
+
+---
+
+---
+
+## 知识点总结
+
+本项目用到的 LangChain 1.x 知识。
 
 > **这份文档只讲项目代码里真实用到的知识点。**
 > 课件原文在 `courseware/`，两套讲义：LangChain 1.x 的 10 章 PDF（`courseware/langChain/`）+
 > LangGraph 专项 6 篇 Markdown（`courseware/langGraph/`）；本文把它们压缩成「一次调用到底发生了什么」这一条主线。
 >
-> 与 [`LEARNING.md`](LEARNING.md) 的分工：
-> - `LEARNING.md` 是**索引** —— 告诉你每个知识点在哪一章、对应哪些源码文件。
+> 与 [上文学习地图](#学习地图) 的分工：
+> - 上文学习地图是**索引** —— 告诉你每个知识点在哪一章、对应哪些源码文件。
 > - 本文是**知识本体** —— API 是什么、怎么写、坑在哪。可以当速查手册用。
 >
 > 标注说明：
@@ -15,7 +258,7 @@
 
 ---
 
-## 目录
+### 目录
 
 | 章 | 内容 | 主要课件来源 |
 |---|---|---|
@@ -33,7 +276,7 @@
 
 ---
 
-## 一、一次调用的完整数据流
+### 一、一次调用的完整数据流
 
 理解了这个流程图，下面的知识点就都有挂靠点了。
 
@@ -82,7 +325,7 @@
 
 ---
 
-## 二、包结构
+### 二、包结构
 
 📘 01 章 2.3 —— 1.x 把包结构拆清了：装哪个用哪个，不必把整个生态都装上。
 
@@ -96,9 +339,9 @@
 
 ---
 
-## 三、模型与消息（02 / 04 章）
+### 三、模型与消息（02 / 04 章）
 
-### 3.1 `init_chat_model`：1.x 统一的模型创建入口
+#### 3.1 `init_chat_model`：1.x 统一的模型创建入口
 
 **是什么**：按模型标识自动挑选底层驱动类（`ChatOpenAI` / `ChatDeepSeek` …），不必记每个供应商各自的类名和参数写法。
 
@@ -146,7 +389,7 @@ return init_chat_model(**kwargs)
   o1 没传时自动设 1），但非 OpenAI 兼容的原生集成不一定有这层保护。
 - 📘 02 章的 temperature 分档：`0.0-0.3` 用于要一致性/准确性的任务（数据提取、分类、代码生成）；`0.5-0.7` 平衡；`0.8-1.5` 创造性。项目取 0.3。
 
-### 3.2 `.invoke()` 与 `.stream()`
+#### 3.2 `.invoke()` 与 `.stream()`
 
 | | `.invoke()` | `.stream()` |
 |---|---|---|
@@ -164,7 +407,7 @@ def invoke(self, input, config=None, *, stop=None, **kwargs) -> AIMessage: ...
 - 🧩 `chunk.content` 可能是字符串也可能是内容块列表，项目两处都先 `isinstance(..., str)` 判断再取
   （过滤逻辑现在在 `runtime/events.py` 的 `ThinkFilter`）。
 
-### 3.3 消息四角色
+#### 3.3 消息四角色
 
 📘 04 章第 4 页角色表：
 
@@ -184,7 +427,7 @@ def invoke(self, input, config=None, *, stop=None, **kwargs) -> AIMessage: ...
 - 📘 04 章：`content` 是唯一必填字段，**字段名可以省略** —— `SystemMessage("你是助手")` 等价于 `SystemMessage(content="...")`。
 - 📘 04 章：`name` / `id` 元数据字段**是否生效取决于模型供应商** —— DeepSeek 官方声明支持 `name`，实测模型识别不了。别把名字字段当可靠能力用。
 
-### 3.4 `.content` / `.text` / `.content_blocks`
+#### 3.4 `.content` / `.text` / `.content_blocks`
 
 | 属性 | 含义 | 项目用在哪 |
 |---|---|---|
@@ -196,7 +439,7 @@ def invoke(self, input, config=None, *, stop=None, **kwargs) -> AIMessage: ...
 - 📘 04 章：`content_blocks` 是**懒加载**的，调用时才解析；需要拿「思维链」或「引用」信息时**优先检查 `content_blocks` 而不是 `content`** —— 不同供应商的思维链位置不同（DeepSeek 在 `additional_kwargs.reasoning_content`）。
 - 🧩 课件对 `.text` 与 `.content` 的差别**没有明确说明**（02 章流式示例用 `chunk.text`，04 章流式示例用 `chunk.content`，两处不一致）。项目只在取系统提示词纯文本这一处用 `.text`，其余一律 `.content`。
 
-### 3.5 提示词模板（项目未使用）
+#### 3.5 提示词模板（项目未使用）
 
 📘 04 章 28-31 页的 `ChatPromptTemplate`：
 
@@ -220,7 +463,7 @@ prompt = chat_template.invoke({"name": "小明", "user_input": "你叫什么名�
 
 **坑**：📘 04 章 —— 在 `XxxMessage` 对象里不能有占位符，`SystemMessage(content="{word}")` 喂给 `from_messages` 时 `{word}` 不会被替换。
 
-### 3.6 模型是无状态的
+#### 3.6 模型是无状态的
 
 📘 04 章 16 页的关键规则：**每次调用必须传递完整的对话历史**。
 
@@ -236,9 +479,9 @@ checkpointer 自动完成「读历史 → 追加 → 调模型 → 存历史」�
 
 ---
 
-## 四、工具（05 章）
+### 四、工具（05 章）
 
-### 4.1 工具调用的四步流程
+#### 4.1 工具调用的四步流程
 
 📘 05 章 1.3：
 
@@ -252,7 +495,7 @@ checkpointer 自动完成「读历史 → 追加 → 调模型 → 存历史」�
 **项目里怎么用**：项目不手写这个循环，交给 `create_agent`（`agent/graph.py:516`）。
 只在**闸门拦截**这一处手工构造 ToolMessage（`custom.py:134`）。
 
-### 4.2 `@tool` 装饰器
+#### 4.2 `@tool` 装饰器
 
 📘 05 章第 2 页：
 
@@ -282,7 +525,7 @@ result = get_weather.invoke({"city": "北京"})
 - 📘 05 章：`config` / `runtime` 是 LangChain 内部保留参数名，别用作工具参数名。
 - 🧩 `agent/tools/__init__.py:12-14`：「用 `@tool` 装饰过的函数**如果不登记进 `ALL_TOOLS`，模型根本看不到它** —— 工具写好了不登记，等于没写。」
 
-### 4.3 docstring 就是给模型看的说明书
+#### 4.3 docstring 就是给模型看的说明书
 
 📘 05 章第 9 页，查看真实解析结果：
 
@@ -324,7 +567,7 @@ rprint(convert_to_openai_tool(get_weather))
   docstring 里写了签名里没有的参数 → `ValueError: Arg city in docstring not found in function signature.`。
 - 📘 05 章：docstring 写了参数、但该参数**没有类型注解** → 报错。
 
-### 4.4 参数类型 → 自动生成 JSON Schema
+#### 4.4 参数类型 → 自动生成 JSON Schema
 
 📘 05 章 13-14 页实测规律：
 
@@ -349,7 +592,7 @@ rprint(convert_to_openai_tool(get_weather))
 - Pydantic `args_schema`：`class WeatherInput(BaseModel): unit: Literal["celsius","fahrenheit"] = Field(default="celsius", description="气温单位")` → `@tool(args_schema=WeatherInput)`
 - JSON Schema 字典：`@tool(args_schema={...})` —— 📘 05 章提醒，传的只能是 `parameters` 那一段，**不是整个 `{"type":"function",...}` 外壳**。
 
-### 4.5 工具描述的三个组成部分
+#### 4.5 工具描述的三个组成部分
 
 `bind_tools` 最终调 `convert_to_openai_tool` 生成三段式，模型据此决定「调不调、调哪个、参数怎么填」：
 
@@ -365,7 +608,7 @@ args schema 参数 JSON Schema
 **📘 强制使用工具 `tool_choice`**（项目未用）：`none` / `auto`（默认）/ `required` / 指定工具名。
 项目对「必须汇报」的约束写在系统提示词里，不是靠 `tool_choice` 强逼。
 
-### 4.6 ToolMessage，以及「拦截也必须补」
+#### 4.6 ToolMessage，以及「拦截也必须补」
 
 **协议要求**：每个 `tool_call` 都必须有对应的 `ToolMessage`，靠 `tool_call_id` 配对。
 
@@ -398,7 +641,7 @@ ToolMessage(
    都已有 ToolMessage 回应 → 判定为「人工注入的工具消息」→ 跳回模型节点重新回答 →
    agent 改用文字给结论。顺手补一条 AIMessage 会改变路由，模型就不再重新回答。
 
-### 4.7 沙箱与上下文保护（🧩 课件未讲，项目自加）
+#### 4.7 沙箱与上下文保护（🧩 课件未讲，项目自加）
 
 ```python
 SANDBOX = DATA_DIR.resolve()          # agent/tools/files.py
@@ -434,7 +677,7 @@ def _resolve(path: str) -> Path:
 - **记忆库禁读**（`memory.sqlite` 及其 WAL/SHM）—— 二进制读了也没意义，还触发上面的坑；列表工具也把它滤掉，免得模型去读。
 - **原子写** —— 先写 `xxx.tmp` 再 `os.replace` 覆盖，中断时不会留下半截文件被当成正常内容读进去。
 
-### 4.8 课件的五条实践经验（📘 05 章 6 节）
+#### 4.8 课件的五条实践经验（📘 05 章 6 节）
 
 | # | 守则 | 项目现状 |
 |---|---|---|
@@ -453,9 +696,9 @@ def _resolve(path: str) -> Path:
 
 ---
 
-## 五、Agent（07 章）
+### 五、Agent（07 章）
 
-### 5.1 `create_agent` 是「编译好的图」，不是类
+#### 5.1 `create_agent` 是「编译好的图」，不是类
 
 📘 07 章 1.4.2：
 
@@ -514,7 +757,7 @@ return create_agent(
 - 📘 07 章：模型参数既可以传字符串也可以传模型对象。项目一律走**模型对象**路线（`init_chat_model`），
   因为裸字符串写法没有 `model_provider` 参数，课件也没讲怎么指定供应商。
 
-### 5.2 Agent 循环与结束判据
+#### 5.2 Agent 循环与结束判据
 
 📘 07 章 P21-23：
 
@@ -532,7 +775,7 @@ return create_agent(
 
 前提是模型每轮的 tool_calls 都被 ToolMessage 回应过，否则最后一条不是 AIMessage。
 
-### 5.3 系统提示词 `system_prompt`
+#### 5.3 系统提示词 `system_prompt`
 
 📘 07 章 P28-30：可以传字符串，也可以传 `SystemMessage` 对象。三条建议：明确角色、定义输出格式、说明何时使用工具。
 
@@ -558,13 +801,13 @@ SYSTEM_PROMPT = """你是一个自动化日常事务助手。
 
 📘 07 章 P29：提示词分静态与动态，**动态必须借助中间件**。项目 = 静态 `SYSTEM_PROMPT` + `ContextInjectionMiddleware` 动态注入。
 
-### 5.4 `name`：运行时身份 ID
+#### 5.4 `name`：运行时身份 ID
 
 📘 07 章 P27：设置后 Agent 产生的 AIMessage 会携带该 name，用于流式归因、消息身份标记、trace 可读性、前端展示、日志检索。
 
 🧩 项目用 `name="automation_agent"`，注释定位为「标识、日志和调试」，并注明「不会自动改变 Agent 的推理能力」。
 
-### 5.5 `stream_mode` 七种模式
+#### 5.5 `stream_mode` 七种模式
 
 📘 07 章 P68 / P75 对照表：
 
@@ -594,7 +837,7 @@ WebSocket 事件流由 `runtime/consumer.py` 消费 `messages`、`custom` 与 `v
 - 🧩 `values` 每步推整个状态字典，`messages` 列表随轮次线性膨胀。多模式调用时要用 `mode` 分流，不能把两种 payload 混着解。
 - 🧩 `meta` 里带 `langgraph_node`，用它过滤中间件噪音 —— 判定逻辑在 `runtime/events.py` 的 `is_hint_node`。
 
-### 5.6 `invoke` 与 `stream` 的返回值差异
+#### 5.6 `invoke` 与 `stream` 的返回值差异
 
 ```python
 # invoke：返回最终状态字典
@@ -608,7 +851,7 @@ for chunk in agent.stream({"messages": [...]}, stream_mode="values"): ...
 for chunk in agent.stream({"messages": [...]}, stream_mode="messages"): ...
 ```
 
-### 5.7 结构化输出 `response_format`：1.x 必须显式包策略类
+#### 5.7 结构化输出 `response_format`：1.x 必须显式包策略类
 
 📘 07 章 P36-39，四种策略：
 
@@ -651,7 +894,7 @@ ToolStrategy(
   设了 `tool_message_content` 才变简短。无论怎么设，`result["structured_response"]` 里的数据都正确。
 - 📘 07 章 P43：系统提示词里结构化输出的提示要放在**最后**，放前面可能导致后面的工具不再被调用。
 
-### 5.8 限次：`recursion_limit` vs 中间件
+#### 5.8 限次：`recursion_limit` vs 中间件
 
 📘 07 章 P26：
 
@@ -663,9 +906,9 @@ config = {"recursion_limit": 5}   # 最多 5 步
 
 ---
 
-## 六、中间件（08 章）—— 本项目精华
+### 六、中间件（08 章）—— 本项目精华
 
-### 6.1 中间件是什么
+#### 6.1 中间件是什么
 
 📘 08 章 1.1：中间件是挂在 `create_agent()` 执行流程关键节点上的扩展点，
 在不改主流程源码的前提下插入、修改或替换行为。
@@ -683,7 +926,7 @@ config = {"recursion_limit": 5}   # 最多 5 步
 | `ContextInjectionMiddleware` | 转换（改提示词） | `before_model` + `wrap_model_call` |
 | `TimingMiddleware` | 日志与分析 | `after_agent` |
 
-### 6.2 六个钩子
+#### 6.2 六个钩子
 
 📘 08 章 5.2：
 
@@ -713,7 +956,7 @@ config = {"recursion_limit": 5}   # 最多 5 步
 **时机关系**（📘 08 章 5.3.1）：`before_agent` 先于 `before_model`；`after_agent` 晚于 `after_model`。
 `after_agent` 是**整轮 Agent 跑完**才触发，不是「一轮模型调用后」。
 
-### 6.3 执行顺序：三条规则（📘 08 章 5.6，重点）
+#### 6.3 执行顺序：三条规则（📘 08 章 5.6，重点）
 
 ```
 before_* 钩子函数：从前到后执行
@@ -753,7 +996,7 @@ middleware = [
 - 🧩 `graph.py:277-285` 自注：**中间件的排列顺序可能影响重试与调用次数统计之间的关系** —— 重试会额外产生模型/工具调用。
 - 🧩 `middleware` 必须是**扁平列表**，项目用 `*LIMITS` / `*RETRY` 解包。写 `middleware=[LIMITS, RETRY]` 会塞进两个列表对象。
 
-### 6.4 Node-style vs Wrap-style 怎么选
+#### 6.4 Node-style vs Wrap-style 怎么选
 
 | | Node-style | Wrap-style |
 |---|---|---|
@@ -777,7 +1020,7 @@ def wrap_model_call(self, request, handler):
 
 📘 08 章 5.5 的选型口诀：**单钩子用装饰器，多钩子用类**。
 
-### 6.5 怎么写自定义中间件
+#### 6.5 怎么写自定义中间件
 
 📘 08 章 5.3.1 的三条硬规则：
 1. **必须继承 `AgentMiddleware`**（固定）
@@ -811,7 +1054,7 @@ class TaskGateMiddleware(AgentMiddleware):
 📘 08 章 5.3.2：**装饰器写法与类写法底层等价** —— 装饰器会基于你重写的方法构造一个 `AgentMiddleware` 子类实例。
 但 🧩 装饰器版**拿不到实例属性**（`__dict__` 为空），想做自省/调试/复杂配置就别用闭包。项目全走类写法。
 
-### 6.6 Node-style 返回值语义
+#### 6.6 Node-style 返回值语义
 
 📘 08 章 5.3.4：
 
@@ -825,7 +1068,7 @@ class TaskGateMiddleware(AgentMiddleware):
 
 🧩 项目只用 `None`（放行）和 dict（追加消息），**没用 `jump_to`**。
 
-### 6.7 `can_jump_to` 与 `hook_config`
+#### 6.7 `can_jump_to` 与 `hook_config`
 
 📘 08 章 5.3.5：
 
@@ -849,7 +1092,7 @@ class MyMiddleware(AgentMiddleware):
 - 📘 08 章：`after_model` 跳回 `"model"` 会造成**无限重跳**，必须自建防重入机制（课件案例用「已注入过就不再跳」判断）。
 - 🧩 `hook_config` **只用于 `can_jump_to`**，无参装饰器写法是错的。项目未使用这两者。
 
-### 6.8 `ModelRequest` 不可变，`override()` 是替换语义
+#### 6.8 `ModelRequest` 不可变，`override()` 是替换语义
 
 📘 08 章 5.4：
 
@@ -889,7 +1132,7 @@ return handler(new_request)
 - 📘 08 章：`ModelRequest` 的 `messages` **不含 system message**（系统消息单独在 `system_message` 字段），所以改提示词要走 `system_message` + `override()`。
 - 📘 08 章：`override(system_prompt=...)` 虽仍可用但已标 deprecated，应改用 `system_message=`；两者同时传会抛 `ValueError`。
 
-### 6.9 `runtime.context` 可能为 None（🧩 课件 08 章未讲）
+#### 6.9 `runtime.context` 可能为 None（🧩 课件 08 章未讲）
 
 ```python
 def _ctx(runtime: Runtime) -> AgentContext:      # agent/middleware/custom.py:48
@@ -905,7 +1148,7 @@ def _ctx(runtime: Runtime) -> AgentContext:      # agent/middleware/custom.py:48
 
 **🧩 项目约定**：新增中间件钩子时**一律用 `_ctx(runtime)`**，不要直接访问 `runtime.context`。
 
-### 6.10 项目用到的六个内置中间件
+#### 6.10 项目用到的六个内置中间件
 
 | 中间件 | 参数 | 作用 | 课件 |
 |---|---|---|---|
@@ -928,7 +1171,7 @@ def _ctx(runtime: Runtime) -> AgentContext:      # agent/middleware/custom.py:48
 - 📘 08 章 3.8：`ContextEditingMiddleware` **不会更改持久化的消息列表**，所以验证效果要看 `usage_metadata` 而不是看 messages。
   🧩 `clear_tool_inputs` 这个参数课件未列出，是项目自用的扩展项。
 
-### 6.11 未启用但值得加的三个内置中间件
+#### 6.11 未启用但值得加的三个内置中间件
 
 | 中间件 | 签名 | 为什么加 / 为什么不加 |
 |---|---|---|
@@ -939,7 +1182,7 @@ def _ctx(runtime: Runtime) -> AgentContext:      # agent/middleware/custom.py:48
 📘 08 章 2.3 补充：`SummarizationMiddleware` 的摘要阈值经验值（4k 窗口设 3000、8k 设 6000、16k 设 12000），
 要给工具调用和系统提示留余量。
 
-### 6.12 PII 脱敏（已启用，`agent/middleware/pii.py`）
+#### 6.12 PII 脱敏（已启用，`agent/middleware/pii.py`）
 
 📘 08 章 2.3 提到的内置中间件，课件没展开。
 
@@ -988,7 +1231,7 @@ PIIMiddleware("id_card_cn",  strategy="redact", detector=ID_CARD_CN_PATTERN, ...
 - 🧩 开关是 `.env` 的 `PII_MASKING`（默认 `1`）。
   想让 agent 处理一份本来就该被它看到的通讯录时改成 `0`。
 
-### 6.13 事件桥接（`agent/middleware/events.py`）
+#### 6.13 事件桥接（`agent/middleware/events.py`）
 
 📘 08 章 5.3 的 wrap-style 钩子。桌面版的事件源。
 
@@ -1032,9 +1275,9 @@ wrap-style 钩子是洋葱结构，第一个定义的最外层，所以它包住
 
 ---
 
-## 七、上下文与记忆（09 章）
+### 七、上下文与记忆（09 章）
 
-### 7.1 四个概念的分工（📘 09 章 1.2.2，本章骨架）
+#### 7.1 四个概念的分工（📘 09 章 1.2.2，本章骨架）
 
 | 上下文类型 | 描述 | 可变性 | 生命周期 | 访问方法 | 项目载体 |
 |---|---|---|---|---|---|
@@ -1044,7 +1287,7 @@ wrap-style 钩子是洋葱结构，第一个定义的最外层，所以它包住
 
 **checkpointer 不在这张表里** —— 它是 state 的**持久化机制**（把 state 存成检查点快照）。
 
-### 7.2 短期记忆 = State + Checkpointer + Thread ID
+#### 7.2 短期记忆 = State + Checkpointer + Thread ID
 
 📘 09 章 PAGE 6 原文：
 
@@ -1059,7 +1302,7 @@ Thread ID  ：用于唯一标识 State，LangChain 运行时会按照 thread_id 
 📘 09 章 1.3.2 明确：**1.x 通过 state 和 store 构建记忆系统**，没有专门的记忆类 ——
 记忆由 checkpointer 持久化 state 来实现。
 
-### 7.3 checkpointer 自动管理历史（📘 09 章 12-13 页）
+#### 7.3 checkpointer 自动管理历史（📘 09 章 12-13 页）
 
 ```
 ① 读取之前的历史
@@ -1072,7 +1315,7 @@ Thread ID  ：用于唯一标识 State，LangChain 运行时会按照 thread_id 
 
 📘 09 章 10 页强调：「所有消息历史都会自动追加到 AgentState 的 messages 字段中，**无需手动维护**」—— 别自己拼接历史消息，那会重复。
 
-### 7.4 `InMemorySaver` vs `SqliteSaver`
+#### 7.4 `InMemorySaver` vs `SqliteSaver`
 
 📘 09 章 PAGE 11：
 
@@ -1097,7 +1340,7 @@ saver.setup()          # 建表，重复执行不会重建（Create If Not Exist
 - 📘 09 章 14 页：**`InMemorySaver` 没有提供删除 API** —— 想清空某会话历史只能换 thread_id。
 - 🧩 `graph.py:404-405` 自注：「当前实现没有显式关闭 `conn` 的逻辑，长期运行时应由应用管理连接生命周期」。
 
-### 7.5 `SqliteSaver.from_conn_string()` 是上下文管理器（🧩 项目踩过）
+#### 7.5 `SqliteSaver.from_conn_string()` 是上下文管理器（🧩 项目踩过）
 
 实测 `langgraph-checkpoint-sqlite 3.1.2`：
 
@@ -1115,7 +1358,7 @@ def from_conn_string(cls, conn_string: str) -> Iterator[SqliteSaver]:
 （📘 09 章只给了 Postgres 版本：
 `with PostgresSaver.from_conn_string(DB_URL) as checkpointer: checkpointer.setup()`）
 
-### 7.6 `thread_id` 如何隔离记忆
+#### 7.6 `thread_id` 如何隔离记忆
 
 📘 09 章 13 页的正误对照：
 
@@ -1140,7 +1383,7 @@ agent.invoke({...}, config)  # 记得！
 | `runner.run_task()` 不传 | `task-{随机8位}` | 一次性，不留痕 |
 | 显式传 thread_id | 调用方自己给 | 同值即共享记忆 |
 
-### 7.7 静态运行时上下文：`context_schema=` 定义，`context=` 传入
+#### 7.7 静态运行时上下文：`context_schema=` 定义，`context=` 传入
 
 📘 09 章 PAGE 60-62：
 
@@ -1201,7 +1444,7 @@ agent.invoke(msgs, {"configurable": {..., "context": ctx}})          # ❌
 
 **🧩 `thread_id` 不放在 context 里** —— 它是 checkpointer 使用的会话标识，走 `config["configurable"]["thread_id"]`。
 
-### 7.8 在钩子里读 context 的三种方式
+#### 7.8 在钩子里读 context 的三种方式
 
 📘 09 章 PAGE 57-58 / PAGE 72：
 
@@ -1235,7 +1478,7 @@ def personalized_prompt(request: ModelRequest) -> str:
   项目是**追加**到末尾（保留原有 `SYSTEM_PROMPT`）。
 - 📘 09 章 74 页：`dynamic_prompt` **不会更改消息列表**，所以消息列表里看不到相关提示词。
 
-### 7.9 记忆治理三路
+#### 7.9 记忆治理三路
 
 📘 09 章 2.4 —— state 会无限增长，必须治理：
 
@@ -1252,7 +1495,7 @@ def personalized_prompt(request: ModelRequest) -> str:
 **🧩 项目走的是另一条路** —— 工具结果清理（`ContextEditingMiddleware` + `ClearToolUsesEdit`），
 属于 08 章 3.8，不是裁剪/删除/摘要。这条路还没走。
 
-### 7.10 长期记忆 store（✅ 项目已启用）
+#### 7.10 长期记忆 store（✅ 项目已启用）
 
 📘 09 章 PAGE 40-44 —— 四层架构 `store → namespace → key → value`：
 
@@ -1287,7 +1530,7 @@ Store 自带的 `created_at` / `updated_at` 作为展示时间；相同作用域
 
 ---
 
-## 八、LangGraph 图运行时（`courseware/langGraph/`）
+### 八、LangGraph 图运行时（`courseware/langGraph/`）
 
 前七章讲「LangChain 的 API 怎么用」，这一章讲**底下那层图运行时** ——
 项目每个 Agent 都是一张 LangGraph 状态图，只是图是 `create_agent` 替你画的。
@@ -1295,7 +1538,7 @@ Store 自带的 `created_at` / `updated_at` 作为展示时间；相同作用域
 > 📘 标注约定：本章的 `LG XX 章` 指 `courseware/langGraph/` 里的专项课件
 > （6 篇 Markdown，章节号 1-13 连续），与前面 LangChain PDF 课件的 01-10 章**不是同一套编号**。
 
-### 8.1 项目跑的那张图长什么样（实测）
+#### 8.1 项目跑的那张图长什么样（实测）
 
 `create_agent()` 返回的 `CompiledStateGraph` 底层就是 `StateGraph` 编译出的 Pregel 图。
 实测 `agent.get_graph()`：
@@ -1323,7 +1566,7 @@ print(agent.get_graph().draw_mermaid())   # 直接把这张图画出来
 是否都已被回应**。补了 ToolMessage → 全部已回应 → 判定为「人工注入的工具消息」→ 从 `model` 节点重新跑一轮；
 顺手补一条 AIMessage → 路由变成走 `tools` → 模型不再重新回答。
 
-### 8.2 State 与 Reducer
+#### 8.2 State 与 Reducer
 
 📘 LG 01 章 3.1-3.5（状态定义、Reducer、节点访问 State、预定义状态）
 
@@ -1350,7 +1593,7 @@ print(agent.get_graph().draw_mermaid())   # 直接把这张图画出来
 Node-style 钩子返回 `dict` 就是一次 state 更新（见 6.6）。
 `TaskGateMiddleware` 返回的 `{"messages": [ToolMessage(...)]}` 走的就是 `messages` 这个 channel。
 
-### 8.3 可恢复执行：检查点存的是「每一步的快照」
+#### 8.3 可恢复执行：检查点存的是「每一步的快照」
 
 📘 LG 03 章 6.1-6.5
 
@@ -1374,7 +1617,7 @@ list(agent.get_state_history(config)) # → 历史快照列表
 
 **🧩 项目没显式设模式**，用默认的 `async` + `SqliteSaver`（`graph.py:292`）。
 
-### 8.4 节点容错：LangGraph 的 RetryPolicy vs 项目的中间件重试
+#### 8.4 节点容错：LangGraph 的 RetryPolicy vs 项目的中间件重试
 
 📘 LG 02 章 5.1-5.7
 
@@ -1398,7 +1641,7 @@ LangGraph 在**节点层**提供三种异常处理机制，执行顺序是：
 选中间件而不是节点策略，是因为**错误消息可控** —— 工具失败时给模型一句能照做的中文说明，
 而不是 `failed after 3 attempts ... Please try again.`（见 4.7）。
 
-### 8.5 图里的运行时上下文
+#### 8.5 图里的运行时上下文
 
 📘 LG 03 章 7.3
 
@@ -1409,7 +1652,7 @@ LangGraph 在**节点层**提供三种异常处理机制，执行顺序是：
 `agent/graph.py:609` 声明、`runtime/runner.py:165` 传入。
 `runtime.context` 可能为 `None` 是因为 context 是可选参数（见 6.9）。
 
-### 8.6 中断与部署（项目未接）
+#### 8.6 中断与部署（项目未接）
 
 📘 LG 04 章 8-10
 
@@ -1425,9 +1668,9 @@ LangGraph 在**节点层**提供三种异常处理机制，执行顺序是：
 
 **🧩 中断 ≠ 桌面版的「取消」**：桌面版第一步做的是**协作式取消**
 （消费循环每轮检查标志位后 `break`），不是 `interrupt()`。
-后者要设计暂停点并处理检查点恢复，是另一件事（见 `PLAN.md`）。
+后者要设计暂停点并处理检查点恢复，是另一件事（见 `IMPLEMENTATION_HISTORY.md`）。
 
-### 8.7 子图与设计模式（项目未接）
+#### 8.7 子图与设计模式（项目未接）
 
 📘 LG 05 章 12-13
 
@@ -1438,7 +1681,7 @@ LangGraph 在**节点层**提供三种异常处理机制，执行顺序是：
 **🧩 项目现状**：单张 ReAct 循环图（`model ⇄ tools`）。路由模式天然具备
 （模型决定调不调工具），编排者-工人要手写 `StateGraph`。
 
-### 8.8 一张表看清用到的 / 没用到
+#### 8.8 一张表看清用到的 / 没用到
 
 | LangGraph 能力 | 项目 |
 |---|---|
@@ -1457,11 +1700,11 @@ LangGraph 在**节点层**提供三种异常处理机制，执行顺序是：
 
 ---
 
-## 九、项目自研的运行时外壳（课件未覆盖）
+### 九、项目自研的运行时外壳（课件未覆盖）
 
 这一层没有课件对应，是项目自己实现的部分。
 
-### 9.1 共享 Agent 单例与调用路径
+#### 9.1 共享 Agent 单例与调用路径
 
 **设计要点**：`get_agent()` 提供进程内共享的 Agent 单例。定时任务和 Python 调用方通过
 `run_task()` 调用 `agent.invoke()`；WebSocket 端点复用同一实例，由 `StreamConsumer` 调用
@@ -1480,7 +1723,7 @@ def get_agent():
 **为什么必须复用**：每次 `build_agent()` 会多开一条 SQLite 连接、多建一套中间件，
 而且不同 Agent 的 thread_id 记忆是隔离的，换 Agent 等于把之前的会话记忆丢掉。
 
-### 9.2 定时必须自己接 APScheduler
+#### 9.2 定时必须自己接 APScheduler
 
 **LangGraph 1.x 本地没有内置 cron**（`langgraph_sdk` 也未导出 cron，那是云端 LangGraph Platform 的能力）。
 
@@ -1488,7 +1731,7 @@ def get_agent():
 CronTrigger.from_crontab(cron_expr, timezone=RUNTIME.timezone)   # 标准 5 段格式
 ```
 
-### 9.3 FastAPI 用 `lifespan` 而不是 `@app.on_event`
+#### 9.3 FastAPI 用 `lifespan` 而不是 `@app.on_event`
 
 📘 课件未覆盖。FastAPI 0.135 已废弃 `@app.on_event`（🧩 记在 `CLAUDE.md` 陷阱 11）：
 
@@ -1500,7 +1743,7 @@ async def lifespan(app):
     # 清理逻辑放 yield 后
 ```
 
-### 9.4 配置层：`.env` 覆盖环境变量，所以命令行开关要走独立通道
+#### 9.4 配置层：`.env` 覆盖环境变量，所以命令行开关要走独立通道
 
 🧩 `agent/config.py` 的 `set_cli_override()`：
 
@@ -1520,12 +1763,12 @@ def set_cli_override(name: str, value: str) -> None:
 `server.py` 在模块导入时就读了 `RUNTIME.scheduler_enabled` 做启动钩子，
 所以 `__main__.py` 里 `--no-schedule` 要先写覆盖再 `importlib.reload(agent.config)` 和 `reload(server)`。
 
-### 9.5 明确请求通知时才使用 `notify` / `notify_summary`
+#### 9.5 明确请求通知时才使用 `notify` / `notify_summary`
 
 🧩 项目约定：普通结果直接回复当前聊天，只有用户明确要求外部通知或推送时才调用通知工具。
 确实需要通知时一律走工具，不直接 `print`；`print` 只在 `notify.py` 内部做未配置 webhook 时的降级输出使用。
 
-### 9.6 事件模型与归一化层（`runtime/events.py`）
+#### 9.6 事件模型与归一化层（`runtime/events.py`）
 
 🧩 项目自研，课件未覆盖。是桌面版的事件协议。
 
@@ -1571,7 +1814,7 @@ def set_cli_override(name: str, value: str) -> None:
 - 🧩 `AIMessageChunk` 的 `content` 可能是内容块列表（多模态），非字符串形态要直接跳过。
 - 🧩 一次 run 一个 `StreamNormalizer` 实例 —— `ThinkFilter` 的缓冲跨 chunk 累积，换实例等于清零。
 
-### 9.7 同步流消费器（`runtime/consumer.py`）
+#### 9.7 同步流消费器（`runtime/consumer.py`）
 
 🧩 项目自研，桌面版改造计划的阶段 3。
 
@@ -1636,7 +1879,7 @@ model.text 是归一化层滤过思考块的正文，那才是用户该看到的
 **取消是协作式的**：置位 `cancel_event` 后，消费循环在**下一次迭代**时检查到并 break ——
 正在跑的那一步（模型调用或工具执行）会做完。
 
-### 9.8 Run Manager（`runtime/runs.py`）
+#### 9.8 Run Manager（`runtime/runs.py`）
 
 🧩 项目自研，桌面版改造计划的阶段 4。职责单一：**run 的生命周期**，不碰 agent、不碰事件格式。
 
@@ -1680,7 +1923,7 @@ model.text 是归一化层滤过思考块的正文，那才是用户该看到的
 - 🧩 `RunBusyError` 要由调用方捕获并转成 `run.error` 事件 ——
   Run Manager 自己不发事件，它不碰事件格式。
 
-### 9.9 WebSocket 事件流端点（`runtime/server.py` 的 `/ws`）
+#### 9.9 WebSocket 事件流端点（`runtime/server.py` 的 `/ws`）
 
 🧩 项目自研，桌面版改造计划的阶段 5。
 
@@ -1725,7 +1968,7 @@ model.text 是归一化层滤过思考块的正文，那才是用户该看到的
 
 ---
 
-## 十、课件里有、项目还没用的
+### 十、课件里有、项目还没用的
 
 | 课件章 | 内容 | 项目现状 | 建议 |
 |---|---|---|---|
@@ -1743,7 +1986,7 @@ model.text 是归一化层滤过思考块的正文，那才是用户该看到的
 | LG 05 章 12 子图 | 单张图 | 等任务表长出多步骤工作流再拆 |
 | LG 05 章 13 设计模式 | 单一 ReAct 循环 | 编排者-工人 / 评估者-优化者要手写 `StateGraph` |
 
-### 10.1 LangSmith 追踪（已接入，默认关）
+#### 10.1 LangSmith 追踪（已接入，默认关）
 
 📘 LangChain 03 章 / LangGraph 04 章 9.1。看每次 invoke 的完整 trace：每一步的输入输出、耗时、token 用量。
 
@@ -1779,7 +2022,7 @@ LANGSMITH_PROJECT=automation-agent
 
 ---
 
-## 十一、踩坑速查（按症状索引）
+### 十一、踩坑速查（按症状索引）
 
 | 症状 | 原因 | 修法 | 出处 |
 |---|---|---|---|
@@ -1806,4 +2049,3 @@ LANGSMITH_PROJECT=automation-agent
 | 不知道 agent 的图长什么样 | —— | `agent.get_graph().draw_mermaid()` | 🧩 实测 |
 
 ---
-

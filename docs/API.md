@@ -1,0 +1,46 @@
+# API 接口
+
+## 19. API 接口需求
+
+### 19.1 接口设计原则
+
+- 使用统一的请求与响应结构。
+- 使用明确的业务错误码。
+- 支持参数校验。
+- WebSocket 事件携带协议版本；HTTP 接口演进时保持兼容。
+- 区分任务启动命令与运行状态。
+- 长时间任务通过 WebSocket 事件流反馈。
+- 本地服务默认不对外网开放。
+
+### 19.2 核心接口
+
+沿用当前 FastAPI 路由，不另建 `/api/v1` 服务或 SSE 通道。桌面工作台通过 `/ws` 发送 `run.start`、`cancel`、`approval.respond`，并接收结构化运行事件。Rust 宿主负责 sidecar 启停、服务地址和模型配置入口。
+
+| 方法 | 接口 | 功能 |
+|---|---|---|
+| GET | `/health` | 服务健康状态与托管 sidecar 就绪校验 |
+| WS | `/ws` | 任务启动、取消、逐次审批及实时事件 |
+| GET | `/threads`、`/threads/messages` | 会话列表与检查点消息 |
+| DELETE | `/threads` | 删除会话及关联运行记录 |
+| GET | `/runs`、`/runs/{run_id}/checks` | 运行历史与开发检查记录 |
+| DELETE | `/runs/{run_id}`、`/runs` | 删除或清空运行历史 |
+| POST | `/repair/recover` | 核对并恢复中断的多文件修复组 |
+| GET、POST | `/memories` | 查询或新增长期记忆 |
+| PUT、DELETE | `/memories/{memory_id}` | 修改或删除长期记忆 |
+| GET | `/tasks`、`/jobs` | 独立服务的定时任务与调度状态 |
+| POST、DELETE | `/tasks`、`/tasks/{name}` | 独立服务的定时任务增删；桌面托管服务禁用 |
+
+计划中的任务暂停与继续、工具和模型查询、Skills、MCP、用量统计等接口，待对应功能实现时按当前 HTTP 和 `/ws` 边界增加；此处不预先指定不存在的路径。
+
+### 19.3 本地通信安全
+
+当前 FastAPI 托管 sidecar：
+
+- 默认绑定 127.0.0.1。
+- 使用随机或受控端口。
+- 使用本地会话认证凭据。
+- 限制允许的请求来源。
+- 校验请求身份。
+- 避免其他本地网页直接调用危险接口。
+
+---
