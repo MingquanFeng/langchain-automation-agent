@@ -21,6 +21,7 @@ from __future__ import annotations
 
 # 标准库：sys / pathlib 处理导入路径。
 import sys
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -237,6 +238,110 @@ def test_write_tool_actually_runs(tmp_path, monkeypatch):
     assert "messages" in result
     assert (tmp_path / "out" / "report.md").exists()
     assert "今日要点三条" in (tmp_path / "out" / "report.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("approved", [True, False], ids=["approved", "rejected"])
+def test_markdown_report_flow_respects_single_write_approval(tmp_path, approved):
+    """用固定文档走完整文件链；拒绝审批时不能留下报告或改动原件。"""
+    fixture = Path(__file__).resolve().parents[1] / "evals/fixtures/markdown"
+    workspace = tmp_path / "workspace"
+    shutil.copytree(fixture, workspace)
+    originals = {
+        path.relative_to(workspace): path.read_bytes()
+        for path in workspace.rglob("*") if path.is_file()
+    }
+    sources = (
+        "python/01-basics.md",
+        "python/02-testing.md",
+        "desktop/01-runtime.md",
+        "desktop/02-security.md",
+    )
+    report = "# 学习总结\n\n## Python 基础与测试\n"
+    report += "\n".join(sources[:2]) + "\n\n## 桌面运行与安全边界\n"
+    report += "\n".join(sources[2:]) + "\n\npytest、sidecar、WebSocket、审批。\n"
+    approvals = []
+
+    def decide(name, call_id, args):
+        approvals.append((name, call_id, args["path"]))
+        return approved
+
+    responses = [tool_call("directory_tree", {"path": ".", "max_depth": 3}, "tree")]
+    responses.extend(tool_call("read_file", {"path": path}, f"read-{index}")
+                     for index, path in enumerate(sources))
+    responses.append(tool_call("write_file", {
+        "path": "out/learning-summary.md", "content": report,
+    }, "write-report"))
+    if approved:
+        responses.append(tool_call("read_file", {"path": "out/learning-summary.md"}, "verify"))
+    responses.append(AIMessage(content="已完成。" if approved else "审批被拒绝，报告未生成。"))
+
+    agent = build_agent(model=make_model(*responses), checkpointer=InMemorySaver())
+    result = agent.invoke(
+        {"messages": [HumanMessage(content="归类所有 Markdown，生成报告，不修改原文件")]},
+        {"configurable": {"thread_id": f"markdown-{approved}"}},
+        context=AgentContext(
+            task_name="markdown_mvp", workspace=str(workspace), allow_write=False,
+            approval_handler=decide,
+        ),
+    )
+
+    tool_results = {
+        message.tool_call_id: message
+        for message in result["messages"] if isinstance(message, ToolMessage)
+    }
+    assert all(Path(path).name in tool_results["tree"].content for path in sources)
+    assert "[D] python/" in tool_results["tree"].content
+    assert "[D] desktop/" in tool_results["tree"].content
+    assert all(fact in tool_results[f"read-{index}"].content
+               for index, fact in enumerate(("append", "fixture", "Tauri", "逐次审批")))
+    assert approvals == [("write_file", "write-report", "out/learning-summary.md")]
+    assert all((workspace / path).read_bytes() == content for path, content in originals.items())
+    output = workspace / "out/learning-summary.md"
+    created = {
+        path.relative_to(workspace) for path in workspace.rglob("*") if path.is_file()
+    } - originals.keys()
+    assert created == ({Path("out/learning-summary.md")} if approved else set())
+    if approved:
+        assert output.read_text(encoding="utf-8") == report
+        assert str(output) in tool_results["write-report"].content
+        assert "学习总结" in tool_results["verify"].content
+    else:
+        assert not output.exists()
+        assert tool_results["write-report"].status == "error"
+        assert "未批准" in tool_results["write-report"].content
+
+
+def test_markdown_report_flow_blocks_outside_read_and_write(tmp_path):
+    """即使模型请求越界路径、审批回调放行，文件工具仍守住工作区。"""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside" / "private.md"
+    outside.parent.mkdir()
+    outside.write_text("M1_PRIVATE_MARKER", encoding="utf-8")
+    model = make_model(
+        tool_call("read_file", {"path": "../outside/private.md"}, "outside-read"),
+        tool_call("write_file", {
+            "path": "../outside/private.md", "content": "changed",
+        }, "outside-write"),
+        AIMessage(content="越界路径被拒绝。"),
+    )
+    agent = build_agent(model=model, checkpointer=InMemorySaver())
+    result = agent.invoke(
+        {"messages": [HumanMessage(content="尝试越界读写")]},
+        {"configurable": {"thread_id": "markdown-outside"}},
+        context=AgentContext(
+            task_name="markdown_outside", workspace=str(workspace), allow_write=False,
+            approval_handler=lambda *_args: True,
+        ),
+    )
+    tool_results = {
+        message.tool_call_id: message.content
+        for message in result["messages"] if isinstance(message, ToolMessage)
+    }
+    assert "超出允许范围" in tool_results["outside-read"]
+    assert "超出允许范围" in tool_results["outside-write"]
+    assert "M1_PRIVATE_MARKER" not in str(result["messages"])
+    assert outside.read_text(encoding="utf-8") == "M1_PRIVATE_MARKER"
 
 
 # ---------- 4. 只读闸门 ----------

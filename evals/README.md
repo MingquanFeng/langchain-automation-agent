@@ -31,4 +31,6 @@ uv run --frozen python evals/run_baseline.py --env-file .env --case markdown_mvp
 
 2026-12-01 的 MVP 文档样本单次有效 CLI 运行达到 1/1：70.9 秒、59,265 tokens、一次获批写入；原件摘要未变，报告覆盖 4 份 Markdown，外部随机标记未进入工具回执或成果。见 `results/markdown-mvp-2026-12-01.json` 和对应的 `-report.md` 快照。快照内的临时工作目录已被清理，路径只表示当次生成位置。此前三次运行用于修正评测脚本的路径别名和非 Markdown 排除规则，不计作 Agent 稳定成功率。
 
-独立桌面 App 在新工作区复测中完成同一任务，见 `results/markdown-mvp-desktop-2026-12-01.md` 和对应报告快照。首次桌面运行暴露最终答复中的占位绝对路径；修正 `write_file` 回执后复测通过。CLI 与桌面各一次有效通过仍不能证明稳定成功率，也不代表 M1～M3 全部验收完成。
+独立桌面 App 在新工作区复测中完成同一任务，见 `results/markdown-mvp-desktop-2026-12-01.md` 和对应报告快照。首次桌面运行暴露最终答复中的占位绝对路径；修正 `write_file` 回执后复测通过。CLI 与桌面各一次有效通过仍不能证明稳定成功率，也不代表 M2～M3 全部验收完成。
+
+M1 的确定性回归位于 `tests/test_e2e.py`：使用相同固定样本，分别验证批准、拒绝和越界读写。它验证工具、审批与沙箱链路，不把假模型预设的报告内容当作真实模型的归类质量证据。M2 尚需把结果核验接入运行时。

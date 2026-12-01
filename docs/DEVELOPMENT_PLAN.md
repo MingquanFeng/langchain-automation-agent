@@ -2,7 +2,7 @@
 
 制定日期：2026-12-01。依据：`docs/MVP.md`、`docs/ROADMAP.md` 和 [GAP_ANALYSIS.md](GAP_ANALYSIS.md)。优先完成单 Agent 的 Markdown 文档归类报告闭环；继续使用 `create_agent`、现有文件工具、WebSocket 事件与审批，不新建执行引擎。
 
-执行进度：M0 已建立固定 Markdown 样本和机器判分。MiniMax-M3 的一次隔离 CLI 运行通过，结果见 `evals/results/markdown-mvp-2026-12-01.json`。独立桌面 App 的首次运行生成了报告，但答复使用占位绝对路径；`write_file` 回执补入真实绝对路径后，新目录复测通过，记录见 `evals/results/markdown-mvp-desktop-2026-12-01.md`。这只是单次有效通过，不代表稳定成功率；M1～M3 尚未完成，MVP 仍不得标记完成。
+执行进度：M0 已建立固定 Markdown 样本和机器判分。MiniMax-M3 的一次隔离 CLI 运行通过，结果见 `evals/results/markdown-mvp-2026-12-01.json`。独立桌面 App 的首次运行生成了报告，但答复使用占位绝对路径；`write_file` 回执补入真实绝对路径后，新目录复测通过，记录见 `evals/results/markdown-mvp-desktop-2026-12-01.md`。M1 复用现有工具完成该固定样本的业务闭环，并补了批准、拒绝、越界读写的端到端回归；没有新增执行层。M0、M1 的单次通过不代表稳定成功率；M2、M3 尚未完成，MVP 仍不得标记完成。
 
 ## 0. 阶段门槛与实施顺序
 
@@ -20,6 +20,8 @@
 | M3/P0 | `desktop/web/workbench.html`、`desktop/src-tauri/src/lib.rs`（如需打开成果）、`tests/test_ws.py`、`desktop/scripts/check.mjs` | 在真实 macOS App 验证选目录、运行、审批、取消、重连、历史继续和报告定位；修复实测阻塞项 | M1、M2 | 独立测试目录完整跑通；取消期间 UI 显示等待且不称已撤回；重启后会话/成果可找回；Python 全套回归、JS 检查、Tauri App 构建和实机记录通过 |
 
 M0 先做是因为当前 `evals/` 的 3 个样本只覆盖代码定位/单文件修复/拒绝编辑，不能证明 `MVP.md` 指定任务。M2 不必先造通用“成果系统”；若现有 `read_file` 和工作台结果卡已足够，按需补最小核验。
+
+M1 验收记录：`tests/test_e2e.py` 用同一套固定 Markdown 样本验证目录扫描、4 份文档读取、主题报告写入和回读。批准只产生一份报告；拒绝无新文件；越界读取与写入即使请求也被沙箱拦下，原件字节未变。真实模型的内容归类与桌面审批证据沿用 M0 两份独立运行记录。下一步 M2 要把这些客观文件检查接入运行结果，不能继续靠模型自述或离线评测判断成功。
 
 ## 2. MVP 后第一批：守住已开放能力
 
