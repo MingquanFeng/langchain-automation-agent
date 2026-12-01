@@ -364,6 +364,17 @@ def list_run_checks(run_id: str, scope: HistoryScope = "current") -> list[dict]:
     return [{key: check[key] for key in fields} for check in checks]
 
 
+@app.post("/repair/recover")
+def recover_interrupted_repairs(request: Request) -> dict:
+    """鉴权并确认工作区后恢复该目录的中断组，向工作台返回逐文件结果。"""
+    if getattr(request.app.state, "desktop_access", None) is None or not request.headers.get("x-agent-workspace"):
+        raise HTTPException(status_code=400, detail="恢复修复需要桌面工作区。")
+    from agent.tools.edits import recover_repair_change_groups
+
+    workspace = str(current_workspace(DATA_DIR))
+    return {"groups": recover_repair_change_groups(request.app.state.runtime_store, workspace)}
+
+
 # ============================================================
 # 4. 长期记忆管理接口
 # ============================================================
@@ -1023,7 +1034,9 @@ async def _handle_run_start(
         instruction = (
             "修复以下失败开发检查。先分析诊断，再以最小改动修复与失败直接相关的源码或测试文件；"
             "不得修改无关源码来绕过失败。若检查脚本主动制造失败或没有可定位的修复目标，停止并说明原因。"
-            "每次 edit_file 和验证命令都会单独请求用户批准；只可复跑原命令，最多 3 次。"
+            "每轮相关文件有多处修改时，只调用一次 edit_files 并合并展示所有差异；"
+            "单处修改可调用 edit_file。编辑与原命令复验分别等待批准，严格串行。"
+            "每轮只复跑一次原命令，最多 3 次复验。"
             "检查通过后立即汇总；第三次仍失败时停止并说明剩余问题。\n\n"
             f"原命令：{source['argv']}\ncwd：{source['cwd']}\n超时：{source['timeout_seconds']} 秒\n"
             f"失败输出：\n{source['output_summary']}"

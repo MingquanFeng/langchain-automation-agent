@@ -14,6 +14,8 @@ from __future__ import annotations
 # sys / pathlib：把项目源码目录和测试替身目录加入模块搜索路径。
 import sys
 import time
+import hashlib
+import sqlite3
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -38,6 +40,180 @@ from fakes import FakeModel
 
 # RuntimeStore：本模块要验证的 SQLite 运行时数据访问层。
 from runtime.storage import RuntimeStore
+
+
+def test_repair_change_group_survives_restart_and_partial_progress(tmp_path):
+    """写前整组记录、备份 ID 和逐文件进度在重建存储对象后仍可读取。"""
+    database = tmp_path / "runtime.sqlite3"
+    workspace = str(tmp_path / "project")
+    store = RuntimeStore(database)
+    store.start_run(run_id="source", thread_id="thread", task_name="check", trigger="api",
+                    instruction="check", workspace=workspace)
+    check_id = store.start_command_execution(
+        run_id="source", call_id="call", category="python_test", argv='["python3"]',
+        cwd=".", timeout_seconds=30, workspace=workspace,
+    )
+    store.finish_command_execution(check_id, status="failed", exit_code=1, output_summary="failed")
+    store.finish_run("source", status="failed")
+    store.start_run(run_id="repair", thread_id="thread", task_name="repair", trigger="api",
+                    instruction="repair", workspace=workspace,
+                    repair_source_run_id="source", repair_source_call_id="call")
+    before = "old\n"
+    after = "new\n"
+    files = [{"path": "src/a.py", "before_content": before,
+              "before_sha256": hashlib.sha256(before.encode()).hexdigest(),
+              "after_sha256": hashlib.sha256(after.encode()).hexdigest()},
+             {"path": "src/b.py", "before_content": before,
+              "before_sha256": hashlib.sha256(before.encode()).hexdigest(),
+              "after_sha256": hashlib.sha256(after.encode()).hexdigest()}]
+    store.create_repair_change_group("group", "repair", 1, workspace, files)
+    with pytest.raises(sqlite3.IntegrityError):
+        store.create_repair_change_group("duplicate", "repair", 1, workspace, files)
+    store.update_repair_change_file("group", "src/a.py", status="backed_up", backup_id="backup-1")
+    store.update_repair_change_file("group", "src/a.py", status="written")
+    store.update_repair_change_group("group", status="applying")
+
+    restored = RuntimeStore(database)
+    group = restored.get_repair_change_group("group", workspace=workspace)
+    assert [item["status"] for item in group["files"]] == ["written", "pending"]
+    assert group["files"][0]["backup_id"] == "backup-1"
+    assert group["files"][0]["before_content"] == before
+    assert restored.protected_repair_backup_ids(workspace) == {"backup-1"}
+    assert restored.unfinished_repair_change_groups(workspace) == ["group"]
+    assert restored.get_repair_change_group("group", workspace=str(tmp_path / "other")) is None
+    restored.mark_interrupted_runs()
+    assert restored.get_repair_change_group("group", workspace=workspace)["status"] == "applying"
+    assert restored.get_run_checks("source", workspace=workspace)[0]["repair_sessions"][0]["status"] == "interrupted"
+
+    # 模拟写前记录已提交、文件已写而进度状态尚未更新的退出时刻。
+    restored.update_repair_change_file("group", "src/b.py", status="backed_up", backup_id="backup-2")
+    target = tmp_path / "project" / "src" / "b.py"
+    target.parent.mkdir(parents=True)
+    target.write_text(after, encoding="utf-8")
+    recovered = RuntimeStore(database).get_repair_change_group("group", workspace=workspace)
+    assert recovered["files"][1]["status"] == "backed_up"
+    assert hashlib.sha256(target.read_bytes()).hexdigest() == recovered["files"][1]["after_sha256"]
+
+
+def test_checked_repair_group_stops_protecting_backups(tmp_path):
+    """复验结果落库后整组退出待恢复集合，备份仍可从历史读取。"""
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    workspace = str(tmp_path / "workspace")
+    store.start_run(run_id="source", thread_id="thread", task_name="check", trigger="api",
+                    instruction="check", workspace=workspace)
+    check_id = store.start_command_execution(
+        run_id="source", call_id="failed", category="python_test", argv='["python3"]',
+        cwd=".", timeout_seconds=30, workspace=workspace,
+    )
+    store.finish_command_execution(check_id, status="failed", exit_code=1, output_summary="failed")
+    store.finish_run("source", status="failed")
+    store.start_run(run_id="repair", thread_id="thread", task_name="repair", trigger="api",
+                    instruction="repair", workspace=workspace,
+                    repair_source_run_id="source", repair_source_call_id="failed")
+    before = "old\n"
+    store.create_repair_change_group("group", "repair", 1, workspace, [{
+        "path": "src/a.py", "before_content": before,
+        "before_sha256": hashlib.sha256(before.encode()).hexdigest(),
+        "after_sha256": hashlib.sha256(b"new\n").hexdigest(),
+    }])
+    store.update_repair_change_file("group", "src/a.py", status="written", backup_id="backup-1")
+    store.update_repair_change_group("group", status="applied")
+    store.mark_repair_change_group_checked("repair", 1)
+    assert store.get_repair_change_group("group", workspace=workspace)["status"] == "verified"
+    assert store.unfinished_repair_change_groups(workspace) == []
+    assert store.protected_repair_backup_ids(workspace) == set()
+
+
+def test_desktop_recovery_is_workspace_scoped_idempotent_and_skips_live_groups(
+    isolated_server_store, tmp_path, monkeypatch,
+):
+    """冷启动先进入 B 不触碰 A；切回 A 安全撤回部分写入，保留完整修改和外部内容。"""
+    import runtime.server as server
+    import runtime.workspaces as workspaces
+
+    project_a, project_b = tmp_path / "project-a", tmp_path / "project-b"
+    project_a.mkdir()
+    project_b.mkdir()
+    app_home = tmp_path / "desktop-home"
+    app_home.mkdir()
+    (app_home / "working-directory.txt").write_text(f"{project_a}\n{project_b}\n", encoding="utf-8")
+    monkeypatch.setattr(workspaces, "APP_HOME", app_home)
+    access = server.DesktopAccess("a" * 64, "b" * 64)
+    monkeypatch.setattr(server.app.state, "desktop_access", access, raising=False)
+
+    def seed(group_id, project, entries, *, applied=False):
+        workspace = str(project)
+        source, repair = f"source-{group_id}", f"repair-{group_id}"
+        isolated_server_store.start_run(
+            run_id=source, thread_id=f"thread-{group_id}", task_name="check",
+            trigger="api", instruction="check", workspace=workspace,
+        )
+        check_id = isolated_server_store.start_command_execution(
+            run_id=source, call_id="failed", category="python_test", argv='["python3"]',
+            cwd=".", timeout_seconds=30, workspace=workspace,
+        )
+        isolated_server_store.finish_command_execution(
+            check_id, status="failed", exit_code=1, output_summary="failed",
+        )
+        isolated_server_store.finish_run(source, status="failed")
+        isolated_server_store.start_run(
+            run_id=repair, thread_id=f"thread-{group_id}", task_name="repair",
+            trigger="api", instruction="repair", workspace=workspace,
+            repair_source_run_id=source, repair_source_call_id="failed",
+        )
+        files = []
+        for name, content, status in entries:
+            target = project / name
+            target.write_text(content, encoding="utf-8")
+            files.append({"path": name, "before_content": "old\n",
+                          "before_sha256": hashlib.sha256(b"old\n").hexdigest(),
+                          "after_sha256": hashlib.sha256(b"new\n").hexdigest()})
+        isolated_server_store.create_repair_change_group(group_id, repair, 1, workspace, files)
+        for name, _, status in entries:
+            if status != "pending":
+                isolated_server_store.update_repair_change_file(group_id, name, status=status)
+        isolated_server_store.update_repair_change_group(group_id, status="applied" if applied else "applying")
+        return repair
+
+    seed("b", project_b, [("b.py", "new\n", "backed_up")])
+    seed("partial", project_a, [
+        ("revert.py", "new\n", "backed_up"),
+        ("external.py", "user change\n", "written"),
+        ("untouched.py", "old\n", "pending"),
+        ("unrecorded.py", "new\n", "pending"),
+    ])
+    seed("complete", project_a, [("complete.py", "new\n", "written")], applied=True)
+
+    headers = {"Authorization": f"Bearer {access.token}"}
+    with TestClient(server.app) as client:
+        def recover(project):
+            return client.post("/repair/recover", headers={**headers, "X-Agent-Workspace": str(project)})
+
+        assert client.post("/repair/recover", headers={"X-Agent-Workspace": str(project_b)}).status_code == 401
+        assert recover(project_b).json()["groups"][0]["status"] == "rolled_back"
+        assert (project_b / "b.py").read_text() == "old\n"
+        assert (project_a / "revert.py").read_text() == "new\n"
+
+        active = seed("active", project_a, [("active.py", "new\n", "written")])
+        first = recover(project_a).json()["groups"]
+        assert {item["group_id"]: item["status"] for item in first} == {
+            "partial": "conflict", "complete": "pending_check",
+        }
+        assert [(item["path"], item["status"]) for item in first[0]["files"]] == [
+            ("revert.py", "已撤回"), ("external.py", "外部内容已保留"),
+            ("untouched.py", "未写入或已撤回"), ("unrecorded.py", "外部内容已保留"),
+        ]
+        assert (project_a / "revert.py").read_text() == "old\n"
+        assert (project_a / "external.py").read_text() == "user change\n"
+        assert (project_a / "unrecorded.py").read_text() == "new\n"
+        assert (project_a / "complete.py").read_text() == "new\n"
+        assert (project_a / "active.py").read_text() == "new\n"
+        assert recover(project_a).json() == {"groups": []}
+
+        isolated_server_store.finish_run(active, status="failed")
+        assert recover(project_a).json()["groups"][0]["group_id"] == "active"
+        assert (project_a / "active.py").read_text() == "old\n"
+        assert recover(project_a).json() == {"groups": []}
 
 
 # ============================================================

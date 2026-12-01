@@ -33,7 +33,7 @@ def test_todo_state_tool_is_allowed_without_write_permission():
 @pytest.mark.parametrize(
     "tool_name",
     [
-        "write_file", "append_file", "save_json", "edit_file", "restore_file_backup",
+        "write_file", "append_file", "save_json", "edit_file", "edit_files", "restore_file_backup",
         "save_memory", "delete_memory", "notify", "notify_summary",
     ],
 )

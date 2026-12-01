@@ -303,6 +303,9 @@ def test_repair_session_only_allows_source_and_three_validation_attempts():
     session.edit_pending = False
     session.attempts = 3
     assert "3 次上限" in _repair_error(context, "edit_file", {"path": "src/page.tsx"})
+    session.close("succeeded", "检查通过，修复完成。")
+    assert not _repair_error(context, "write_todos", {"todos": []})
+    assert "检查通过" in _repair_error(context, "edit_files", {"edits": []})
 
 
 @pytest.mark.parametrize(("name", "args", "session_state"), [

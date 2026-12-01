@@ -111,26 +111,35 @@ def _close_repair(session: object | None, status: str, message: str) -> None:
 def _repair_error(ctx: object, name: str, args: dict[str, Any]) -> str:
     session = getattr(ctx, "repair_session", None)
     if session is None:
+        if name == "edit_files":
+            return "整组编辑只能从已记录的失败检查进入。"
         return ""
     if session.terminal_status:
+        # 修复已经结束时，模型仍可把运行内 Todo 标记完成；它没有文件副作用。
+        if name == "write_todos":
+            return ""
         return session.terminal_message or "当前受控修复已结束，不能继续调用工具。"
-    if name == "edit_file":
+    if name in {"edit_file", "edit_files"}:
         output = session.output_summary.casefold()
         # 此规则依据失败命令的原始输出，在生成审批请求前拦截所有编辑目标。
         if any(marker.casefold() in output for marker in _INTENTIONAL_FAILURE_MARKERS):
             return "原检查输出标记为故意失败的 QA 夹具，禁止编辑任何文件来消除该失败。"
-        path = args.get("path")
+        edits = args.get("edits") if name == "edit_files" else None
+        if name == "edit_files" and (not isinstance(edits, list) or any(not isinstance(edit, dict) for edit in edits)):
+            return "整组编辑必须提供修改列表。"
+        paths = [args.get("path")] if name == "edit_file" else [edit.get("path") for edit in edits]
         if session.attempts >= 3:
             return "修复验证已达到 3 次上限，不能再编辑。"
         if session.edit_pending:
             return "修复模式正在等待上一处编辑的批准或完成。"
         if session.edited_since_check:
             return "修复模式每次只允许一次编辑；请先复跑原检查。"
-        if not isinstance(path, str):
+        if not paths or any(not isinstance(path, str) for path in paths):
             return "修复模式只允许修改源码、样式或测试文件。"
-        relative = Path(path)
-        if relative.suffix.lower() not in _REPAIR_EXTENSIONS or any(part.lower() in _REPAIR_BLOCKED_PARTS for part in relative.parts):
-            return "修复模式只允许修改源码、样式或测试文件，不能修改配置、依赖、迁移或部署文件。"
+        for path in paths:
+            relative = Path(path)
+            if relative.suffix.lower() not in _REPAIR_EXTENSIONS or any(part.lower() in _REPAIR_BLOCKED_PARTS for part in relative.parts):
+                return "修复模式只允许修改源码、样式或测试文件，不能修改配置、依赖、迁移或部署文件。"
         return ""
     if name == "run_command":
         if session.attempts >= 3:
@@ -263,7 +272,7 @@ class EventBridgeMiddleware(AgentMiddleware):
                 repair_session is not None
                 and not repair_session.terminal_status
                 and (
-                    name == "edit_file"
+                    name in {"edit_file", "edit_files"}
                     and (repair_session.edit_pending or repair_session.edited_since_check)
                     or name == "run_command"
                     and repair_session.edit_pending
@@ -275,7 +284,7 @@ class EventBridgeMiddleware(AgentMiddleware):
             self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": repair_error, **_repair_payload(repair_session)})
             return ToolMessage(content=repair_error, name=name, tool_call_id=call_id, status="error")
         session = getattr(ctx, "repair_session", None)
-        if session is not None and name == "edit_file":
+        if session is not None and name in {"edit_file", "edit_files"}:
             session.edit_pending = True
         # 结构化编辑在批准前只计算差异并保存内存快照，不产生文件副作用。
         # 发送给客户端的是安全展示参数，避免把完整 old/new 文本重复塞进事件。
@@ -288,7 +297,7 @@ class EventBridgeMiddleware(AgentMiddleware):
             preview_error = approval_preview.error
         event_args = approval_preview.args if approval_preview is not None else {}
         if preview_error:
-            if session is not None and name == "edit_file":
+            if session is not None and name in {"edit_file", "edit_files"}:
                 session.edit_pending = False
             discard_approval_preview(ctx, call_id)
             self._emit({
@@ -324,10 +333,10 @@ class EventBridgeMiddleware(AgentMiddleware):
                 # 取消恰好发生在审批等待期间时，模型已经发出了 tool_call。
                 # 必须先返回同一 call_id 的 ToolMessage，让检查点补齐这次调用；
                 # 否则下次复用会话时，兼容接口会因缺少工具结果而返回 HTTP 400。
-                if session is not None and name == "edit_file":
+                if session is not None and name in {"edit_file", "edit_files"}:
                     session.edit_pending = False
                 discard_approval_preview(ctx, call_id)
-                if session is not None and name in {"edit_file", "run_command"}:
+                if session is not None and name in {"edit_file", "edit_files", "run_command"}:
                     _close_repair(session, "cancelled", "修复已停止：用户取消了审批。")
                 message = "任务已取消，工具未执行。"
                 self._emit({
@@ -344,14 +353,14 @@ class EventBridgeMiddleware(AgentMiddleware):
                     status="error",
                 )
             except Exception:
-                if session is not None and name == "edit_file":
+                if session is not None and name in {"edit_file", "edit_files"}:
                     session.edit_pending = False
                 discard_approval_preview(ctx, call_id)
                 raise
             if not approved:
                 if ctx is not None:
                     ctx.pending_approval_tool_call = None
-                if session is not None and name == "edit_file":
+                if session is not None and name in {"edit_file", "edit_files"}:
                     session.edit_pending = False
                 discard_approval_preview(ctx, call_id)
                 if decision == "deny":
@@ -360,7 +369,7 @@ class EventBridgeMiddleware(AgentMiddleware):
                     message = "用户未批准本次工具调用，工具未执行。"
                 else:
                     message = "当前入口不支持单次授权，本次工具调用已拒绝。"
-                if session is not None and name in {"edit_file", "run_command"}:
+                if session is not None and name in {"edit_file", "edit_files", "run_command"}:
                     approval = getattr(ctx, "approval_results", {}).pop(call_id, "rejected")
                     terminal = {
                         "timed_out": ("timed_out", "修复已停止：编辑或检查审批超时。"),
@@ -396,7 +405,7 @@ class EventBridgeMiddleware(AgentMiddleware):
         try:
             result = handler(request)
         except Exception as exc:
-            if session is not None and name in {"edit_file", "run_command"} and getattr(ctx, "cancel_event", None) is not None and ctx.cancel_event.is_set():
+            if session is not None and name in {"edit_file", "edit_files", "run_command"} and getattr(ctx, "cancel_event", None) is not None and ctx.cancel_event.is_set():
                 _close_repair(session, "cancelled", "修复已停止：用户取消了任务。")
             self._emit({
                 "type": "tool.error",
@@ -410,13 +419,13 @@ class EventBridgeMiddleware(AgentMiddleware):
         finally:
             # handler 正常消费后为空；校验层提前返回或异常时也不能残留快照。
             discard_approval_preview(ctx, call_id)
-            if session is not None and name == "edit_file":
+            if session is not None and name in {"edit_file", "edit_files"}:
                 session.edit_pending = False
 
         duration_ms = int((time.perf_counter() - started) * 1000)
 
         command_result = _command_result(ctx, call_id, result) if name == "run_command" else None
-        if session is not None and name == "edit_file":
+        if session is not None and name in {"edit_file", "edit_files"}:
             edit_status = getattr(ctx, "edit_results", {}).pop(call_id, "failed")
             if edit_status == "succeeded":
                 session.edited_since_check = True
@@ -440,7 +449,10 @@ class EventBridgeMiddleware(AgentMiddleware):
         if session is not None and getattr(ctx, "run_id", None):
             try:
                 from runtime.storage import get_runtime_store
-                get_runtime_store().update_repair_session(
+                store = get_runtime_store()
+                if name == "run_command" and command_result is not None:
+                    store.mark_repair_change_group_checked(ctx.run_id, session.attempts)
+                store.update_repair_session(
                     ctx.run_id, status=session.terminal_status or "running", attempts=session.attempts,
                 )
             except Exception:

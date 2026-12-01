@@ -64,6 +64,7 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     "append_file": "workspace_write",
     "save_json": "workspace_write",
     "edit_file": "workspace_write",
+    "edit_files": "workspace_write",
     "restore_file_backup": "workspace_write",
 
     # 受控开发命令可能启动本地子进程；即使旧入口传入 allow_write，

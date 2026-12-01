@@ -1185,6 +1185,24 @@
       directoryChoices.replaceChildren(...savedDirectories.map(directoryChoice));
       historyScope.hidden = !currentWorkingDirectory;
       if (changed) void loadSidebarThreads();
+      if (socket?.readyState === WebSocket.OPEN) void recoverInterruptedRepairs();
+    }
+
+    async function recoverInterruptedRepairs() {
+      if (!serviceAccessToken || !currentWorkingDirectory) return;
+      const workspace = currentWorkingDirectory;
+      try {
+        const response = await serviceFetch("/repair/recover", { method: "POST" });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const { groups } = await response.json();
+        if (workspace !== currentWorkingDirectory) return;
+        for (const group of groups) {
+          const details = group.files.map((file) => `${file.path}：${file.status}`).join("；");
+          addNotice(`中断修复恢复：${details}`, group.status === "conflict" ? "warning" : "info");
+        }
+      } catch (error) {
+        if (workspace === currentWorkingDirectory) addNotice(`中断修复恢复失败：${error.message}`, "warning");
+      }
     }
 
     // 把协议风险等级转换成界面上的简短说明，帮助用户快速判断操作影响。
@@ -1199,6 +1217,7 @@
       append_file: "将内容追加到数据目录中的文件。",
       save_json: "将创建或覆盖数据目录中的 JSON 文件。",
       edit_file: "将按差异预览修改现有文本；批准后会先保存可恢复备份。",
+      edit_files: "将一次预览并审批多个文件的完整差异；写入前保存整组恢复记录。",
       restore_file_backup: "将按反向差异恢复文件；恢复前的当前状态也会保存为备份。",
       run_command: "将在当前项目内运行已白名单的检查、测试、构建或格式检查命令。",
       save_memory: "将新建或修改一条跨会话长期记忆。",
@@ -2177,19 +2196,20 @@
 
       const args = event.args || {};
       const diff = typeof args.diff === "string" ? args.diff : "";
+      const groupPaths = Array.isArray(args.files) ? args.files.map((file) => file.path).join("、") : "";
       const entries = Object.entries(args);
       $("#approvalPreview").textContent = diff
-        ? `${args.path || "文件"} · ${args.summary || "内容将发生变化"}`
+        ? `${groupPaths || args.path || "文件"} · ${args.summary || "内容将发生变化"}`
         : entries.slice(0, 3).map(([key, value]) => {
           const preview = typeof value === "string" ? value : JSON.stringify(value);
           return `${key}=${preview.length > 72 ? preview.slice(0, 72) + "…" : preview}`;
         }).join(" · ");
-      $("#approvalDetails").open = false;
+      $("#approvalDetails").open = Boolean(groupPaths);
       $("#approvalSummary").textContent = diff ? "查看变更差异" : "查看完整参数";
       $("#approvalArgs").textContent = diff || JSON.stringify(args, null, 2);
       $("#approvalArgs").classList.toggle("approval-diff", Boolean(diff));
       approvalPanel.hidden = false;
-      $("#approvalAnnouncement").textContent = `等待审批：${event.name}。${args.path || ""}`;
+      $("#approvalAnnouncement").textContent = `等待审批：${event.name}。${groupPaths || args.path || ""}`;
       if (hadFocus) $("#approvalTitle").focus({ preventScroll: true });
     }
 
@@ -2227,7 +2247,7 @@
 
     function startRepair(source) {
       if (activeRunId || !threadId) return;
-      const instruction = "修复刚才失败的开发检查，严格使用受控修复流程。每轮严格串行：只调用一次 edit_file，等待审批和写入完成；然后只调用来源中的原检查命令一次，等待结果后再决定下一轮。禁止并发或批量编辑。最多三轮；不得修改原检查命令或降低测试期望。";
+      const instruction = "修复刚才失败的开发检查，严格使用受控修复流程。每轮严格串行：相关文件有多处修改时只调用一次 edit_files，一处修改可调用 edit_file；等待整组差异审批和写入完成，再只调用来源中的原检查命令一次。最多三轮；不得修改原检查命令或降低测试期望。";
       addMessage("user", "你", instruction);
       beginRecentTask(instruction);
       setBusy(true);
@@ -2397,6 +2417,7 @@
           connectPromise = null;
           setConnection("connected", "已连接");
           void loadSidebarThreads();
+          void recoverInterruptedRepairs();
           resolve(currentSocket);
         }, { once: true });
         currentSocket.addEventListener("error", () => {

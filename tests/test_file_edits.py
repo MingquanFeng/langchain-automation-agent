@@ -16,12 +16,13 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
-from agent.context import AgentContext
+from agent.context import AgentContext, RepairSession
 from agent.graph import build_agent
 from agent.tools import edits as edits_mod
 from agent.tools import files as files_mod
 from agent.workspace import workspace_scope
 from fakes import FakeModel
+from runtime.storage import RuntimeStore
 
 
 # ============================================================
@@ -38,14 +39,243 @@ def edit_workspace(tmp_path, monkeypatch):
     monkeypatch.setattr(edits_mod, "BACKUP_DIR", backups.resolve())
     with edits_mod._PREPARED_LOCK:
         edits_mod._PREPARED.clear()
+        edits_mod._PREPARED_GROUPS.clear()
     yield workspace, backups
     with edits_mod._PREPARED_LOCK:
         edits_mod._PREPARED.clear()
+        edits_mod._PREPARED_GROUPS.clear()
+
+
+def test_group_preview_combines_same_file_and_rechecks_whole_baseline(edit_workspace):
+    """一张卡展示两份完整差异；同文件多处替换合并，旧批准遇到外部改写失效。"""
+    workspace, backups = edit_workspace
+    (workspace / "src").mkdir()
+    first = workspace / "src" / "a.py"
+    second = workspace / "src" / "b.py"
+    first.write_text("one\ntwo\n", encoding="utf-8")
+    second.write_text("three\n", encoding="utf-8")
+    context = AgentContext()
+    preview = edits_mod.prepare_approval_preview("edit_files", "group-call", {
+        "edits": [
+            {"path": "src/a.py", "old_text": "one", "new_text": "ONE"},
+            {"path": "src/a.py", "old_text": "two", "new_text": "TWO"},
+            {"path": "src/b.py", "old_text": "three", "new_text": "THREE"},
+        ],
+    }, context)
+    assert preview.error is None
+    assert [item["path"] for item in preview.args["files"]] == ["src/a.py", "src/b.py"]
+    assert "-one" in preview.args["diff"] and "+TWO" in preview.args["diff"]
+    assert "-three" in preview.args["diff"] and "+THREE" in preview.args["diff"]
+    assert first.read_text(encoding="utf-8") == "one\ntwo\n"
+    assert not backups.exists()
+    second.write_text("external\n", encoding="utf-8")
+    group = edits_mod.take_prepared_edit_group(context, "group-call")
+    assert "src/b.py 在等待批准期间发生了变化" in edits_mod.validate_prepared_edit_group(group)
+    assert edits_mod.take_prepared_edit_group(context, "group-call") is None
+
+
+def test_group_preview_rejects_invalid_member_without_storing_approval(edit_workspace):
+    """任一文件预览失败时整组不产生可批准快照，拒绝时也清理快照。"""
+    workspace, _ = edit_workspace
+    (workspace / "a.py").write_text("before\n", encoding="utf-8")
+    context = AgentContext()
+    preview = edits_mod.prepare_approval_preview("edit_files", "bad-group", {
+        "edits": [
+            {"path": "a.py", "old_text": "before", "new_text": "after"},
+            {"path": "missing.py", "old_text": "x", "new_text": "y"},
+        ],
+    }, context)
+    assert preview.error and edits_mod.take_prepared_edit_group(context, "bad-group") is None
+    good = edits_mod.prepare_approval_preview("edit_files", "rejected-group", {
+        "edits": [{"path": "a.py", "old_text": "before", "new_text": "after"}],
+    }, context)
+    assert good.error is None
+    edits_mod.discard_approval_preview(context, "rejected-group")
+    assert edits_mod.take_prepared_edit_group(context, "rejected-group") is None
 
 
 def _runtime(context, call_id):
     """构造工具函数只使用的 ToolRuntime 字段替身。"""
     return SimpleNamespace(context=context, tool_call_id=call_id)
+
+
+def _repair_store(tmp_path, monkeypatch, workspace):
+    """建立真实 SQLite 修复来源并将工具的存储入口指向隔离库。"""
+    import runtime.storage as storage_mod
+
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    store.start_run(run_id="source", thread_id="thread", task_name="check", trigger="api",
+                    instruction="check", workspace=str(workspace))
+    check_id = store.start_command_execution(
+        run_id="source", call_id="check", category="python_test", argv='["python3"]',
+        cwd=".", timeout_seconds=30, workspace=str(workspace),
+    )
+    store.finish_command_execution(check_id, status="failed", exit_code=1, output_summary="failed")
+    store.finish_run("source", status="failed")
+    store.start_run(run_id="repair", thread_id="thread", task_name="repair", trigger="api",
+                    instruction="repair", workspace=str(workspace),
+                    repair_source_run_id="source", repair_source_call_id="check")
+    monkeypatch.setattr(storage_mod, "get_runtime_store", lambda: store)
+    context = AgentContext(run_id="repair", workspace=str(workspace), repair_session=RepairSession(
+        argv=["python3"], cwd=".", timeout_seconds=30, output_summary="failed",
+        source_run_id="source", source_call_id="check",
+    ))
+    return store, context
+
+
+def test_group_edit_writes_after_one_preview_and_records_progress(edit_workspace, tmp_path, monkeypatch):
+    """批准后的两文件写入各有备份，整组和文件进度可持久读取。"""
+    workspace, backups = edit_workspace
+    store, context = _repair_store(tmp_path, monkeypatch, workspace)
+    (workspace / "a.py").write_text("old a\n", encoding="utf-8")
+    (workspace / "b.py").write_text("old b\n", encoding="utf-8")
+    edits = [
+        {"path": "a.py", "old_text": "old a", "new_text": "new a"},
+        {"path": "b.py", "old_text": "old b", "new_text": "new b"},
+    ]
+    assert edits_mod.prepare_approval_preview("edit_files", "group-write", {"edits": edits}, context).error is None
+    result = edits_mod.edit_files.func(edits=edits, runtime=_runtime(context, "group-write"))
+    assert result.startswith("已编辑整组 2 个文件")
+    assert context.edit_results["group-write"] == "succeeded"
+    assert (workspace / "a.py").read_text(encoding="utf-8") == "new a\n"
+    assert (workspace / "b.py").read_text(encoding="utf-8") == "new b\n"
+    assert len(list(backups.glob("*.json"))) == 2
+    group_id = store.unfinished_repair_change_groups(str(workspace))[0]
+    group = store.get_repair_change_group(group_id, workspace=str(workspace))
+    assert group["status"] == "applied"
+    assert [file["status"] for file in group["files"]] == ["written", "written"]
+    assert edits_mod.edit_files.func(edits=edits, runtime=_runtime(context, "group-write")) == "缺少已批准的整组差异，本次未写入。"
+
+
+def test_group_edit_rolls_back_first_when_second_write_fails(edit_workspace, tmp_path, monkeypatch):
+    """第二个文件写失败后撤回第一处，第三处仍为原文。"""
+    workspace, _ = edit_workspace
+    store, context = _repair_store(tmp_path, monkeypatch, workspace)
+    for name in ("a.py", "b.py", "c.py"):
+        (workspace / name).write_text("old\n", encoding="utf-8")
+    edits = [{"path": name, "old_text": "old", "new_text": "new"}
+             for name in ("a.py", "b.py", "c.py")]
+    assert edits_mod.prepare_approval_preview("edit_files", "group-fail", {"edits": edits}, context).error is None
+    original_write = files_mod._atomic_write
+
+    def fail_second(target, content):
+        if target.name == "b.py" and content == "new\n":
+            raise OSError("injected write failure")
+        return original_write(target, content)
+
+    monkeypatch.setattr(files_mod, "_atomic_write", fail_second)
+    result = edits_mod.edit_files.func(edits=edits, runtime=_runtime(context, "group-fail"))
+    assert "injected write failure" in result
+    assert "a.py：已撤回" in result
+    assert [name.read_text(encoding="utf-8") for name in (workspace / "a.py", workspace / "b.py", workspace / "c.py")] == ["old\n"] * 3
+    group = store.get_repair_change_group(store.unfinished_repair_change_groups(str(workspace))[0], workspace=str(workspace)) if store.unfinished_repair_change_groups(str(workspace)) else None
+    assert group is None
+
+
+def test_group_edit_keeps_external_change_during_rollback(edit_workspace, tmp_path, monkeypatch):
+    """写第二个文件失败前用户又改了第一处，撤回必须保留该外部内容。"""
+    workspace, _ = edit_workspace
+    store, context = _repair_store(tmp_path, monkeypatch, workspace)
+    first = workspace / "a.py"
+    second = workspace / "b.py"
+    first.write_text("old\n", encoding="utf-8")
+    second.write_text("old\n", encoding="utf-8")
+    edits = [{"path": name, "old_text": "old", "new_text": "new"} for name in ("a.py", "b.py")]
+    assert edits_mod.prepare_approval_preview("edit_files", "external", {"edits": edits}, context).error is None
+    original_write = files_mod._atomic_write
+
+    def external_change(target, content):
+        if target.name == "b.py":
+            first.write_text("user edit\n", encoding="utf-8")
+            raise OSError("injected write failure")
+        return original_write(target, content)
+
+    monkeypatch.setattr(files_mod, "_atomic_write", external_change)
+    result = edits_mod.edit_files.func(edits=edits, runtime=_runtime(context, "external"))
+    assert "a.py：外部内容已保留" in result
+    assert first.read_text(encoding="utf-8") == "user edit\n"
+    assert second.read_text(encoding="utf-8") == "old\n"
+    group = store.get_repair_change_group(store.unfinished_repair_change_groups(str(workspace))[0], workspace=str(workspace))
+    assert group["status"] == "conflict"
+
+
+def test_group_edit_uses_one_approval_and_rejects_changed_baseline(edit_workspace, tmp_path, monkeypatch):
+    """整组只有一次审批；审批期间任一文件变化，全组保持现状。"""
+    workspace, backups = edit_workspace
+    _, context = _repair_store(tmp_path, monkeypatch, workspace)
+    first = workspace / "a.py"
+    second = workspace / "b.py"
+    first.write_text("old\n", encoding="utf-8")
+    second.write_text("old\n", encoding="utf-8")
+    calls = []
+
+    def approve(name, call_id, args):
+        calls.append((name, call_id, args))
+        second.write_text("external\n", encoding="utf-8")
+        return True
+
+    context.approval_handler = approve
+    context.allow_write = False
+    model_call = AIMessage(content="", tool_calls=[{
+        "name": "edit_files",
+        "args": {"edits": [
+            {"path": "a.py", "old_text": "old", "new_text": "new"},
+            {"path": "b.py", "old_text": "old", "new_text": "new"},
+        ]},
+        "id": "one-group",
+        "type": "tool_call",
+    }])
+    agent = build_agent(model=FakeModel(messages=iter([model_call, AIMessage(content="已停止")])),
+                        checkpointer=InMemorySaver())
+    agent.invoke({"messages": [HumanMessage(content="修复检查")]},
+                 {"configurable": {"thread_id": "group-approval"}}, context=context)
+    assert len(calls) == 1
+    assert calls[0][:2] == ("edit_files", "one-group")
+    assert [file["path"] for file in calls[0][2]["files"]] == ["a.py", "b.py"]
+    assert first.read_text(encoding="utf-8") == "old\n"
+    assert second.read_text(encoding="utf-8") == "external\n"
+    assert not backups.exists()
+
+
+def test_group_repair_stops_after_three_failed_checks(edit_workspace, tmp_path, monkeypatch):
+    """每轮整组只批一次、复验一次；三轮失败后第四组不得写入。"""
+    from agent.tools import commands as commands_mod
+
+    workspace, _ = edit_workspace
+    store, context = _repair_store(tmp_path, monkeypatch, workspace)
+    (workspace / "package.json").write_text('{"scripts":{"test":"node --test"}}', encoding="utf-8")
+    (workspace / "src").mkdir()
+    for name in ("a.js", "b.js"):
+        (workspace / "src" / name).write_text("// attempt 0\n", encoding="utf-8")
+    context.repair_session.argv = ["npm", "run", "test"]
+    context.repair_session.timeout_seconds = 60
+    context.allow_write = False
+    approvals = []
+    context.approval_handler = lambda name, call_id, args: approvals.append(name) or True
+    monkeypatch.setattr(commands_mod, "_run_process", lambda *args: ("failed", 1, "still failing"))
+    replies = []
+    for attempt in range(1, 5):
+        replies.append(AIMessage(content="", tool_calls=[{
+            "name": "edit_files", "id": f"group-{attempt}", "type": "tool_call",
+            "args": {"edits": [{
+                "path": f"src/{name}", "old_text": f"attempt {attempt - 1}",
+                "new_text": f"attempt {attempt}",
+            } for name in ("a.js", "b.js")]},
+        }]))
+        replies.append(AIMessage(content="", tool_calls=[{
+            "name": "run_command", "id": f"verify-{attempt}", "type": "tool_call",
+            "args": {"argv": ["npm", "run", "test"], "cwd": ".", "timeout_seconds": 60},
+        }]))
+    replies.append(AIMessage(content="三轮失败，停止。"))
+    agent = build_agent(model=FakeModel(messages=iter(replies)), checkpointer=InMemorySaver())
+    agent.invoke({"messages": [HumanMessage(content="修复失败检查")]},
+                 {"configurable": {"thread_id": "three-group-rounds"}}, context=context)
+    assert approvals == ["edit_files", "run_command"] * 3
+    assert context.repair_session.attempts == 3
+    assert context.repair_session.terminal_status == "failed"
+    assert (workspace / "src" / "a.js").read_text(encoding="utf-8") == "// attempt 3\n"
+    assert (workspace / "src" / "b.js").read_text(encoding="utf-8") == "// attempt 3\n"
+    assert store.unfinished_repair_change_groups(str(workspace)) == []
 
 
 def _prepare_edit(context, call_id, *, path="src/app.py", old="旧值", new="新值", replace_all=False):
@@ -264,3 +494,29 @@ def test_backup_pruning_keeps_other_workspace_records(edit_workspace, tmp_path):
     assert not project_a_backups[0].exists()
     assert all(path.exists() for path in project_a_backups[1:])
     assert project_b_backup.exists()
+
+
+def test_backup_pruning_keeps_unfinished_repair_backup(edit_workspace, tmp_path, monkeypatch):
+    """未完成的整组修复仍引用最旧备份时，清理必须保留它。"""
+    import runtime.storage as storage_mod
+
+    _, backups = edit_workspace
+    workspace = tmp_path / "repair-workspace"
+    workspace.mkdir()
+    backups.mkdir()
+    backup_paths = []
+    for index in range(edits_mod.MAX_BACKUPS + 1):
+        path = backups / f"repair-{index:03}.json"
+        path.write_text(json.dumps({"workspace": str(workspace)}), encoding="utf-8")
+        os.utime(path, (index + 1, index + 1))
+        backup_paths.append(path)
+
+    class ProtectedStore:
+        def protected_repair_backup_ids(self, current_workspace):
+            assert current_workspace == str(workspace)
+            return {backup_paths[0].stem}
+
+    monkeypatch.setattr(storage_mod, "get_runtime_store", lambda: ProtectedStore())
+    with workspace_scope(workspace):
+        edits_mod._prune_backups()
+    assert all(path.exists() for path in backup_paths)

@@ -157,7 +157,9 @@ def test_tool_is_callable(tool, tmp_path, monkeypatch):
             timeout_seconds=10,
             runtime=SimpleNamespace(context=AgentContext(), tool_call_id="probe-command"),
         )
-    elif tool.name in {"edit_file", "restore_file_backup"}:
+    elif tool.name in {"edit_file", "edit_files", "restore_file_backup"}:
+        if tool.name == "edit_files":
+            args["edits"] = [{"path": "probe.txt", "old_text": "hello", "new_text": "world"}]
         result = tool.invoke({
             "name": tool.name,
             "args": args,

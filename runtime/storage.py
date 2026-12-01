@@ -16,6 +16,7 @@ from __future__ import annotations
 # os：区分 POSIX 与 Windows，决定是否设置 Unix 文件权限。
 import os
 import json
+import hashlib
 
 # sqlite3：保存任务注册表与 Agent 执行记录。
 import sqlite3
@@ -233,6 +234,30 @@ class RuntimeStore:
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS idx_repair_sessions_source "
                     "ON repair_sessions(source_run_id, source_call_id)"
+                )
+                # 整组修复先记录全部写前状态，再允许任何文件写入。独立子表让
+                # 每个文件的备份和进度可分别提交，服务重启时仍能判断安全撤回范围。
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS repair_change_groups (
+                        group_id TEXT PRIMARY KEY, repair_run_id TEXT NOT NULL,
+                        round_number INTEGER NOT NULL, workspace TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'prepared',
+                        created_at REAL NOT NULL, updated_at REAL NOT NULL,
+                        UNIQUE(repair_run_id, round_number)
+                    )"""
+                )
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS repair_change_files (
+                        group_id TEXT NOT NULL, path TEXT NOT NULL,
+                        before_content TEXT NOT NULL, before_sha256 TEXT NOT NULL,
+                        after_sha256 TEXT NOT NULL, backup_id TEXT,
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        PRIMARY KEY(group_id, path)
+                    )"""
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_repair_change_groups_run "
+                    "ON repair_change_groups(repair_run_id)"
                 )
 
             # 指令和输出可能包含用户数据；POSIX 下数据库文件仅允许当前用户读写。
@@ -540,6 +565,154 @@ class RuntimeStore:
                 (status, attempts, json.dumps(backups), status, status, time.time(), repair_run_id),
             )
 
+    def create_repair_change_group(
+        self, group_id: str, repair_run_id: str, round_number: int,
+        workspace: str, files: list[dict],
+    ) -> None:
+        """原子保存已批准的整组写前内容；记录提交后才可开始写文件。
+
+        files 各项包含工作区相对路径、写前原文、写前及预期写后 SHA-256。
+        同一轮只能有一组；失败时事务回滚，不留下半组记录。
+        """
+        if not files or round_number < 1:
+            raise ValueError("整组修复需要文件和有效轮次。")
+        paths = [item["path"] for item in files]
+        if len(paths) != len(set(paths)):
+            raise ValueError("整组修复中不能重复列出同一文件。")
+        for item in files:
+            path = item["path"]
+            if (not isinstance(path, str) or not path or Path(path).is_absolute()
+                    or ".." in Path(path).parts or path in {".", "./"}):
+                raise ValueError("整组文件路径必须位于工作区内。")
+            before = item["before_content"]
+            if (not isinstance(before, str)
+                    or hashlib.sha256(before.encode("utf-8")).hexdigest() != item["before_sha256"]):
+                raise ValueError("整组文件写前内容摘要不匹配。")
+            after_sha256 = item["after_sha256"]
+            if not isinstance(after_sha256, str) or len(after_sha256) != 64 or any(
+                digit not in "0123456789abcdef" for digit in after_sha256
+            ):
+                raise ValueError("整组文件写后摘要无效。")
+        self.initialize()
+        with self._connect() as connection:
+            session = connection.execute(
+                "SELECT 1 FROM repair_sessions rs JOIN agent_runs r ON r.run_id = rs.repair_run_id "
+                "WHERE rs.repair_run_id = ? AND rs.workspace = ? AND r.status = 'running'",
+                (repair_run_id, workspace),
+            ).fetchone()
+            if session is None:
+                raise ValueError("修复任务不存在、已结束或工作区不匹配。")
+            now = time.time()
+            connection.execute(
+                "INSERT INTO repair_change_groups(group_id, repair_run_id, round_number, workspace, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (group_id, repair_run_id, round_number, workspace, now, now),
+            )
+            connection.executemany(
+                "INSERT INTO repair_change_files(group_id, path, before_content, before_sha256, after_sha256) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [(group_id, item["path"], item["before_content"], item["before_sha256"],
+                  item["after_sha256"]) for item in files],
+            )
+
+    def update_repair_change_file(
+        self, group_id: str, path: str, *, status: str, backup_id: str | None = None,
+    ) -> None:
+        """持久化单文件备份或写入进度，保留已记录的备份 ID。"""
+        if status not in {"backed_up", "written", "rolled_back", "conflict"}:
+            raise ValueError("无效的整组文件状态。")
+        self.initialize()
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE repair_change_files SET status = ?, backup_id = COALESCE(?, backup_id) "
+                "WHERE group_id = ? AND path = ?",
+                (status, backup_id, group_id, path),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("整组文件记录不存在。")
+            connection.execute(
+                "UPDATE repair_change_groups SET updated_at = ? WHERE group_id = ?",
+                (time.time(), group_id),
+            )
+
+    def update_repair_change_group(self, group_id: str, *, status: str) -> None:
+        """保存整组终态或恢复状态。"""
+        if status not in {"applying", "applied", "pending_check", "rolled_back", "conflict", "verified"}:
+            raise ValueError("无效的整组状态。")
+        self.initialize()
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE repair_change_groups SET status = ?, updated_at = ? WHERE group_id = ?",
+                (status, time.time(), group_id),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("整组修复记录不存在。")
+
+    def mark_repair_change_group_checked(self, repair_run_id: str, round_number: int) -> None:
+        """原命令产生复验结果后，结束对应轮次的待验证状态。"""
+        self.initialize()
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE repair_change_groups SET status = 'verified', updated_at = ? "
+                "WHERE repair_run_id = ? AND round_number = ? AND status = 'applied'",
+                (time.time(), repair_run_id, round_number),
+            )
+
+    def get_repair_change_group(self, group_id: str, *, workspace: str) -> dict | None:
+        """按工作区读取整组记录和各文件原文，供恢复流程核对摘要。"""
+        self.initialize()
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM repair_change_groups WHERE group_id = ? AND workspace = ?",
+                (group_id, workspace),
+            ).fetchone()
+            if row is None:
+                return None
+            files = connection.execute(
+                "SELECT * FROM repair_change_files WHERE group_id = ? ORDER BY rowid",
+                (group_id,),
+            ).fetchall()
+        return {**dict(row), "files": [dict(item) for item in files]}
+
+    def unfinished_repair_change_groups(self, workspace: str) -> list[str]:
+        """列出当前工作区待核对的整组 ID，供重启和切换工作区时恢复。"""
+        self.initialize()
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT group_id FROM repair_change_groups WHERE workspace = ? "
+                "AND status IN ('prepared', 'applying', 'applied', 'conflict') "
+                "ORDER BY created_at, rowid",
+                (workspace,),
+            ).fetchall()
+        return [row["group_id"] for row in rows]
+
+    def recoverable_repair_change_groups(self, workspace: str) -> list[str]:
+        """仅列出所属运行已结束的组；当前进程仍在写入的组不得恢复。"""
+        self.initialize()
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT g.group_id FROM repair_change_groups g "
+                "JOIN agent_runs r ON r.run_id = g.repair_run_id "
+                "WHERE g.workspace = ? AND r.status != 'running' "
+                "AND g.status IN ('prepared', 'applying', 'applied') "
+                "ORDER BY g.created_at, g.rowid",
+                (workspace,),
+            ).fetchall()
+        return [row["group_id"] for row in rows]
+
+    def protected_repair_backup_ids(self, workspace: str) -> set[str]:
+        """列出未完成整组引用的备份，供备份清理流程保留。"""
+        self.initialize()
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT f.backup_id FROM repair_change_files f "
+                "JOIN repair_change_groups g ON g.group_id = f.group_id "
+                "WHERE g.workspace = ? AND g.status NOT IN ('rolled_back', 'verified') "
+                "AND f.backup_id IS NOT NULL",
+                (workspace,),
+            ).fetchall()
+        return {row["backup_id"] for row in rows}
+
     def get_run_checks(self, run_id: str, *, workspace: str | None = None) -> list[dict] | None:
         """读取运行命令审计和关联修复记录；workspace 不匹配时返回 None。"""
         self.initialize()
@@ -707,6 +880,13 @@ class RuntimeStore:
             if active_repair is not None:
                 return False
             connection.execute(
+                "DELETE FROM repair_change_files WHERE group_id IN "
+                "(SELECT group_id FROM repair_change_groups WHERE repair_run_id = ?)", (run_id,),
+            )
+            connection.execute(
+                "DELETE FROM repair_change_groups WHERE repair_run_id = ?", (run_id,),
+            )
+            connection.execute(
                 "DELETE FROM command_executions WHERE run_id = ? OR repair_source_run_id = ?",
                 (run_id, run_id),
             )
@@ -761,6 +941,14 @@ class RuntimeStore:
             if run_ids:
                 placeholders = ",".join("?" for _ in run_ids)
                 connection.execute(
+                    f"DELETE FROM repair_change_files WHERE group_id IN "
+                    f"(SELECT group_id FROM repair_change_groups WHERE repair_run_id IN ({placeholders}))",
+                    run_ids,
+                )
+                connection.execute(
+                    f"DELETE FROM repair_change_groups WHERE repair_run_id IN ({placeholders})", run_ids,
+                )
+                connection.execute(
                     f"DELETE FROM command_executions WHERE run_id IN ({placeholders}) OR repair_source_run_id IN ({placeholders})",
                     (*run_ids, *run_ids),
                 )
@@ -784,6 +972,14 @@ class RuntimeStore:
             )]
             if run_ids:
                 placeholders = ",".join("?" for _ in run_ids)
+                connection.execute(
+                    f"DELETE FROM repair_change_files WHERE group_id IN "
+                    f"(SELECT group_id FROM repair_change_groups WHERE repair_run_id IN ({placeholders}))",
+                    run_ids,
+                )
+                connection.execute(
+                    f"DELETE FROM repair_change_groups WHERE repair_run_id IN ({placeholders})", run_ids,
+                )
                 connection.execute(
                     f"DELETE FROM command_executions WHERE run_id IN ({placeholders}) OR repair_source_run_id IN ({placeholders})",
                     (*run_ids, *run_ids),

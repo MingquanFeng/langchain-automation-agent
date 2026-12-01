@@ -41,6 +41,7 @@ from pathlib import Path
 
 # re：严格限制外部传入的 backup_id，避免目录穿越。
 import re
+import sqlite3
 
 # threading：多个不同会话可并发准备和执行编辑。
 import threading
@@ -59,6 +60,7 @@ from agent.config import RUNTIME
 
 # AgentContext：约束 ToolRuntime.context 的真实类型，避免运行时序列化按 None 处理。
 from agent.context import AgentContext
+from agent.workspace import workspace_scope
 
 # 复用文件工具的沙箱、敏感路径判断和原子写实现，确保安全规则一致。
 from agent.tools import files as files_mod
@@ -87,6 +89,7 @@ BACKUP_DIR = Path(RUNTIME.sqlite_path).expanduser().resolve().parent / ".automat
 # ID 只允许程序生成的 UTC 时间 + 12 位十六进制随机串。
 BACKUP_ID_RE = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{12}")
 logger = logging.getLogger(__name__)
+_RECOVERY_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -109,12 +112,21 @@ class _PreparedChange:
     diff: str
     summary: str
     source_backup_id: str | None = None
+    before_text: str = ""
+
+
+@dataclass(frozen=True)
+class _PreparedGroup:
+    """一次审批对应的多文件快照；每个文件只保留最终拟议内容。"""
+
+    changes: tuple[_PreparedChange, ...]
 
 
 # (id(AgentContext), tool_call_id) → 预备状态。上下文对象在整次 run 中保持同一身份，
 # 即使不同 run 的模型重复使用 call_id，也不会串用预览。
 _PREPARED: dict[tuple[int, str], _PreparedChange] = {}
 _PREPARED_LOCK = threading.Lock()
+_PREPARED_GROUPS: dict[tuple[int, str], _PreparedGroup] = {}
 
 
 # ============================================================
@@ -242,6 +254,9 @@ def _prune_backups() -> None:
     """只清理当前工作区的旧备份，不影响其他项目的恢复记录。"""
     try:
         workspace = str(files_mod.workspace_root())
+        # 未完成的多文件组在异常退出后仍需原始备份；查询失败时保守地跳过清理。
+        from runtime.storage import get_runtime_store
+        protected = get_runtime_store().protected_repair_backup_ids(workspace)
         backups = []
         for candidate in BACKUP_DIR.glob("*.json"):
             try:
@@ -252,8 +267,9 @@ def _prune_backups() -> None:
                 backups.append(candidate)
         backups.sort(key=lambda item: item.stat().st_mtime, reverse=True)
         for stale in backups[MAX_BACKUPS:]:
-            stale.unlink(missing_ok=True)
-    except OSError:
+            if stale.stem not in protected:
+                stale.unlink(missing_ok=True)
+    except (OSError, sqlite3.Error):
         pass
 
 
@@ -321,6 +337,10 @@ def _take_prepared(context: object | None, call_id: str) -> _PreparedChange | No
 def discard_approval_preview(context: object | None, call_id: str) -> None:
     """拒绝、取消、校验失败或 handler 结束后清理尚未消费的预备状态。"""
     _take_prepared(context, call_id)
+    key = _key(context, call_id)
+    if key is not None:
+        with _PREPARED_LOCK:
+            _PREPARED_GROUPS.pop(key, None)
 
 
 def _prepare_edit(args: dict[str, Any]) -> tuple[_PreparedChange | None, str]:
@@ -380,6 +400,78 @@ def _prepare_restore(args: dict[str, Any]) -> tuple[_PreparedChange | None, str]
     ), ""
 
 
+def _prepare_edit_group(edits: object) -> tuple[_PreparedGroup | None, str]:
+    """按输入顺序合并同文件替换，所有文件先校验再生成完整差异。"""
+    if not isinstance(edits, list) or not 1 <= len(edits) <= 20:
+        return None, "整组编辑需要 1-20 处修改。"
+    original: dict[Path, str] = {}
+    proposed: dict[Path, str] = {}
+    for edit in edits:
+        if not isinstance(edit, dict):
+            return None, "整组编辑的每一项必须包含 path、old_text 和 new_text。"
+        path = edit.get("path")
+        old_text = edit.get("old_text")
+        new_text = edit.get("new_text")
+        replace_all = edit.get("replace_all", False)
+        if not all(isinstance(value, str) for value in (path, old_text, new_text)):
+            return None, "整组编辑的 path、old_text、new_text 必须是字符串。"
+        if type(replace_all) is not bool:
+            return None, "整组编辑的 replace_all 必须是布尔值。"
+        target, current, err = _read_editable(path)
+        if target is None or current is None:
+            return None, err
+        if target not in original:
+            original[target] = current
+            proposed[target] = current
+        elif current != original[target]:
+            return None, "文件在生成整组预览时发生变化，请重新读取。"
+        updated, err = _replacement(proposed[target], old_text, new_text, replace_all)
+        if updated is None:
+            return None, f"{path}：{err}"
+        proposed[target] = updated
+
+    changes = []
+    for target, before in original.items():
+        after = proposed[target]
+        relative = str(target.relative_to(files_mod.workspace_root()))
+        if after == before:
+            return None, f"{relative} 的修改未产生最终文本变化。"
+        # 整组审批必须展示完整差异；超过事件承载上限时拒绝预览。
+        lines = difflib.unified_diff(
+            before.splitlines(keepends=True), after.splitlines(keepends=True),
+            fromfile=f"a/{relative}", tofile=f"b/{relative}", lineterm="",
+        )
+        diff = "\n".join(line.rstrip("\n") for line in lines)
+        changes.append(_PreparedChange(
+            operation="edit", path=relative, target=target,
+            expected_sha256=_digest(before), proposed_text=after,
+            diff=diff, summary=f"{relative} 的修改", before_text=before,
+        ))
+    if sum(len(change.diff) for change in changes) > 200_000:
+        return None, "整组差异超过 200000 字符，无法完整展示；请缩小本轮修改。"
+    return _PreparedGroup(tuple(changes)), ""
+
+
+def take_prepared_edit_group(context: object | None, call_id: str) -> _PreparedGroup | None:
+    """批准后的执行阶段取出整组快照；同一调用只能消费一次。"""
+    key = _key(context, call_id)
+    if key is None:
+        return None
+    with _PREPARED_LOCK:
+        return _PREPARED_GROUPS.pop(key, None)
+
+
+def validate_prepared_edit_group(group: _PreparedGroup) -> str:
+    """批准后先复核全组基线，任一文件变化都禁止开始写入。"""
+    for change in group.changes:
+        target, current, err = _read_editable(change.path)
+        if target is None or current is None:
+            return err
+        if target != change.target or _digest(current) != change.expected_sha256:
+            return f"{change.path} 在等待批准期间发生了变化，整组未写入。"
+    return ""
+
+
 def _redact(value: object) -> str:
     """延迟导入运行时脱敏模块，避免工具装配阶段形成循环依赖。"""
     from runtime.redaction import redact_sensitive_text
@@ -403,6 +495,20 @@ def prepare_approval_preview(
     """为支持预览的写工具生成安全展示参数；其他工具原样返回。"""
     if tool_name == "edit_file":
         change, err = _prepare_edit(args)
+    elif tool_name == "edit_files":
+        group, err = _prepare_edit_group(args.get("edits"))
+        if group is None:
+            return ApprovalPreview(args={"files": []}, error=_redact(err))
+        key = _key(context, call_id)
+        if key is None:
+            return ApprovalPreview(args={"files": []}, error="缺少审批上下文，不能准备整组编辑。")
+        with _PREPARED_LOCK:
+            _PREPARED_GROUPS[key] = group
+        return ApprovalPreview(args={
+            "files": [{"path": change.path, "summary": change.summary} for change in group.changes],
+            "summary": f"修改 {len(group.changes)} 个文件",
+            "diff": _redact("\n\n".join(change.diff for change in group.changes)),
+        })
     elif tool_name == "restore_file_backup":
         change, err = _prepare_restore(args)
     elif tool_name == "run_command":
@@ -448,6 +554,126 @@ def _execute_prepared(change: _PreparedChange) -> str:
         f"{action} {change.path}（{change.summary}）。"
         f"覆盖前内容已保存为备份 {rollback_id}。"
     )
+
+
+def _execute_prepared_group(group: _PreparedGroup, context: AgentContext) -> str:
+    """写前持久化整组，逐文件复核并保存；失败时只撤回仍匹配写后摘要的内容。"""
+    session = context.repair_session
+    if session is None or not context.run_id:
+        return "整组编辑只能从已记录的失败检查进入。"
+    error = validate_prepared_edit_group(group)
+    if error:
+        return error
+
+    from runtime.storage import get_runtime_store
+
+    store = get_runtime_store()
+    group_id = uuid.uuid4().hex
+    files = [{
+        "path": change.path,
+        "before_content": change.before_text,
+        "before_sha256": change.expected_sha256,
+        "after_sha256": _digest(change.proposed_text),
+    } for change in group.changes]
+    write_started: list[_PreparedChange] = []
+    try:
+        store.create_repair_change_group(
+            group_id, context.run_id, session.attempts + 1,
+            str(files_mod.workspace_root()), files,
+        )
+        store.update_repair_change_group(group_id, status="applying")
+        backups = []
+        for change in group.changes:
+            # 等待审批期间和前一个文件写入期间，都可能发生外部改动。
+            target, current, read_error = _read_editable(change.path)
+            if target != change.target or current is None or _digest(current) != change.expected_sha256:
+                raise ValueError(read_error or f"{change.path} 在整组写入期间发生变化。")
+            backup_id = _save_backup(target, current, change.proposed_text, reason="repair_group")
+            store.update_repair_change_file(group_id, change.path, status="backed_up", backup_id=backup_id)
+            store.update_repair_session(context.run_id, backup_id=backup_id)
+            write_started.append(change)
+            files_mod._atomic_write(target, change.proposed_text)
+            store.update_repair_change_file(group_id, change.path, status="written")
+            backups.append(backup_id)
+        store.update_repair_change_group(group_id, status="applied")
+        return f"已编辑整组 {len(group.changes)} 个文件。备份：{'、'.join(backups)}。"
+    except Exception as exc:
+        # 已写文件可能尚未更新进度。按实际摘要判断，保留用户随后改过的文件。
+        reports = []
+        conflict = False
+        for change in group.changes:
+            try:
+                target, current, read_error = _read_editable(change.path)
+                if target != change.target or current is None:
+                    conflict = True
+                    reports.append(f"{change.path}：无法核对（{read_error}）")
+                elif change not in write_started:
+                    reports.append(f"{change.path}：未写入")
+                elif _digest(current) == _digest(change.proposed_text):
+                    files_mod._atomic_write(target, change.before_text)
+                    store.update_repair_change_file(group_id, change.path, status="rolled_back")
+                    reports.append(f"{change.path}：已撤回")
+                elif _digest(current) != change.expected_sha256:
+                    conflict = True
+                    store.update_repair_change_file(group_id, change.path, status="conflict")
+                    reports.append(f"{change.path}：外部内容已保留")
+                else:
+                    reports.append(f"{change.path}：未写入")
+            except Exception as rollback_error:
+                conflict = True
+                reports.append(f"{change.path}：撤回失败（{type(rollback_error).__name__}）")
+        try:
+            store.update_repair_change_group(group_id, status="conflict" if conflict else "rolled_back")
+        except Exception:
+            logger.exception("无法更新整组修复终态：%s", group_id)
+        return f"整组写入失败：{type(exc).__name__}: {exc}。" + "；".join(reports)
+
+
+def recover_repair_change_groups(store: Any, workspace: str) -> list[dict[str, Any]]:
+    """进入工作区时核对已中断的整组；部分写入安全撤回，完整写入保留待复验。"""
+    reports = []
+    # 同一 sidecar 的重复进入请求串行处理；运行中的组由存储查询排除。
+    with _RECOVERY_LOCK, workspace_scope(workspace):
+        for group_id in store.recoverable_repair_change_groups(workspace):
+            group = store.get_repair_change_group(group_id, workspace=workspace)
+            if group is None:
+                continue
+            complete = group["status"] == "applied"
+            conflict = False
+            files = []
+            for file in group["files"]:
+                path = file["path"]
+                target, current, error = _read_editable(path)
+                digest = _digest(current) if current is not None else None
+                if target is None or digest is None:
+                    status = "无法核对"
+                    conflict = True
+                elif complete:
+                    status = "保留修改，等待原命令复验" if digest == file["after_sha256"] else "外部内容已保留"
+                    conflict |= digest != file["after_sha256"]
+                elif digest == file["before_sha256"]:
+                    status = "未写入或已撤回"
+                    store.update_repair_change_file(group_id, path, status="rolled_back")
+                elif digest == file["after_sha256"] and file["status"] in {"backed_up", "written"}:
+                    try:
+                        files_mod._atomic_write(target, file["before_content"])
+                        store.update_repair_change_file(group_id, path, status="rolled_back")
+                        status = "已撤回"
+                    except OSError as exc:
+                        logger.warning("整组恢复撤回失败：%s (%s)", path, type(exc).__name__)
+                        status = "撤回失败"
+                        conflict = True
+                else:
+                    status = "外部内容已保留"
+                    store.update_repair_change_file(group_id, path, status="conflict")
+                    conflict = True
+                if error:
+                    logger.warning("整组恢复无法核对：%s (%s)", path, error)
+                files.append({"path": path, "status": status})
+            group_status = "conflict" if conflict else "pending_check" if complete else "rolled_back"
+            store.update_repair_change_group(group_id, status=group_status)
+            reports.append({"group_id": group_id, "status": group_status, "files": files})
+    return reports
 
 
 # ============================================================
@@ -502,6 +728,31 @@ def edit_file(
             context.edit_results[call_id] = "conflicted"
         else:
             context.edit_results[call_id] = "failed"
+    return result
+
+
+@tool(parse_docstring=True)
+def edit_files(
+    edits: list[dict],
+    runtime: ToolRuntime[AgentContext] = None,
+) -> str:
+    """从失败检查修复入口修改一组相关文件；一次审批全部差异，再逐文件安全写入。
+
+    Args:
+        edits: 修改列表。每项包含 path、old_text、new_text，可选 replace_all；同文件多项按顺序合并。
+
+    Returns:
+        整组写入结果、备份 ID，或失败时各文件的安全撤回结果。
+    """
+    context = getattr(runtime, "context", None)
+    call_id = str(getattr(runtime, "tool_call_id", "") or "")
+    group = take_prepared_edit_group(context, call_id)
+    if context is None or group is None:
+        return "缺少已批准的整组差异，本次未写入。"
+    result = _execute_prepared_group(group, context)
+    context.edit_results[call_id] = "succeeded" if result.startswith("已编辑整组 ") else (
+        "conflicted" if "外部内容已保留" in result or "发生变化" in result else "failed"
+    )
     return result
 
 
@@ -573,4 +824,4 @@ def restore_file_backup(
 
 
 # 只读列表在前；编辑和恢复会修改工作区，风险表登记为 workspace_write。
-EDIT_TOOLS = [list_file_backups, edit_file, restore_file_backup]
+EDIT_TOOLS = [list_file_backups, edit_file, edit_files, restore_file_backup]
