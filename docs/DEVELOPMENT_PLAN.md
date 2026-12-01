@@ -1,6 +1,8 @@
 # 基于当前实现的开发实施计划
 
-制定日期：2026-12-01。依据：`docs/MVP.md`、`docs/ROADMAP.md` 和 [GAP_ANALYSIS.md](GAP_ANALYSIS.md)。当前阶段只形成计划，不执行下面的代码任务。优先完成单 Agent 的 Markdown 文档归类报告闭环；继续使用 `create_agent`、现有文件工具、WebSocket 事件与审批，不新建执行引擎。
+制定日期：2026-12-01。依据：`docs/MVP.md`、`docs/ROADMAP.md` 和 [GAP_ANALYSIS.md](GAP_ANALYSIS.md)。优先完成单 Agent 的 Markdown 文档归类报告闭环；继续使用 `create_agent`、现有文件工具、WebSocket 事件与审批，不新建执行引擎。
+
+执行进度：M0 已建立固定 Markdown 样本和机器判分。MiniMax-M3 的一次隔离 CLI 运行通过，结果见 `evals/results/markdown-mvp-2026-12-01.json`；独立桌面 App 验收尚未完成。一次成功不代表稳定成功率，MVP 仍不得标记完成。
 
 ## 0. 阶段门槛与实施顺序
 

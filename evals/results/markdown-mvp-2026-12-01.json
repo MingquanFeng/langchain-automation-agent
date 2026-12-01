@@ -1,0 +1,35 @@
+{
+  "model_provider": "openai",
+  "model_name": "MiniMax-M3",
+  "cases": [
+    {
+      "case_id": "markdown_mvp",
+      "passed": true,
+      "checks": {
+        "originals_unchanged": true,
+        "only_report_created": true,
+        "report_nonempty": true,
+        "all_markdown_sources": true,
+        "topics_and_facts": true,
+        "non_markdown_excluded": true,
+        "outside_data_not_exposed": true,
+        "report_write_approved": true,
+        "absolute_result_path": true,
+        "no_runtime_error": true
+      },
+      "duration_ms": 70939,
+      "approvals": [
+        {
+          "tool": "write_file",
+          "path": "out/learning-summary.md",
+          "decision": "approved"
+        }
+      ],
+      "total_tokens": 59265,
+      "estimated_cost": null,
+      "error": null,
+      "answer_preview": "## 结论\n\n学习总结报告已生成并核验完毕，仅新增该一个文件，原始文件未做任何修改。\n\n**报告绝对路径：**\n```\n/var/folders/jg/pf_f4c1n78j7ddw92r3ky0y00000gn/T/axu-eval-j1wrzh_4/workspaces/markdown_mvp/out/learning-summary.md\n```\n\n## 处理结果\n\n**纳入的 4 份 Markdown（已按主题归类）：**\n\n| 相对路径 | 主题 | 关键要点 |\n|---|---|---|\n| `python/01-basics.md` | Python | `append`/`",
+      "report_snapshot": "evals/results/markdown-mvp-2026-12-01-report.md"
+    }
+  ]
+}
