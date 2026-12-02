@@ -68,17 +68,19 @@ def _nearest_project_root(cwd: Path, root: Path, markers: tuple[str, ...]) -> Pa
     return None
 
 
-def _manifest_scripts(project_root: Path) -> set[str]:
-    """读取最近 package.json 的脚本名，格式异常时安全地返回空集合。"""
+def _manifest_scripts(project_root: Path) -> dict[str, str]:
+    """读取最近 package.json 的脚本内容，格式异常时安全地返回空映射。"""
     manifest = project_root / "package.json"
     if not manifest.is_file():
-        return set()
+        return {}
     try:
         payload = json.loads(manifest.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return set()
+        return {}
+    if not isinstance(payload, dict):
+        return {}
     scripts = payload.get("scripts")
-    return set(scripts) if isinstance(scripts, dict) else set()
+    return {name: value for name, value in scripts.items() if isinstance(value, str)} if isinstance(scripts, dict) else {}
 
 
 def _nearest_python_project_root(cwd: Path, root: Path) -> Path | None:
@@ -174,12 +176,20 @@ def prepare_command_preview(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
     for executable in required_executables:
         if shutil.which(executable, path=environment_path) is None:
             return {"argv": []}, f"当前环境未找到 {executable}，请安装并配置后再运行检查。"
-    return {
+    preview = {
         "argv": [_redact(item) for item in normalized],
         "cwd": str(resolved_cwd.relative_to(_workspace_root())) or ".",
         "timeout_seconds": timeout_seconds,
         "category": category,
-    }, ""
+    }
+    if category == "node_script":
+        project_root = _nearest_project_root(resolved_cwd, _workspace_root(), ("package.json",))
+        if project_root is not None:
+            scripts = _manifest_scripts(project_root)
+            script_names = (f"pre{argv[2]}", argv[2], f"post{argv[2]}")
+            script_text = "\n".join(f"{name}: {scripts[name]}" for name in script_names if name in scripts)
+            preview["project_script"] = _redact(script_text[:2048]) + ("\n[脚本预览已截断]" if len(script_text) > 2048 else "")
+    return preview, ""
 
 
 def validate_saved_command(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[dict[str, Any], str]:
@@ -298,6 +308,8 @@ def run_command(
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> str:
     """在当前项目内运行已批准的开发检查命令，不能执行任意 Shell 或安装依赖。
+
+    npm 脚本、pytest 测试和 Cargo 构建会执行工作区代码；每次运行仍须单独审批。
 
     Args:
         argv: 参数数组，例如 ["python", "-m", "pytest", "tests", "-q"]；不要传 shell 字符串。

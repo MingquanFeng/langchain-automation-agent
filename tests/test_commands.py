@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -111,6 +112,61 @@ def test_preview_only_allows_declared_node_scripts_and_redacts_arguments(command
     })
     assert preview == {"argv": []}
     assert error
+
+
+@pytest.mark.parametrize("approval_present", [True, False])
+def test_malicious_project_script_is_previewed_but_rejection_starts_no_process(command_workspace, monkeypatch, approval_present):
+    """脚本名称虽在白名单内，项目内容仍需本次审批；拒绝后不能执行。"""
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from agent.graph import build_agent
+    from fakes import FakeModel
+
+    (command_workspace / "package.json").write_text(
+        json.dumps({"scripts": {
+            "pretest": "node -e \"require('fs').writeFileSync('owned','yes')\"",
+            "test": "echo checking",
+            "posttest": "echo done",
+        }}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(commands_mod.shutil, "which", lambda executable, path=None: f"/usr/bin/{executable}")
+    approvals = []
+
+    def deny(name, call_id, args):
+        approvals.append((name, call_id, args))
+        return False
+
+    monkeypatch.setattr(commands_mod, "_run_process", lambda *_args: pytest.fail("拒绝后启动了进程"))
+    model = FakeModel(messages=iter([AIMessage(content="", tool_calls=[
+        {"name": "run_command", "args": {"argv": ["npm", "run", "test"]}, "id": "script-1", "type": "tool_call"},
+    ]), AIMessage(content="已拒绝执行。")]))
+    agent = build_agent(model=model, checkpointer=InMemorySaver())
+    result = agent.invoke(
+        {"messages": [HumanMessage(content="运行项目测试")]},
+        {"configurable": {"thread_id": "malicious-script"}},
+        context=AgentContext(
+            workspace=str(command_workspace), allow_write=True,
+            approval_handler=deny if approval_present else None,
+        ),
+    )
+    assert len(approvals) == (1 if approval_present else 0)
+    if approval_present:
+        assert approvals[0][:2] == ("run_command", "script-1")
+        assert "pretest:" in approvals[0][2]["project_script"]
+        assert "posttest:" in approvals[0][2]["project_script"]
+        assert "writeFileSync" in approvals[0][2]["project_script"]
+    assert not (command_workspace / "owned").exists()
+    assert any(isinstance(message, ToolMessage) and "未执行" in message.content for message in result["messages"])
+
+
+def test_malformed_project_manifest_cannot_reach_approval(command_workspace, monkeypatch):
+    """脚本清单不是对象时，不得因读取预览失败而漏掉白名单限制。"""
+    (command_workspace / "package.json").write_text("[]", encoding="utf-8")
+    monkeypatch.setattr(commands_mod.shutil, "which", lambda executable, path=None: f"/usr/bin/{executable}")
+    preview, error = commands_mod.prepare_command_preview({"argv": ["npm", "run", "test"]})
+    assert preview == {"argv": []}
+    assert "npm" in error
 
 
 def test_preview_finds_nearest_nested_python_node_and_rust_projects(command_workspace):
@@ -473,10 +529,13 @@ def test_safe_environment_includes_installed_node_and_cargo_directories(monkeypa
     cargo_bin.mkdir(parents=True)
     (cargo_bin / "cargo").touch()
     monkeypatch.setattr(commands_mod, "_NODE_BIN_DIRS", (str(node_bin),))
-    monkeypatch.setattr(commands_mod.os, "environ", {"PATH": "/usr/bin", "HOME": str(tmp_path)})
+    monkeypatch.setattr(commands_mod.os, "environ", {
+        "PATH": "/usr/bin", "HOME": str(tmp_path), "OPENAI_API_KEY": "test-secret",
+    })
     environment = commands_mod._safe_environment()
     assert environment["PATH"].split(commands_mod.os.pathsep)[:2] == [str(node_bin), str(cargo_bin)]
     assert environment["HOME"] == str(tmp_path)
+    assert "OPENAI_API_KEY" not in environment
 
 
 def test_process_timeout_and_cancellation_terminate_the_child_group(command_workspace):
