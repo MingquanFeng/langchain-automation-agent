@@ -549,6 +549,8 @@
     .execution-todo-mark { width: 18px; height: 18px; display: grid; place-items: center; margin-top: 1px; border: 1px solid #d7deeb; border-radius: 50%; color: #8794ab; background: #f8f9fc; font: 10px var(--mono); }
     .execution-todo[data-state="in_progress"] .execution-todo-mark { border-color: #c9d6ff; color: #416be3; background: #edf2ff; }
     .execution-todo[data-state="completed"] .execution-todo-mark { border-color: #ccebd9; color: #258568; background: #eaf8f0; }
+    .execution-todo[data-state="failed"] .execution-todo-mark { border-color: #f2c4c4; color: #b94747; background: #fff1f1; }
+    .execution-todo[data-state="skipped"] .execution-todo-mark { border-color: #e1d9c5; color: #8d7650; background: #faf7ed; }
     .execution-todo-copy { min-width: 0; }
     .execution-todo-copy span { display: block; color: #45536c; font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
     .execution-todo[data-state="completed"] .execution-todo-copy span { color: #829087; }
@@ -1250,8 +1252,13 @@
     function renderExecutionTodos(todos) {
       const executionTodos = Array.isArray(todos)
         ? todos.filter((todo) => todo && typeof todo.content === "string").map((todo) => ({
+          id: typeof todo.id === "string" ? todo.id : "",
           content: todo.content,
-          status: ["pending", "in_progress", "completed"].includes(todo.status) ? todo.status : "pending",
+          status: ["pending", "in_progress", "completed", "failed", "skipped"].includes(todo.status) ? todo.status : "pending",
+          dependsOn: Array.isArray(todo.depends_on) ? todo.depends_on.filter((id) => typeof id === "string") : [],
+          expectedResult: typeof todo.expected_result === "string" ? todo.expected_result : "",
+          actualResult: typeof todo.actual_result === "string" ? todo.actual_result : "",
+          reason: typeof todo.reason === "string" ? todo.reason : "",
         }))
         : [];
       executionTodoCard.removeAttribute("data-state");
@@ -1266,10 +1273,12 @@
 
       const completed = executionTodos.filter((todo) => todo.status === "completed").length;
       const inProgress = executionTodos.filter((todo) => todo.status === "in_progress").length;
-      executionTodoSummary.textContent = `${completed}/${executionTodos.length} 已完成${inProgress ? ` · ${inProgress} 项进行中` : ""}`;
+      const failed = executionTodos.filter((todo) => todo.status === "failed").length;
+      const skipped = executionTodos.filter((todo) => todo.status === "skipped").length;
+      executionTodoSummary.textContent = `${completed}/${executionTodos.length} 已完成${inProgress ? ` · ${inProgress} 项进行中` : ""}${failed ? ` · ${failed} 项失败` : ""}${skipped ? ` · ${skipped} 项跳过` : ""}`;
 
-      const labels = { pending: "待开始", in_progress: "进行中", completed: "已完成" };
-      const marks = { pending: "·", in_progress: "↗", completed: "✓" };
+      const labels = { pending: "待开始", in_progress: "进行中", completed: "已完成", failed: "失败", skipped: "已跳过" };
+      const marks = { pending: "·", in_progress: "↗", completed: "✓", failed: "!", skipped: "–" };
       for (const todo of executionTodos) {
         const item = document.createElement("li");
         item.className = "execution-todo";
@@ -1281,9 +1290,14 @@
         const copy = document.createElement("span");
         copy.className = "execution-todo-copy";
         const content = document.createElement("span");
-        content.textContent = todo.content;
+        content.textContent = `${todo.id ? `${todo.id} · ` : ""}${todo.content}`;
         const status = document.createElement("small");
-        status.textContent = labels[todo.status];
+        status.textContent = [labels[todo.status],
+          todo.dependsOn.length ? `依赖 ${todo.dependsOn.join("、")}` : "",
+          todo.expectedResult ? `预期：${todo.expectedResult}` : "",
+          todo.actualResult ? `结果：${todo.actualResult}` : "",
+          todo.reason ? `原因：${todo.reason}` : "",
+        ].filter(Boolean).join(" · ");
         copy.append(content, status);
         item.append(mark, copy);
         executionTodoList.append(item);
@@ -2320,8 +2334,8 @@
         scrollToBottom();
       } else if (event.type === "tool.start") {
         if (event.name === "write_todos") {
-          renderExecutionTodos(event.args?.todos);
-          toolCards.set(event.call_id, { executionTodo: true });
+          // 工具可能因字段校验失败而不更新状态；先暂存，成功回执后再展示。
+          toolCards.set(event.call_id, { executionTodo: true, todos: event.args?.todos });
         } else {
           addToolActivity(event);
         }
@@ -2330,7 +2344,9 @@
         let card = toolCards.get(event.call_id);
         if (card?.executionTodo || event.name === "write_todos") {
           toolCards.delete(event.call_id);
-          if (event.type === "tool.error") {
+          if (event.type === "tool.end" && card?.executionTodo) {
+            renderExecutionTodos(card.todos);
+          } else if (event.type === "tool.error") {
             executionTodoCard.dataset.state = "error";
             executionTodoSummary.textContent = "同步失败";
             const reason = event.message || "工具未返回错误详情。";

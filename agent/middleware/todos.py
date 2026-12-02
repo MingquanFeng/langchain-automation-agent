@@ -2,11 +2,52 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any, Literal
 
 from langchain.agents.middleware import TodoListMiddleware
+from langchain.agents.middleware.todo import WRITE_TODOS_SYSTEM_PROMPT, WRITE_TODOS_TOOL_DESCRIPTION
+from langchain.tools import InjectedToolCallId
 from langchain_core.messages import ToolMessage
+from langchain_core.tools import tool
 from langgraph.config import get_stream_writer
+from langgraph.types import Command
+from typing_extensions import NotRequired, TypedDict
+
+
+class ExecutionTodo(TypedDict):
+    """单次运行的有序步骤；仍存入 LangChain 原有的 `todos` 状态。"""
+
+    id: str
+    content: str
+    status: Literal["pending", "in_progress", "completed", "failed", "skipped"]
+    depends_on: NotRequired[list[str]]
+    expected_result: NotRequired[str]
+    actual_result: NotRequired[str]
+    reason: NotRequired[str]
+
+
+_PLAN_GUIDANCE = """
+每个步骤必须有稳定且唯一的 id；更新清单时保留原 id 和步骤顺序。
+depends_on 只能引用清单中排在当前步骤之前的 id。
+开始时写 expected_result，完成后写 actual_result；失败或跳过时写 reason，
+不要把失败步骤标成 completed。简单问答直接回答，不创建清单。
+"""
+
+
+def _invalid_todo_reason(todos: list[ExecutionTodo]) -> str | None:
+    """拒绝会让依赖与失败原因失真的清单，避免覆盖已有状态。"""
+    seen: set[str] = set()
+    for todo in todos:
+        todo_id = todo["id"].strip()
+        if not todo_id or todo_id in seen:
+            return "每个步骤必须有非空且唯一的 id。"
+        for dependency in todo.get("depends_on", []):
+            if dependency not in seen:
+                return f"步骤 {todo_id} 的依赖 {dependency} 必须是更早的步骤。"
+        if todo["status"] in {"failed", "skipped"} and not todo.get("reason", "").strip():
+            return f"步骤 {todo_id} 失败或跳过时必须填写 reason。"
+        seen.add(todo_id)
+    return None
 
 
 class ObservableTodoListMiddleware(TodoListMiddleware):
@@ -16,6 +57,28 @@ class ObservableTodoListMiddleware(TodoListMiddleware):
     写入错误 ToolMessage。此路径不会进入 `wrap_tool_call`，所以事件桥接
     看不到错误。桌面执行清单需要 custom 流事件才能显示失败原因。
     """
+
+    def __init__(self) -> None:
+        """保留框架提示注入与并发保护，仅扩展原 `write_todos` 的字段。"""
+        super().__init__(
+            system_prompt=WRITE_TODOS_SYSTEM_PROMPT + _PLAN_GUIDANCE,
+            tool_description=WRITE_TODOS_TOOL_DESCRIPTION + _PLAN_GUIDANCE,
+        )
+
+        @tool(description=self.tool_description)
+        def write_todos(
+            todos: list[ExecutionTodo], tool_call_id: Annotated[str, InjectedToolCallId]
+        ) -> Command[Any] | ToolMessage:
+            """按输入顺序替换当前运行清单；错误时不写入状态。"""
+            reason = _invalid_todo_reason(todos)
+            if reason:
+                return ToolMessage(content=reason, tool_call_id=tool_call_id, status="error")
+            return Command(update={
+                "todos": todos,
+                "messages": [ToolMessage(f"Updated todo list to {todos}", tool_call_id=tool_call_id)],
+            })
+
+        self.tools = [write_todos]
 
     def after_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
         """保留内置校验，并转发它生成的错误 ToolMessage。"""

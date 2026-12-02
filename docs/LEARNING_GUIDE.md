@@ -1167,7 +1167,7 @@ def _ctx(runtime: Runtime) -> AgentContext:      # agent/middleware/custom.py:48
   默认 `continue` 在模型能力不足时**可能死循环**。
 - 📘 08 章 3.5：**`max_retries` 不含首次调用** —— 课件注释写明「一共最多调 1 + 6 = 7 次」。
 - 🧩 `graph.py:217-221`：`on_failure="continue"` **不保证模型一定会向用户报告失败**。
-- 📘 08 章 2.4：`TodoListMiddleware` **只是提供工具，不保证模型一定先拆解任务**（课件 2.4.2 给了决策树）。
+- 📘 08 章 2.4：`TodoListMiddleware` **只是提供工具，不保证模型一定先拆解任务**（课件 2.4.2 给了决策树）。项目扩展原 `write_todos` 的步骤字段和校验，仍复用框架的状态、提示词注入与并发保护；简单问答不强制建清单。
 - 📘 08 章 3.8：`ContextEditingMiddleware` **不会更改持久化的消息列表**，所以验证效果要看 `usage_metadata` 而不是看 messages。
   🧩 `clear_tool_inputs` 这个参数课件未列出，是项目自用的扩展项。
 

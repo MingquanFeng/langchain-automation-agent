@@ -47,6 +47,8 @@ S5 实施：`evals/run_baseline.py` 加入隔离双文件修复与恶意项目�
 
 ## 3. ROADMAP 阶段三、四：按真实需求增量扩展
 
+P1-1 实施：沿用 LangChain 的 `TodoListMiddleware` 状态、提示词注入和并发保护，仅扩展 `write_todos` 为有序步骤增加稳定 ID、前置依赖、预期/实际结果及失败/跳过原因。非法清单不会覆盖旧状态；桌面在工具成功后才更新展示。简单问答仍由模型直接回复。此阶段的依赖用于说明和校验顺序，不自动调度或恢复步骤；运行恢复留给 P1-2。
+
 | ID/优先级 | 涉及文件 | 实现目标 | 依赖 | 验收标准 |
 |---|---|---|---|---|
 | P1-1 | `agent/middleware/todos.py`、`agent/context.py`、`runtime/events.py`、`desktop/web/workbench.html`、`tests/test_events.py` | 在现有 Todo 基础上表达子任务 ID、状态、依赖、预期/实际结果；简单问答仍可直答 | M3 | 多步任务清单可更新并保持顺序；失败和跳过有原因；简单问答不强制产生清单 |

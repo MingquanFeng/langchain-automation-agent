@@ -180,6 +180,89 @@ def test_parallel_write_todos_errors_are_emitted_to_desktop():
     assert all(event.message == error for event in errors)
 
 
+def test_todo_steps_update_in_order_with_results_and_dependencies():
+    """清单更新沿用框架状态，并保留 ID、依赖、结果与输入顺序。"""
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    first = [
+        {"id": "scan", "content": "扫描文档", "status": "in_progress", "expected_result": "文件列表"},
+        {"id": "report", "content": "写报告", "status": "pending", "depends_on": ["scan"], "expected_result": "报告路径"},
+    ]
+    updated = [
+        {**first[0], "status": "completed", "actual_result": "找到 4 份文档"},
+        {**first[1], "status": "skipped", "reason": "用户取消写入"},
+    ]
+    calls = [
+        AIMessage(content="", tool_calls=[{"name": "write_todos", "args": {"todos": todos}, "id": call_id, "type": "tool_call"}])
+        for call_id, todos in [("plan-1", first), ("plan-2", updated)]
+    ]
+    model = FakeModel(messages=iter([*calls, AIMessage(content="已停止")]))
+    agent = build_agent(model=model, checkpointer=InMemorySaver())
+    result = agent.invoke(
+        {"messages": [HumanMessage(content="扫描文档并写报告")]},
+        {"configurable": {"thread_id": "todo-update"}},
+        context=AgentContext(task_name="t", trigger="cli", allow_write=False),
+    )
+
+    assert result["todos"] == updated
+    assert [todo["id"] for todo in result["todos"]] == ["scan", "report"]
+
+
+@pytest.mark.parametrize("invalid", [
+    [{"id": "same", "content": "一", "status": "pending"}, {"id": "same", "content": "二", "status": "pending"}],
+    [{"id": "first", "content": "一", "status": "pending", "depends_on": ["later"]}, {"id": "later", "content": "二", "status": "pending"}],
+    [{"id": "failed", "content": "一", "status": "failed"}],
+    [{"id": "skipped", "content": "一", "status": "skipped"}],
+])
+def test_invalid_todo_does_not_replace_saved_plan(invalid):
+    """重复 ID、逆序依赖和缺失失败原因都不能覆盖已有计划。"""
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    valid = [{"id": "first", "content": "一", "status": "in_progress"}]
+    calls = [
+        AIMessage(content="", tool_calls=[{"name": "write_todos", "args": {"todos": todos}, "id": call_id, "type": "tool_call"}])
+        for call_id, todos in [("valid", valid), ("invalid", invalid)]
+    ]
+    model = FakeModel(messages=iter([*calls, AIMessage(content="清单更新失败")]))
+    agent = build_agent(model=model, checkpointer=InMemorySaver())
+    result = agent.invoke(
+        {"messages": [HumanMessage(content="处理多步任务")]},
+        {"configurable": {"thread_id": "todo-invalid"}},
+        context=AgentContext(task_name="t", trigger="cli", allow_write=False),
+    )
+
+    assert result["todos"] == valid
+    assert result["messages"][-2].status == "error"
+
+
+def test_simple_answer_does_not_create_todo_list():
+    """简单问答允许模型直接回复，不强制经过 write_todos。"""
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    model = FakeModel(messages=iter([AIMessage(content="你好")]))
+    agent = build_agent(model=model, checkpointer=InMemorySaver())
+    result = agent.invoke(
+        {"messages": [HumanMessage(content="你好")]},
+        {"configurable": {"thread_id": "todo-simple"}},
+        context=AgentContext(task_name="t", trigger="cli", allow_write=False),
+    )
+
+    assert result["messages"][-1].content == "你好"
+    assert not result.get("todos")
+
+
+def test_invalid_todo_emits_error_instead_of_success_event():
+    """桌面仅在成功回执后换清单，非法步骤必须收到 tool.error。"""
+    invalid = [{"id": "blocked", "content": "等待授权", "status": "skipped"}]
+    call = AIMessage(content="", tool_calls=[{
+        "name": "write_todos", "args": {"todos": invalid}, "id": "todo-invalid-event", "type": "tool_call",
+    }])
+    events = _run_agent(FakeModel(messages=iter([call, AIMessage(content="清单更新失败")])), thread_id="evt-todo-invalid")
+
+    assert any(isinstance(event, ToolError) and event.call_id == "todo-invalid-event" for event in events)
+    assert not any(isinstance(event, ToolEnd) and event.call_id == "todo-invalid-event" for event in events)
+
+
 def test_failed_command_result_is_preserved_on_tool_error(monkeypatch):
     """失败命令走 tool.error 时仍要保留状态，工作台才能显示修复入口。"""
     from langchain_core.messages import ToolMessage
