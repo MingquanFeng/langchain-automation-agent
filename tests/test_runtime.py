@@ -18,6 +18,88 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
+def test_model_probe_classifies_bad_key_without_exposing_provider_error(monkeypatch):
+    """供应商异常可能含凭据；测试结果只返回固定诊断，不回传原文。"""
+    from agent.config import ModelConfig
+
+    class AuthenticationError(Exception):
+        pass
+
+    def fail(_self):
+        raise AuthenticationError("api_key=test-only-secret")
+
+    monkeypatch.setattr(ModelConfig, "build", fail)
+    result = ModelConfig(provider="openai", api_key="test-only-secret").probe()
+    assert result == {
+        "connection": "failed", "tools": "unknown",
+        "message": "API Key 无效或没有访问当前模型的权限。",
+    }
+    assert "test-only-secret" not in str(result)
+
+
+def test_model_probe_real_client_rejects_bad_key_without_leaking_it(monkeypatch):
+    """真实 OpenAI 兼容客户端收到本机 401 后，只返回可读诊断。"""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    from agent.config import ModelConfig
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = b'{"error":{"message":"api_key=test-only-secret","type":"invalid_request_error"}}'
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    worker = threading.Thread(target=server.serve_forever)
+    worker.start()
+    try:
+        result = ModelConfig(
+            provider="openai", model="test-model", api_key="test-only-secret",
+            base_url=f"http://127.0.0.1:{server.server_port}/v1", request_timeout=2,
+        ).probe()
+        assert result["connection"] == "failed"
+        assert "API Key 无效" in result["message"]
+        assert "test-only-secret" not in str(result)
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(2)
+
+
+def test_model_probe_distinguishes_connection_from_tool_call(monkeypatch):
+    """普通对话连接成功但模型没有返回工具调用时，不能误报 Agent 可用。"""
+    from langchain_core.messages import AIMessage
+    from agent.config import ModelConfig
+
+    class FakeModel:
+        tool_calls = []
+
+        def invoke(self, _prompt):
+            return AIMessage(content="OK", tool_calls=self.tool_calls)
+
+        def bind_tools(self, tools):
+            assert tools[0].name == "axu_capability_probe"
+            return self
+
+    model = FakeModel()
+    monkeypatch.setattr(ModelConfig, "build", lambda _self: model)
+    config = ModelConfig(provider="openai", api_key="test-key")
+    assert config.probe()["tools"] == "failed"
+    model.tool_calls = [{"name": "axu_capability_probe", "args": {"value": "ready"}, "id": "probe-1"}]
+    assert config.probe() == {
+        "connection": "ok", "tools": "ok", "message": "连接和工具调用测试通过。",
+    }
+
+
 # ---------- 命令行覆盖通道 ----------
 
 

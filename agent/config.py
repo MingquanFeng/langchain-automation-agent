@@ -15,7 +15,7 @@ from __future__ import annotations
 import math
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -255,6 +255,47 @@ class ModelConfig:
         # gpt-5 把非 1 的值直接丢掉，o1 没传时自动设 1），
         # 但非 OpenAI 兼容的原生集成不一定有这层保护。
         return init_chat_model(**kwargs)
+
+    def probe(self) -> dict[str, str]:
+        """测试当前配置的连接和工具调用；只返回分类结果，不返回供应商异常或密钥。"""
+        if self.provider in {"openai", "deepseek"} and not self.api_key:
+            return {"connection": "failed", "tools": "unknown", "message": "请先保存 API Key 并重启应用。"}
+
+        try:
+            # 探测最多进行两次网络调用，每次限定 15 秒且 SDK 不重试。
+            model = replace(self, request_timeout=min(self.request_timeout, 15.0)).build()
+            model.invoke("请只回复 OK。")
+        except Exception as exc:
+            error_name = type(exc).__name__
+            if error_name in {"AuthenticationError", "PermissionDeniedError"}:
+                message = "API Key 无效或没有访问当前模型的权限。"
+            elif error_name in {"APITimeoutError", "ConnectError", "APIConnectionError"}:
+                message = "无法连接模型服务，请检查 Base URL 和网络。"
+            else:
+                message = f"模型连接失败（{error_name}）；请检查供应商、模型和服务地址。"
+            return {"connection": "failed", "tools": "unknown", "message": message}
+
+        try:
+            from langchain_core.tools import tool
+
+            @tool
+            def axu_capability_probe(value: str) -> str:
+                """只用于检测模型能否发起工具调用；不会执行此函数。"""
+                return value
+
+            bound = model.bind_tools([axu_capability_probe])
+            reply = bound.invoke("请调用 axu_capability_probe，参数 value 设为 ready；不要直接回答。")
+        except Exception as exc:
+            return {
+                "connection": "ok", "tools": "failed",
+                "message": f"模型可连接，但工具调用测试失败（{type(exc).__name__}）。",
+            }
+        if any(call.get("name") == "axu_capability_probe" for call in getattr(reply, "tool_calls", [])):
+            return {"connection": "ok", "tools": "ok", "message": "连接和工具调用测试通过。"}
+        return {
+            "connection": "ok", "tools": "failed",
+            "message": "模型可连接，但本次未返回工具调用；请确认该模型支持工具调用。",
+        }
 
 
 # ============================================================

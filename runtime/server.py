@@ -51,7 +51,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from apscheduler.triggers.cron import CronTrigger
 
 # RUNTIME：应用运行配置，这里取调度开关和通知渠道。
-from agent.config import DATA_DIR, RUNTIME
+from agent.config import DATA_DIR, MODEL, RUNTIME
 from agent.workspace import current_workspace, workspace_scope
 
 # AgentContext：单次调用的运行时上下文。
@@ -277,6 +277,12 @@ def health(request: Request) -> dict:
     if access is not None:
         return {"status": "ok", "scheduler": False, "readiness": access.readiness}
     return {"status": "ok", "scheduler": RUNTIME.scheduler_enabled}
+
+
+@app.post("/model/check")
+async def check_active_model() -> dict[str, str]:
+    """对当前运行中的模型做一次连接和工具调用探测；错误不含原始供应商响应。"""
+    return await asyncio.to_thread(MODEL.probe)
 
 
 @app.get("/tasks")

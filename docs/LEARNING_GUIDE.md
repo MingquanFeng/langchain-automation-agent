@@ -377,7 +377,7 @@ if self.base_url:
 return init_chat_model(**kwargs)
 ```
 
-**换模型只改 `.env` 三行**（`LLM_PROVIDER` / `LLM_MODEL` / `LLM_BASE_URL`），代码不用动。
+**换模型**：命令行入口可改 `.env` 的 `LLM_PROVIDER` / `LLM_MODEL` / `LLM_BASE_URL`；桌面版在“配置模型”中编辑并保存，重启后生效。桌面设置只开放已安装集成的 `openai`、`deepseek`，可测试当前运行模型的连接与工具调用。
 五个前提与已实测的模型组合见 `CLAUDE.md` 的「换模型须知」。
 
 **坑**

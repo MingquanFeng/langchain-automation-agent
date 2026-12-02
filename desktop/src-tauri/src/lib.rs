@@ -237,6 +237,38 @@ mod workspace_tests {
     use super::*;
 
     #[test]
+    fn model_settings_are_private_atomic_and_survive_restart() {
+        let directory = std::env::temp_dir().join(format!("axu-model-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(".env");
+        write_private_config(&path, "LLM_PROVIDER=openai\nLLM_MODEL=old\nLLM_BASE_URL=\nLLM_API_KEY=\nOTHER=keep\n").unwrap();
+
+        let saved = save_model_settings_file(&path, "deepseek", "deepseek-chat", "", "test-only-secret").unwrap();
+        assert_eq!(saved.provider, "deepseek");
+        assert_eq!(saved.model, "deepseek-chat");
+        assert!(saved.has_api_key);
+        let changed = save_model_settings_file(&path, "deepseek", "deepseek-reasoner", "", "").unwrap();
+        assert_eq!(changed.model, "deepseek-reasoner");
+        assert!(save_model_settings_file(&path, "openai", "different", "", "").is_err());
+        assert!(save_model_settings_file(&path, "deepseek", "different", "http://remote.test/v1", "new-key").is_err());
+        let original = fs::read_to_string(&path).unwrap();
+        assert!(original.contains("OTHER=keep"));
+        assert!(original.contains("LLM_API_KEY=test-only-secret"));
+        assert!(!original.contains("LLM_MODEL=old"));
+        migrate_legacy_model_defaults(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(read_model_settings_file(&path).unwrap().model, "deepseek-reasoner");
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn old_selection_and_new_directories_survive_restart() {
         // 用两个真实存在的目录模拟系统选择框，只在临时目录写一份配置。
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -403,54 +435,132 @@ fn reveal_workspace_file(path: String, state: State<'_, Arc<RuntimeState>>) -> R
     }
 }
 
-#[tauri::command]
-fn save_model_api_key(api_key: String, state: State<'_, Arc<RuntimeState>>) -> Result<(), String> {
-    let api_key = api_key.trim();
-    if api_key.is_empty() {
-        return Err("请输入 MiniMax API Key。".into());
-    }
-    if api_key.chars().any(|character| character.is_control()) {
-        return Err("API Key 不能包含换行或控制字符。".into());
-    }
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelSettings {
+    provider: String,
+    model: String,
+    base_url: String,
+    has_api_key: bool,
+}
 
-    let config_path = PathBuf::from(&state.info().config_path);
-    let contents = fs::read_to_string(&config_path)
-        .map_err(|error| format!("无法读取模型配置文件：{error}"))?;
-    let mut updated = String::new();
-    let mut found = false;
-    for line in contents.lines() {
-        if line.trim_start().starts_with("LLM_API_KEY=") {
-            if !found {
-                updated.push_str("LLM_API_KEY=");
-                updated.push_str(api_key);
-                updated.push('\n');
-                found = true;
-            }
-        } else {
-            updated.push_str(line);
-            updated.push('\n');
+fn config_value<'a>(contents: &'a str, name: &str) -> Option<&'a str> {
+    contents.lines().filter_map(|line| line.split_once('=')).find_map(|(key, value)| {
+        (key.trim() == name).then_some(value.trim())
+    })
+}
+
+fn read_model_settings_file(path: &std::path::Path) -> Result<ModelSettings, String> {
+    let contents = fs::read_to_string(path).map_err(|error| format!("无法读取模型配置：{error}"))?;
+    Ok(ModelSettings {
+        provider: config_value(&contents, "LLM_PROVIDER").unwrap_or("deepseek").into(),
+        model: config_value(&contents, "LLM_MODEL").unwrap_or("deepseek-chat").into(),
+        base_url: config_value(&contents, "LLM_BASE_URL").unwrap_or("").into(),
+        has_api_key: config_value(&contents, "LLM_API_KEY").is_some_and(|value| !value.is_empty()),
+    })
+}
+
+// 始终先写同目录私有临时文件，再替换旧配置；写入中断不能留下半份 .env。
+fn write_private_config(path: &std::path::Path, contents: &str) -> Result<(), String> {
+    let mut random = [0_u8; 8];
+    getrandom::fill(&mut random).map_err(|error| format!("无法准备配置写入：{error}"))?;
+    let suffix = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let temporary = path.with_extension(format!("env.{suffix}.tmp"));
+    let result = (|| -> std::io::Result<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        if let Some(parent) = path.parent() {
+            let _ = File::open(parent).and_then(|directory| directory.sync_all());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result.map_err(|error| format!("无法保存模型配置：{error}"))
+}
+
+fn save_model_settings_file(
+    path: &std::path::Path, provider: &str, model: &str, base_url: &str, api_key: &str,
+) -> Result<ModelSettings, String> {
+    let provider = provider.trim();
+    let model = model.trim();
+    let base_url = base_url.trim();
+    let api_key = api_key.trim();
+    if !matches!(provider, "openai" | "deepseek") {
+        return Err("当前桌面设置只支持 openai 和 deepseek 供应商。".into());
+    }
+    if model.is_empty() || model.len() > 128 || model.chars().any(char::is_control) {
+        return Err("模型名不能为空、超过 128 字符或包含控制字符。".into());
+    }
+    if !base_url.is_empty() {
+        let url = url::Url::parse(base_url).map_err(|_| "请输入有效的 Base URL。")?;
+        let local_http = url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
+        if !(url.scheme() == "https" || local_http) || url.host_str().is_none()
+            || !url.username().is_empty() || url.password().is_some()
+            || url.query().is_some() || url.fragment().is_some()
+        {
+            return Err("Base URL 须使用 HTTPS；本机 localhost 可用 HTTP，且不能含账号、参数或片段。".into());
         }
     }
-    if !found {
-        updated.push_str("LLM_API_KEY=");
-        updated.push_str(api_key);
+    if api_key.len() > 4096 || api_key.chars().any(|character| character.is_whitespace() || character.is_control()) {
+        return Err("API Key 不能包含空白或控制字符，也不能超过 4096 字符。".into());
+    }
+    let contents = fs::read_to_string(path).map_err(|error| format!("无法读取模型配置：{error}"))?;
+    let old = read_model_settings_file(path)?;
+    if api_key.is_empty() && (!old.has_api_key || old.provider != provider || old.base_url != base_url) {
+        return Err("首次配置或切换供应商、Base URL 时，请输入对应的 API Key。".into());
+    }
+    let saved_key = if api_key.is_empty() {
+        config_value(&contents, "LLM_API_KEY").unwrap_or("")
+    } else {
+        api_key
+    };
+    let mut updated = contents.lines().filter(|line| {
+        *line != "# AXU_MODEL_SETTINGS_V1" && !matches!(line.split_once('=').map(|(key, _)| key.trim()),
+            Some("LLM_PROVIDER" | "LLM_MODEL" | "LLM_BASE_URL" | "LLM_API_KEY"))
+    }).collect::<Vec<_>>().join("\n");
+    if !updated.is_empty() {
         updated.push('\n');
     }
-    fs::write(&config_path, updated)
-        .map_err(|error| format!("无法保存模型 API Key：{error}"))?;
+    updated.push_str(&format!(
+        "# AXU_MODEL_SETTINGS_V1\nLLM_PROVIDER={provider}\nLLM_MODEL={model}\nLLM_BASE_URL={base_url}\nLLM_API_KEY={saved_key}\n"
+    ));
+    write_private_config(path, &updated)?;
+    read_model_settings_file(path)
+}
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("无法限制配置文件权限：{error}"))?;
-    }
-    Ok(())
+#[tauri::command]
+fn get_model_settings(state: State<'_, Arc<RuntimeState>>) -> Result<ModelSettings, String> {
+    read_model_settings_file(&PathBuf::from(&state.info().config_path))
+}
+
+#[tauri::command]
+fn save_model_settings(
+    provider: String, model: String, base_url: String, api_key: String,
+    state: State<'_, Arc<RuntimeState>>,
+) -> Result<ModelSettings, String> {
+    save_model_settings_file(
+        &PathBuf::from(&state.info().config_path), &provider, &model, &base_url, &api_key,
+    )
 }
 
 fn migrate_legacy_model_defaults(config_path: &PathBuf) -> Result<(), String> {
     let contents = fs::read_to_string(config_path)
         .map_err(|error| format!("无法读取桌面配置文件：{error}"))?;
+    // 设置页已明确保存的 DeepSeek 默认值属于用户选择，不能再迁移成 MiniMax。
+    if contents.lines().any(|line| line == "# AXU_MODEL_SETTINGS_V1") {
+        return Ok(());
+    }
     let value = |name: &str| {
         contents.lines().find_map(|line| {
             let (key, value) = line.split_once('=')?;
@@ -497,8 +607,7 @@ fn migrate_legacy_model_defaults(config_path: &PathBuf) -> Result<(), String> {
     if !base_url_found {
         updated.push_str("LLM_BASE_URL=https://api.minimaxi.com/v1\n");
     }
-    fs::write(config_path, updated)
-        .map_err(|error| format!("无法更新桌面默认模型配置：{error}"))
+    write_private_config(config_path, &updated)
 }
 
 fn create_runtime_state(app: &tauri::AppHandle) -> Result<Arc<RuntimeState>, String> {
@@ -521,7 +630,7 @@ fn create_runtime_state(app: &tauri::AppHandle) -> Result<Arc<RuntimeState>, Str
 
     let config_path = app_home.join(".env");
     if !config_path.exists() {
-        fs::write(
+        write_private_config(
             &config_path,
             "# 阿序 · Axu 桌面运行时配置。修改后重启应用生效。\n\
              LLM_PROVIDER=openai\n\
@@ -529,14 +638,7 @@ fn create_runtime_state(app: &tauri::AppHandle) -> Result<Arc<RuntimeState>, Str
              LLM_BASE_URL=https://api.minimaxi.com/v1\n\
              LLM_TEMPERATURE=0.3\n\
              LLM_API_KEY=\n",
-        )
-        .map_err(|error| format!("无法创建桌面配置文件：{error}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600))
-                .map_err(|error| format!("无法限制配置文件权限：{error}"))?;
-        }
+        )?;
     }
     migrate_legacy_model_defaults(&config_path)?;
 
@@ -770,7 +872,8 @@ pub fn run() {
             runtime_info,
             read_runtime_log,
             restart_runtime,
-            save_model_api_key,
+            get_model_settings,
+            save_model_settings,
             set_working_directory,
             remove_working_directory,
             reveal_workspace_file

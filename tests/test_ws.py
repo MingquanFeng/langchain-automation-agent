@@ -600,6 +600,7 @@ def test_desktop_http_requires_token_but_allows_health_and_preflight(client, des
         ("GET", "/threads"),
         ("GET", "/memories"),
         ("POST", "/memories"),
+        ("POST", "/model/check"),
         ("DELETE", "/runs"),
         ("DELETE", "/threads"),
     ):
@@ -620,6 +621,22 @@ def test_desktop_http_requires_token_but_allows_health_and_preflight(client, des
     assert response.headers["cache-control"] == "no-store"
     assert client.get("/runs", headers={**headers, "X-Agent-Workspace": str(Path(__file__).parent)}).status_code == 400
     assert client.delete("/tasks/example", headers=headers).status_code == 403
+
+
+def test_model_probe_http_reports_only_safe_result(client, desktop_access, monkeypatch):
+    """托管服务测试入口需认证，且不返回凭据或供应商异常正文。"""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(server_mod, "MODEL", SimpleNamespace(probe=lambda: {
+        "connection": "failed", "tools": "unknown", "message": "API Key 无效或没有访问当前模型的权限。",
+    }))
+    response = client.post("/model/check", headers={
+        "Authorization": f"Bearer {desktop_access.token}", "Origin": "tauri://localhost",
+    })
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["connection"] == "failed"
+    assert "api_key=" not in response.text
 
 
 def test_desktop_websocket_requires_token_and_checks_origin(client, desktop_access):
