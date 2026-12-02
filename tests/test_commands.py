@@ -35,6 +35,16 @@ def test_preview_accepts_pytest_and_rejects_shell_and_outside_paths(command_work
     assert not error
     assert preview["category"] == "python_test"
     assert preview["argv"][:3] == [sys.executable, "-I", "-m"]
+    saved, saved_error = commands_mod.validate_saved_command(preview["argv"], ".", 60)
+    assert not saved_error and saved["argv"] == preview["argv"]
+    replay, replay_error = commands_mod.prepare_command_preview({
+        "argv": saved["argv"], "cwd": ".", "timeout_seconds": 60,
+    })
+    assert not replay_error and replay["argv"] == saved["argv"]
+    _, duplicate_error = commands_mod.prepare_command_preview({
+        "argv": [sys.executable, "-I", "-I", "-m", "pytest", "tests"], "cwd": ".",
+    })
+    assert duplicate_error
 
     _, shell_error = commands_mod.prepare_command_preview({
         "argv": ["sh", "-c", "pytest"], "cwd": ".", "timeout_seconds": 60,
@@ -470,7 +480,8 @@ def test_three_failed_repair_checks_stop_real_tool_chain(command_workspace):
 
     target = command_workspace / "tests" / "test_probe.py"
     target.write_text("# attempt 0\ndef test_probe():\n    assert False\n", encoding="utf-8")
-    argv = [sys.executable, "-m", "pytest", "tests/test_probe.py", "-q"]
+    # 失败命令的审计记录保存了实际执行的 -I；三轮必须原样复验。
+    argv = [sys.executable, "-I", "-m", "pytest", "tests/test_probe.py", "-q"]
     session = RepairSession(argv=argv, cwd=".", timeout_seconds=60, output_summary="failed")
     approvals = []
 

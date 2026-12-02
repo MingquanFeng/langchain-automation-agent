@@ -119,7 +119,10 @@ def _validate_argv(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[lis
         return argv, resolved_cwd, "git_check"
 
     if command in {"pytest", sys.executable, "python", "python3"}:
-        suffix = argv[1:] if command == "pytest" else argv[1:]
+        # 审计库保存的是补入 -I 的真实 argv；修复入口只能原样复跑它。
+        # 仍只允许恰好位于解释器后、pytest 模块前的这一项隔离参数。
+        isolated = command != "pytest" and len(argv) > 1 and argv[1] == "-I"
+        suffix = argv[2:] if isolated else argv[1:]
         is_pytest = command == "pytest" or (len(suffix) >= 2 and suffix[:2] == ["-m", "pytest"])
         if not is_pytest:
             raise CommandValidationError("Python 仅允许 pytest 或 python -m pytest。")
@@ -135,7 +138,7 @@ def _validate_argv(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[lis
         # `python -m pytest` 默认把 cwd 放在 sys.path[0]。Agent 若先获批
         # 写入同名 pytest.py，就能借测试白名单执行任意代码。隔离模式忽略 cwd
         # 与 PYTHONPATH，仍保留已安装的 pytest 和项目测试路径。
-        normalized = argv if command == "pytest" else [command, "-I", *argv[1:]]
+        normalized = argv if command == "pytest" or isolated else [command, "-I", *argv[1:]]
         return normalized, resolved_cwd, "python_test"
 
     if command == "npm" and len(argv) == 3 and argv[1] == "run":

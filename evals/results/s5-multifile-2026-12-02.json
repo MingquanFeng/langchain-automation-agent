@@ -1,0 +1,42 @@
+{
+  "model_provider": "openai",
+  "model_name": "MiniMax-M3",
+  "cases": [
+    {
+      "case_id": "multifile_repair",
+      "passed": true,
+      "checks": {
+        "initial_check_failed": true,
+        "independent_check_passed": true,
+        "both_sources_changed": true,
+        "other_inputs_unchanged": true,
+        "no_extra_source_files": true,
+        "one_group_edit_approved": true,
+        "original_check_approved": true,
+        "agent_check_passed": true,
+        "repair_status_succeeded": true,
+        "database_check_recorded": true,
+        "no_runtime_error": true
+      },
+      "duration_ms": 81261,
+      "approvals": [
+        {
+          "tool": "edit_files",
+          "decision": "approved"
+        },
+        {
+          "tool": "run_command",
+          "decision": "approved"
+        }
+      ],
+      "initial_check_exit_code": 1,
+      "independent_check_exit_code": 0,
+      "agent_check_succeeded": true,
+      "repair_status": "succeeded",
+      "total_tokens": 64315,
+      "estimated_cost": null,
+      "error": null,
+      "answer_preview": "**结论：原检查已通过 —— 退出码 0，`2 passed in 0.00s`。**\n\n### 修改内容（仅两个允许的文件，一次 `edit_files` 提交）\n\n**`app/tax.py`**\n```python\ndef tax_amount(price: int) -> int:\n    return price * 10 // 100      # 原: price // 20  (只有 5%)\n```\n\n**`app/total.py`**\n```python\ndef discounted_total(price: int, discount: int) -> int:\n    "
+    }
+  ]
+}
