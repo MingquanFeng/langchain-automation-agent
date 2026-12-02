@@ -78,7 +78,7 @@
 | 位置 | 中间件 | 作用 | 对应课件 |
 |---|---|---|---|
 | `agent/graph.py:251` `LIMITS` | `ModelCallLimitMiddleware` / `ToolCallLimitMiddleware` | **最前**，先挡住跑飞，防止无人值守时烧钱 | 08 章 3.1 / 3.2 |
-| `agent/graph.py:194` `RETRY` | `ModelRetryMiddleware` / `ToolRetryMiddleware` | 模型/工具失败时重试 | 08 章 3.6 / 3.5 |
+| `agent/graph.py:194` `RETRY` | `ModelRetryMiddleware` / `ToolRetryMiddleware` | 模型/只读工具失败时重试 | 08 章 3.6 / 3.5 |
 | `agent/graph.py:638` `TODO` | `TodoListMiddleware` | 注入 `write_todos` 工具，让模型拆解多步任务 | 08 章 2.4 |
 | `agent/graph.py:155` `CONTEXT_EDITING` | `ContextEditingMiddleware(edits=[ClearToolUsesEdit(trigger=120_000, keep=3)])` | 上下文超限时清理旧工具结果 | 08 章 3.8 |
 | `agent/middleware/custom.py:271` `CUSTOM_MIDDLEWARE` | TaskGate / ContextInjection / Timing | **最后**，能看到前面所有中间件的结果 | 08 章 5 |
@@ -585,7 +585,7 @@ rprint(convert_to_openai_tool(get_weather))
 **🧩 宽泛类型要慎用**：`save_json` 原来标注 `data: dict`，生成的 schema 是
 `'data': {'additionalProperties': true, 'type': 'object'}` —— 模型只知道是个对象，不知道该放什么键。
 更糟的是**只收对象**：模型想存一个 JSON 数组（极常见的数据形状）会触发 Pydantic 校验失败，
-被 `ToolRetryMiddleware` 重试两次同样的参数后彻底失败。
+旧策略会对它重试两次同样的参数后彻底失败；现在写入工具不自动重试，参数校验异常会直接使运行失败。
 现在改成 `data: dict | list`，schema 变成 `anyOf[object, array]`，两种形状都能存。
 
 想进一步收紧（比如枚举、范围限制）有两条标准做法（项目都没用）：
@@ -659,10 +659,9 @@ def _resolve(path: str) -> Path:
 **🧩 越界为什么不抛异常**：工具层走 `_resolve_safe()`，越界时**返回一句给模型看的中文说明**，
 而不是让 `_resolve()` 的 `ValueError` 冒出去。原因是一个实测出来的连锁反应：
 
-> `ToolRetryMiddleware` 的 `retry_on` 默认是 `(Exception,)` —— 所有异常都重试。
-> 越界抛异常 → 同一个错参数被重试 **3 次**、空耗约 **3 秒** →
-> 模型最后收到 `Tool 'write_file' failed after 3 attempts with ValueError: ... Please try again.`
-> —— 英文、没告诉它该怎么改，它很可能再拿同一个错路径试一轮。
+> 旧策略让 `ToolRetryMiddleware` 覆盖所有工具：越界异常会让同一个错参数被重试 **3 次**。
+> 现在只读工具仍有限重试；`write_file` 等副作用工具不自动重试，异常会让运行失败。
+> 因此工具能安全处理的输入错误应返回可执行的中文说明，避免无效重试或中断。
 
 返回说明文字后，模型一次就拿到「请改用数据目录内的相对路径，例如 'out/report.md'」。
 这跟 `_read_text` 对二进制、对超大文件的处理是同一套哲学：**给模型一句能照做的说明，而不是把整轮推理打断**。
@@ -683,7 +682,7 @@ def _resolve(path: str) -> Path:
 |---|---|---|
 | 1 | **清晰的描述** —— docstring 要写清功能与参数 | ✅ 达标：17 个工具全开 `parse_docstring=True`，docstring 一律 Google 风格，参数说明进了 schema 的 `properties.<arg>.description` |
 | 2 | **功能单一** —— 一个工具只做一件事 | ✅ 达标，17 个工具职责不重叠 |
-| 3 | **如何处理工具失败？三层防护**：① 工具内部处理 → ② Agent 级重试（提示词）→ ③ 调用级重试 | ✅ 三层都有：① 工具内部返回说明文字而非抛异常；② `SYSTEM_PROMPT` 第 5 条；③ `ToolRetryMiddleware` |
+| 3 | **如何处理工具失败？三层防护**：① 工具内部处理 → ② Agent 级重试（提示词）→ ③ 调用级重试 | ✅ ① 工具内部返回说明文字；② `SYSTEM_PROMPT` 第 5 条；③ `ToolRetryMiddleware` 仅对只读工具自动重试 |
 | 4 | **返回字符串** —— 别返回 dict | ✅ 全部返回 `str`，`tests/test_e2e.py` 有参数化用例守着 |
 | 5 | **选择同步 vs 异步** —— IO 密集型该用 async | ⚠️ `notify.py` 仍是同步调用，但已改成复用 `httpx.Client`（连接池复用，不再每次新建 TCP/TLS）。真正改 async 需要整条调用链异步化 —— `agent.invoke()` 是同步的，async 工具在同步路径下不会被执行 |
 
@@ -693,6 +692,7 @@ def _resolve(path: str) -> Path:
 **🧩 项目自注的补充**（`graph.py:225-234`），课件没讲但很重要：
 > 对发送消息、修改文件、写入数据库等**有副作用的工具，自动重试可能造成重复操作**。
 > 第一次发送消息实际上成功，但网络超时导致客户端认为失败，重试后可能再发一次。
+> 当前重试范围由工具风险表限定为只读工具；副作用与未知工具执行异常后不自动重放，实际结果需人工核实。
 
 ---
 
@@ -980,7 +980,7 @@ Ai Message:    你好啊！   -> wrap_model-after-3 <-  -> wrap_model-after-2 <-
 ```python
 middleware = [
     *LIMITS,          # 模型/工具调用次数限制
-    *RETRY,           # 模型/工具失败重试
+    *RETRY,           # 模型/只读工具失败重试
     TODO,             # TodoList 任务管理
     CONTEXT_EDITING,  # 上下文清理
     *CUSTOM_MIDDLEWARE,
@@ -1155,7 +1155,7 @@ def _ctx(runtime: Runtime) -> AgentContext:      # agent/middleware/custom.py:48
 | `ModelCallLimitMiddleware` | `thread_limit=30` | 限模型调用次数，防跑飞烧钱 | 📘 08 章 3.1 |
 | `ToolCallLimitMiddleware` | `thread_limit=50` | 限工具调用次数 | 📘 08 章 3.2 |
 | `ModelRetryMiddleware` | `max_retries=3, backoff_factor=2.0` | 模型失败指数退避重试 | 📘 08 章 3.6 |
-| `ToolRetryMiddleware` | `max_retries=2, on_failure="continue"` | 工具失败重试 | 📘 08 章 3.5 |
+| `ToolRetryMiddleware` | `max_retries=2, tools=只读工具名, on_failure=tool_failure_message` | 仅只读工具失败时重试 | 📘 08 章 3.5 |
 | `TodoListMiddleware` | 无参 | 注入 `write_todos` 工具，让模型拆解任务 | 📘 08 章 2.4 |
 | `ContextEditingMiddleware` + `ClearToolUsesEdit` | `trigger=120_000, keep=3, clear_tool_inputs=True` | 上下文超限时清理旧工具结果 | 📘 08 章 3.8 |
 
@@ -1251,17 +1251,17 @@ PIIMiddleware("id_card_cn",  strategy="redact", detector=ID_CARD_CN_PATTERN, ...
 wrap-style 钩子是洋葱结构，第一个定义的最外层，所以它包住的是
 **「工具调用 + 重试」整体**：
 
-- 一次工具调用只发一对事件，不会因为重试 3 次发 3 条 error；
-- `duration_ms` 是用户真正等待的时间（含重试）。
+- 一次工具调用只发一对事件，允许重试的只读工具也不会发 3 条 error；
+- `duration_ms` 是用户真正等待的时间（只读工具含重试）。
 
 **🧩 失败有两种形态，两种都要处理**：
 
 | 形态 | 什么时候 | 怎么判 |
 |---|---|---|
-| handler 直接抛异常 | 没有重试中间件兜着时 | `except` 捕获 → 发 tool.error → **继续往外抛**（中间件不吞异常） |
-| 正常返回但 `status="error"` | 项目常态：`ToolRetryMiddleware` 的 `on_failure="continue"` 把重试耗尽后的失败包成 ToolMessage | 检查 `result.status` |
+| handler 直接抛异常 | 副作用工具与未知工具不自动重试时 | `except` 捕获 → 发 tool.error → **继续往外抛**（中间件不吞异常） |
+| 正常返回但 `status="error"` | 只读工具的重试耗尽后，失败回调把错误包成 ToolMessage | 检查 `result.status` |
 
-只处理第一种会**漏报失败**（在项目里失败走的是第二条路）；
+只处理第一种会**漏报只读工具失败**；
 只处理第二种会**误报成功**。
 
 **坑**
@@ -2039,9 +2039,9 @@ LANGSMITH_PROJECT=automation-agent
 | `create_agent(response_format=Schema)` 报错 | 1.x 不再支持直接传 schema | `ToolStrategy(Schema)` / `ProviderStrategy(Schema)` | 📘 07 章 P39 |
 | `ValueError: Function must have a docstring if description not provided.` | 工具没写 docstring | 补 docstring | 📘 05 章 |
 | 模型选错工具 / 不知道参数是干什么的 | docstring 模糊 / 参数没说明 | 写 Google 风格 docstring 并开 `parse_docstring=True`；工具数收敛到 2-5 个 | 📘 07 章 P21 |
-| `Tool 'xxx' failed after 3 attempts with ValueError: ... Please try again.` | 工具抛的异常被 `ToolRetryMiddleware` 重试了 3 次（默认 `retry_on=(Exception,)`） | 模型能自己纠正的错误（路径越界、格式不对）改成**返回说明文字**，别抛异常 | 🧩 `files.py` `_resolve_safe` |
+| `Tool 'xxx' failed after 3 attempts with ValueError: ... Please try again.` | 只读工具异常被 `ToolRetryMiddleware` 重试了 3 次；副作用工具不自动重试 | 模型能自己纠正的错误（路径越界、格式不对）改成**返回说明文字**，别抛异常 | 🧩 `files.py` `_resolve_safe` |
 | 单次任务把上下文撑爆 | 工具返回了超大文件 | 200KB 字节上限 + 200 行上限 + `offset`/`limit` 分段读 | 🧩 `files.py` |
-| 工具超时/失败 | 没配重试 | `ToolRetryMiddleware`（注意副作用工具的幂等性） | 📘 08 章 3.5 |
+| 只读工具超时/失败 | 没配重试 | `ToolRetryMiddleware` 只覆盖风险表中的 `read_only` 工具 | 📘 08 章 3.5 |
 | `NotImplementedError`（测试里） | 假模型没实现 `bind_tools` | 用 `GenericFakeChatModel` | 🧩 `CLAUDE.md` 陷阱 7 |
 | `GenericFakeChatModel` 报错 | `_generate` 返回了 `AIMessage` | 必须返回 `ChatResult` | 🧩 `CLAUDE.md` 陷阱 8 |
 | `RetryPolicy(timeout=...)` 报 TypeError | 当前 `langgraph 1.1.2` 的 `RetryPolicy` 只有重试字段 | 升级到 langgraph ≥ 1.2 | 📘 LG 02 章 5.1 |

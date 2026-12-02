@@ -15,7 +15,7 @@ import threading
 
 import pytest
 from langchain.tools import tool
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
 from agent.config import ModelConfig
@@ -92,6 +92,58 @@ def test_model_request_times_out_without_sdk_retries(monkeypatch):
 # ============================================================
 # 2. 取消不能触发下一次模型 / 工具调用
 # ============================================================
+
+def test_approved_effect_is_not_replayed_after_ambiguous_error(tmp_path):
+    """通知已产生副作用但回执报错时，一次审批不能触发第二次投递。"""
+    effects, approvals = [], []
+
+    @tool
+    def notify(text: str) -> str:
+        """模拟投递成功后回执丢失的通知工具。"""
+        effects.append(text)
+        raise OSError("投递后回执丢失")
+
+    def approve(name, call_id, _args):
+        approvals.append((name, call_id))
+        return True
+
+    model = FakeModel(messages=iter([AIMessage(content="", tool_calls=[
+        {"name": "notify", "args": {"text": "测试通知"}, "id": "effect-1", "type": "tool_call"},
+    ]), AIMessage(content="投递状态未知。")]))
+    agent = build_agent(model=model, tools=[notify], checkpointer=InMemorySaver())
+    with pytest.raises(OSError, match="投递后回执丢失"):
+        agent.invoke(
+            {"messages": [HumanMessage(content="发送测试通知")]},
+            {"configurable": {"thread_id": "effect-once"}},
+            context=AgentContext(workspace=str(tmp_path), allow_write=False, approval_handler=approve),
+        )
+    assert approvals == [("notify", "effect-1")]
+    assert effects == ["测试通知"]
+
+
+def test_read_only_tool_still_recovers_from_transient_error(tmp_path):
+    """只读工具的瞬时错误继续由框架重试，成功后才进入下一轮模型。"""
+    calls = []
+
+    @tool
+    def list_files() -> str:
+        """模拟首次失败的只读目录查询。"""
+        calls.append("read")
+        if len(calls) == 1:
+            raise OSError("瞬时读取失败")
+        return "a.md"
+
+    model = FakeModel(messages=iter([AIMessage(content="", tool_calls=[
+        {"name": "list_files", "args": {}, "id": "read-1", "type": "tool_call"},
+    ]), AIMessage(content="找到 a.md")]))
+    agent = build_agent(model=model, tools=[list_files], checkpointer=InMemorySaver())
+    result = agent.invoke(
+        {"messages": [HumanMessage(content="列出文件")]},
+        {"configurable": {"thread_id": "read-retry"}},
+        context=AgentContext(workspace=str(tmp_path)),
+    )
+    assert calls == ["read", "read"]
+    assert result["messages"][-1].content == "找到 a.md"
 
 @pytest.mark.parametrize("fail", [False, True])
 def test_cancel_during_model_prevents_tool_and_retry(fail):

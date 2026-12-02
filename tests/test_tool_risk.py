@@ -3,7 +3,9 @@
 from dataclasses import dataclass
 
 import pytest
+from langchain.agents.middleware import ToolRetryMiddleware
 
+from agent.graph import RETRY
 from agent.tools import ALL_TOOLS, TOOL_RISK_LEVELS
 from agent.tools.risk import decide_tool_permission, validate_tool_risk_levels
 
@@ -12,6 +14,15 @@ def test_every_registered_tool_has_a_risk_level():
     """正式工具集合与风险表应一一对应。"""
     validate_tool_risk_levels(ALL_TOOLS)
     assert {tool.name for tool in ALL_TOOLS} == set(TOOL_RISK_LEVELS)
+
+
+def test_automatic_retry_is_limited_to_registered_read_only_tools():
+    """新增或改级别的工具不能意外继承会重放副作用的自动重试。"""
+    retry = next(item for item in RETRY if isinstance(item, ToolRetryMiddleware))
+    for name, level in TOOL_RISK_LEVELS.items():
+        assert retry._should_retry_tool(name) is (level == "read_only"), name
+    assert not retry._should_retry_tool("write_todos")
+    assert not retry._should_retry_tool("unregistered_tool")
 
 
 @pytest.mark.parametrize(

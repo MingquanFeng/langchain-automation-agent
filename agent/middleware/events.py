@@ -33,9 +33,9 @@
    所以不会有 tool.start / tool.end —— 这是对的，没跑的工具不该有执行事件。
 4. **它装配在中间件栈的最外层**（见 `agent/graph.py`）——
    wrap-style 钩子是洋葱结构，第一个定义的最外层。
-   放最外层才能包住整个「工具调用 + 重试」过程：
+   放最外层才能包住整个「工具调用 + 只读工具重试」过程：
    一次工具调用只发一对事件，失败也只有一条 tool.error，
-   而 duration_ms 是用户真正等待的时间（含重试）。
+   而 duration_ms 是用户真正等待的时间（只读工具含重试）。
 
    代价是**看不到每次重试的细节** —— 那是有意的：
    客户端要的是「这次调用失败了，等了 3 秒」，不是「失败了三次」。
@@ -227,13 +227,13 @@ class EventBridgeMiddleware(AgentMiddleware):
         注意：
             **失败有两种形态，两种都要处理**：
 
-            1. handler 直接抛异常 —— 没有重试中间件兜着时是这样。
+            1. handler 直接抛异常 —— 副作用工具不自动重试时是这样。
                发 tool.error 之后**继续往外抛**：中间件不吞异常，
                重试策略与错误处理是别人的职责。
 
             2. handler 正常返回，但结果是 `status="error"` 的 ToolMessage ——
-               这是项目里的常态：`ToolRetryMiddleware` 的 `on_failure="continue"`
-               会把重试耗尽后的失败包成一条 ToolMessage 继续跑。
+               只读工具由 `ToolRetryMiddleware` 的失败回调
+               把重试耗尽后的失败包成一条 ToolMessage 继续跑。
                这种情况下不能算成功，要发 tool.error 而不是 tool.end。
 
             只处理第 2 种会漏报失败，只处理第 1 种会误报成功。

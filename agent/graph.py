@@ -135,7 +135,7 @@ from .middleware.pii import build_pii_middleware
 # Agent 可以调用的工具集合。
 # 例如文件操作、查询、通知等工具。
 # 实际有哪些工具取决于 tools 模块的实现。
-from .tools import ALL_TOOLS
+from .tools import ALL_TOOLS, TOOL_RISK_LEVELS
 
 
 # ============================================================
@@ -218,11 +218,13 @@ RETRY = [
     # ------------------------
 
     ToolRetryMiddleware(
-        # 工具执行失败时，最多重试 2 次。
+        # 只读工具执行失败时，最多重试 2 次。风险表是唯一分类来源；
+        # 已获批准的写入、命令和通知可能已经产生副作用，绝不能自动重放。
         max_retries=2,
+        tools=[name for name, level in TOOL_RISK_LEVELS.items() if level == "read_only"],
         retry_on=retry_unless_cancelled,
 
-        # 普通工具失败交给 Agent 处理；取消信号由回调直接抛出，不再继续。
+        # 只读工具耗尽重试后交给 Agent 处理；取消信号由回调直接抛出，不再继续。
         #
         # 这样模型有机会根据错误信息决定下一步。
         # 但不保证模型一定会向用户报告失败。
@@ -238,6 +240,8 @@ RETRY = [
 # 第一次发送消息实际上成功，
 # 但网络超时导致客户端认为失败。
 # 重试后可能再次发送同一条消息。
+# 因此这些工具及未知工具均不自动重试；
+# 返回异常时应报告这次调用结果不确定，由用户核实实际副作用。
 #
 # 因此有副作用的工具需要考虑幂等性。
 
@@ -588,7 +592,7 @@ def build_agent(
         # 这里加入模型和工具调用次数限制。
         *LIMITS,
 
-        # 加入模型和工具失败重试机制。
+        # 加入模型和只读工具失败重试机制。
         *RETRY,
 
         # 位于重试层内侧，确保每次重试前也检查取消。

@@ -106,26 +106,25 @@ def test_tool_error_is_emitted_once():
     1. **只发一条**，不是重试一次发一条。
        事件桥接在中间件栈的最外层，包住的是「工具调用 + 重试」整体，
        所以客户端看到的是「一次工具调用失败了」，而不是「失败了三次」。
-    2. **异常不往外抛**。
-       ToolRetryMiddleware 的 `on_failure="continue"` 会把失败包成 ToolMessage 继续跑。
-       这是项目的既有行为（见 CLAUDE.md 的陷阱 6.10）。
+    2. 只读工具耗尽重试后，框架把失败包成 ToolMessage 交给模型；
+       有副作用工具不进入这条自动重试路径。
     """
 
     @tool
-    def boom(x: str) -> str:
-        """一个会失败的工具"""
+    def list_files(x: str) -> str:
+        """一个会失败的只读工具"""
         raise RuntimeError("工具炸了")
 
     tool_call = AIMessage(
         content="",
-        tool_calls=[{"name": "boom", "args": {"x": "1"}, "id": "c9", "type": "tool_call"}],
+        tool_calls=[{"name": "list_files", "args": {"x": "1"}, "id": "c9", "type": "tool_call"}],
     )
     # 工具错误交给模型解释；必须提供后续回答，避免以模型耗尽响应冒充正常结束。
     model = FakeModel(messages=iter([tool_call, AIMessage(content="工具失败，未完成操作")]))
 
     from langgraph.checkpoint.memory import InMemorySaver
 
-    agent = build_agent(model=model, tools=[boom], checkpointer=InMemorySaver())
+    agent = build_agent(model=model, tools=[list_files], checkpointer=InMemorySaver())
     normalizer = StreamNormalizer(run_id="run-evt")
     events = []
 
@@ -133,16 +132,14 @@ def test_tool_error_is_emitted_once():
     for mode, payload in agent.stream(
         {"messages": [HumanMessage(content="跑一下")]},
         {"configurable": {"thread_id": "evt-err"}},
-        # boom 是本测试临时注入的工具，不在生产工具风险登记表中。
-        # 显式允许执行，确保测试覆盖 EventBridge 的异常事件，而不是被只读闸门提前拦截。
-        context=AgentContext(task_name="t", trigger="cli", allow_write=True),
+        context=AgentContext(task_name="t", trigger="cli", allow_write=False),
         stream_mode=["messages", "custom"],
     ):
         events.extend(normalizer.normalize(mode, payload))
 
     err_events = [e for e in events if isinstance(e, ToolError)]
     assert len(err_events) == 1
-    assert err_events[0].name == "boom"
+    assert err_events[0].name == "list_files"
     assert err_events[0].call_id == "c9"
     assert "工具炸了" in err_events[0].message
 
