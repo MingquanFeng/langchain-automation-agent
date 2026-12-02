@@ -7,6 +7,7 @@
     "tauri": "PATH=\"$HOME/.cargo/bin:$PATH\" tauri",
     "build:runtime": "python3 scripts/build_runtime.py",
     "check": "node scripts/check.mjs",
+    "test:markdown": "node --test scripts/test_markdown.mjs",
     "predev": "npm run build:runtime",
     "dev": "PATH=\"$HOME/.cargo/bin:$PATH\" tauri dev",
     "prebuild": "npm run build:runtime",

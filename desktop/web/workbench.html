@@ -2042,7 +2042,7 @@
           const ordered = /^\s*\d/.test(lines[index]);
           const list = document.createElement(ordered ? "ol" : "ul");
           while (index < lines.length) {
-            const item = lines[index].match(/^\s*(?:[-*+]\s+|\d+[.)]\s+)(.+)$/);
+            const item = lines[index].match(/^\s*(?:[-*+]\s+|\d+[.)]\s+)(.*)$/);
             if (!item || /^\s*\d/.test(lines[index]) !== ordered) break;
             const listItem = document.createElement("li");
             appendInlineMarkdown(listItem, item[1]);
@@ -2066,6 +2066,8 @@
         while (index < lines.length && lines[index].trim() && !/^\s*```/.test(lines[index]) && !/^\s{0,3}#{1,3}\s+/.test(lines[index]) && !/^\s*([-*+]\s+|\d+[.)]\s+)/.test(lines[index]) && !/^\s*>\s?/.test(lines[index])) {
           paragraphLines.push(lines[index++].trim());
         }
+        // 流式文本可能暂时停在「## 」等未完成标记；每轮至少消费一行。
+        if (!paragraphLines.length) paragraphLines.push(lines[index++].trim());
         const paragraph = document.createElement("p");
         appendInlineMarkdown(paragraph, paragraphLines.join(" "));
         fragment.append(paragraph);
