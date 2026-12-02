@@ -173,9 +173,6 @@
     .welcome-mark { display: block; width: 46px; height: 46px; margin: 0 auto 14px; border-radius: 14px; object-fit: cover; box-shadow: 0 4px 12px #172b5b26; }
     .welcome h2 { margin: 0; color: #344054; font-size: 19px; letter-spacing: -.03em; }
     .welcome p { margin: 8px 0 0; font-size: 12px; }
-    .suggestions { display: flex; justify-content: center; flex-wrap: wrap; gap: 7px; margin-top: 20px; }
-    .suggestion { border: 1px solid #e2e7ef; border-radius: 18px; background: white; color: #657187; padding: 7px 10px; font-size: 10px; }
-    .suggestion:hover { border-color: #bbc9ec; color: var(--blue); }
     .message { display: flex; gap: 11px; margin: 0 0 23px; animation: arrive .2s ease-out both; }
     .message.user { justify-content: flex-end; }
     .avatar { width: 26px; height: 26px; flex: 0 0 26px; display: grid; place-items: center; border-radius: 8px; background: var(--blue); color: white; font: 11px var(--mono); overflow: hidden; }
@@ -467,9 +464,6 @@
     .welcome h2 { color: #202e49; font-size: clamp(17px, 1.8vw, 21px); letter-spacing: -.045em; }
     .welcome h2 span { color: #e6ae48; font-size: .9em; }
     .welcome p { margin-top: 5px; color: #7886a0; font-size: 11px; }
-    .suggestions { grid-column: 2; justify-content: flex-start; gap: 7px; margin-top: 12px; }
-    .suggestion { min-height: 32px; border-color: #e1e7f5; border-radius: 18px; padding: 6px 11px; color: #50617f; background: #ffffffd9; font-size: 10px; box-shadow: 0 2px 8px #3b4f8d08; }
-    .suggestion span { margin-right: 3px; color: #4d83ef; font-size: 13px; }
     .message { gap: 9px; margin-bottom: 15px; }
     .avatar { width: 28px; height: 28px; flex-basis: 28px; border-radius: 10px; }
     .message-content { max-width: min(690px, 90%); }
@@ -607,8 +601,6 @@
       .welcome-mark { width: 42px; height: 42px; border-radius: 13px; }
       .welcome h2 { font-size: 15px; }
       .welcome p { font-size: 9px; }
-      .suggestions { flex-wrap: nowrap; overflow-x: auto; }
-      .suggestion { flex: 0 0 auto; }
       .composer-wrap { padding: 9px 10px 7px; }
       .working-directory-button { width: 36px; justify-content: center; padding: 0; }
       .working-directory-button span { display: none; }
@@ -696,10 +688,6 @@
             <div class="welcome-copy">
               <h2>你好，我是阿序 <span aria-hidden="true">✦</span></h2>
               <p>你的个人桌面 AI Agent，可以帮你处理本地文件、整理数据和生成通知。</p>
-              <div class="suggestions">
-                <button class="suggestion" type="button" data-prompt="只读列出数据目录中的文件，并简要总结。"><span aria-hidden="true">▤</span> 列出数据目录</button>
-                <button class="suggestion" type="button" data-prompt="读取 out/report.md，告诉我它现在写了什么。"><span aria-hidden="true">▧</span> 读取报告内容</button>
-              </div>
             </div>
           </div>
         </div>
@@ -2572,19 +2560,11 @@
       executionTodoSummary.textContent = "未创建";
       executionTodoEmpty.textContent = "复杂任务拆解后，步骤会显示在这里。";
       closePendingApprovals();
-      messages.innerHTML = `<div class="welcome" id="welcome"><img class="welcome-mark" src="./assets/automation-agent-logo.png" alt="" aria-hidden="true"><div class="welcome-copy"><h2>你好，我是阿序 <span aria-hidden="true">✦</span></h2><p>你的个人桌面 AI Agent，可以帮你处理本地文件、整理数据和生成通知。</p><div class="suggestions"><button class="suggestion" type="button" data-prompt="只读列出数据目录中的文件，并简要总结。"><span aria-hidden="true">▤</span> 列出数据目录</button><button class="suggestion" type="button" data-prompt="读取 out/report.md，告诉我它现在写了什么。"><span aria-hidden="true">▧</span> 读取报告内容</button></div></div></div>`;
+      messages.innerHTML = `<div class="welcome" id="welcome"><img class="welcome-mark" src="./assets/automation-agent-logo.png" alt="" aria-hidden="true"><div class="welcome-copy"><h2>你好，我是阿序 <span aria-hidden="true">✦</span></h2><p>你的个人桌面 AI Agent，可以帮你处理本地文件、整理数据和生成通知。</p></div></div>`;
       messages.classList.add("empty-state");
       setBusy(false);
       setTaskState("idle", "随时待命，开始你的任务吧。");
       input.focus();
-    });
-
-    messages.addEventListener("click", (event) => {
-      const suggestion = event.target.closest("[data-prompt]");
-      if (suggestion) {
-        input.value = suggestion.dataset.prompt;
-        input.focus();
-      }
     });
 
     document.querySelectorAll(".nav-item[data-nav-target]").forEach((button) => {
