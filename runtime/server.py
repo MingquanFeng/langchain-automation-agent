@@ -1110,9 +1110,10 @@ async def _handle_run_start(
 def _record_terminal_event(store, event: BaseEvent) -> None:
     """把 WebSocket run 的最终事件同步到本地运行记录。"""
     if event.type == "run.end":
-        status = "succeeded"
+        verification = getattr(event, "report_verification", None)
+        status = "failed" if verification is not None and verification.status == "failed" else "succeeded"
         output = getattr(event, "output", "")
-        error = None
+        error = verification.message if status == "failed" else None
     elif event.type == "run.cancelled":
         status = "cancelled"
         output = ""

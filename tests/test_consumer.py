@@ -225,6 +225,160 @@ def test_run_end_carries_final_answer_and_counts():
     assert end.duration_ms is not None
 
 
+def test_markdown_report_run_end_uses_disk_verification(tmp_path):
+    """真实流式工具调用结束后，终态携带报告路径与磁盘核验。"""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "a.md").write_text("# Python\n基础。", encoding="utf-8")
+    (workspace / "b.md").write_text("# 桌面\n安全。", encoding="utf-8")
+    report = "# 学习总结\n\n## Python\n\na.md\n\n## 桌面\n\nb.md\n"
+
+    def call(name, args, call_id):
+        return AIMessage(content="", tool_calls=[{
+            "name": name, "args": args, "id": call_id, "type": "tool_call",
+        }])
+
+    model = FakeModel(messages=iter([
+        call("read_file", {"path": "a.md"}, "read-a"),
+        call("read_file", {"path": "b.md"}, "read-b"),
+        call("write_file", {"path": "out/summary.md", "content": report}, "write"),
+        AIMessage(content="报告已完成。"),
+    ]))
+    agent = build_agent(model=model, checkpointer=InMemorySaver())
+    ctx = AgentContext(
+        task_name="Markdown 报告", workspace=str(workspace), allow_write=False,
+        approval_handler=lambda *_args: True,
+    )
+
+    async def scenario():
+        queue = asyncio.Queue(maxsize=64)
+        consumer = StreamConsumer(agent, run_id="report", queue=queue,
+                                  loop=asyncio.get_running_loop())
+        thread = threading.Thread(
+            target=consumer.run,
+            args=("分析所有 Markdown，生成学习总结报告", ctx, "report-thread"),
+            daemon=True,
+        )
+        thread.start()
+        events = await _collect(queue)
+        thread.join(timeout=5)
+        return events
+
+    events = asyncio.run(scenario())
+    end = events[-1]
+    assert isinstance(end, RunEnd)
+    assert end.report_verification is not None
+    assert end.report_verification.status == "passed"
+    assert end.report_verification.path == str(workspace / "out/summary.md")
+    assert "[系统核验]" in end.output
+
+
+def test_markdown_report_claim_without_file_is_marked_failed(tmp_path):
+    """模型口头称完成但没有写入时，run.end 不能给出通过结论。"""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "a.md").write_text("# Python", encoding="utf-8")
+    agent = build_agent(
+        model=FakeModel(messages=iter([AIMessage(content="报告已经生成。")])),
+        checkpointer=InMemorySaver(),
+    )
+    ctx = AgentContext(task_name="Markdown 报告", workspace=str(workspace), allow_write=False)
+
+    async def scenario():
+        queue = asyncio.Queue(maxsize=64)
+        consumer = StreamConsumer(agent, run_id="report-missing", queue=queue,
+                                  loop=asyncio.get_running_loop())
+        thread = threading.Thread(
+            target=consumer.run,
+            args=("分析所有 Markdown，生成学习总结报告", ctx, "report-missing-thread"),
+            daemon=True,
+        )
+        thread.start()
+        events = await _collect(queue)
+        thread.join(timeout=5)
+        return events
+
+    end = asyncio.run(scenario())[-1]
+    assert isinstance(end, RunEnd)
+    assert end.report_verification.status == "failed"
+    assert "报告核验未通过" in end.output
+
+
+def test_workbench_shows_report_check_failure_as_error():
+    """前端收到核验失败的 run.end 时，不得把任务标成完成。"""
+    import subprocess
+
+    script = r'''
+const fs = require("node:fs");
+const assert = require("node:assert/strict");
+const html = fs.readFileSync("desktop/web/workbench.html", "utf8");
+const handler = html.slice(html.indexOf("    function showEvent(event) {"),
+                           html.indexOf("    function connect() {"));
+let activeRunId = "r", currentAssistantBubble = null, taskState = "running";
+let noticeLevel = "";
+const input = { focus() {} };
+function addMessage() {}
+function finishToolRecordGroup() {}
+function addNotice(_message, level) { noticeLevel = level; }
+function closePendingApprovals() {}
+function loadChecksForChat() {}
+function setBusy() {}
+function finishCurrentTask(state) { taskState = state; }
+function loadSidebarThreads() {}
+eval(handler);
+showEvent({type: "run.end", run_id: "r", output: "模型声称完成",
+           report_verification: {status: "failed", message: "报告核验未通过：report_nonempty"}});
+assert.equal(taskState, "error");
+assert.equal(noticeLevel, "error");
+assert.equal(activeRunId, null);
+'''
+    subprocess.run(
+        ["node", "-e", script], cwd=Path(__file__).resolve().parents[1],
+        check=True, capture_output=True, text=True,
+    )
+
+
+def test_workbench_exposes_report_path_and_location_button():
+    """前端收到通过核验的报告路径时，应在终态和历史提取中支持定位报告。"""
+    import subprocess
+
+    script = r'''
+const fs = require("node:fs");
+const assert = require("node:assert/strict");
+const html = fs.readFileSync("desktop/web/workbench.html", "utf8");
+const extractSrc = html.slice(html.indexOf("    function extractVerifiedReportPath(text) {"),
+                              html.indexOf("    function revealWorkspaceFile(path) {"));
+const handler = html.slice(html.indexOf("    function showEvent(event) {"),
+                           html.indexOf("    function connect() {"));
+let activeRunId = "r", currentAssistantBubble = null, taskState = "running";
+let noticeText = "", noticeLevel = "", locatedPath = "";
+const input = { focus() {} };
+function addMessage() {}
+function finishToolRecordGroup() {}
+function addNotice(message, level) { noticeText = message; noticeLevel = level; return { id: "notice" }; }
+function appendReportLocation(_notice, path) { locatedPath = path; }
+function closePendingApprovals() {}
+function loadChecksForChat() {}
+function setBusy() {}
+function finishCurrentTask(state) { taskState = state; }
+function loadSidebarThreads() {}
+eval(extractSrc);
+eval(handler);
+assert.equal(extractVerifiedReportPath("普通回答\n文件：/tmp/x.md"), "");
+assert.equal(extractVerifiedReportPath("完成\n\n[系统核验] 报告已核验\n文件：/tmp/out/summary.md"), "/tmp/out/summary.md");
+showEvent({type: "run.end", run_id: "r", output: "完成",
+           report_verification: {status: "passed", path: "/tmp/out/summary.md", message: "报告已核验"}});
+assert.equal(taskState, "done");
+assert.equal(noticeLevel, "success");
+assert.ok(noticeText.includes("/tmp/out/summary.md"));
+assert.equal(locatedPath, "/tmp/out/summary.md");
+'''
+    subprocess.run(
+        ["node", "-e", script], cwd=Path(__file__).resolve().parents[1],
+        check=True, capture_output=True, text=True,
+    )
+
+
 def test_all_events_share_the_same_run_id():
     """同一批事件共享一个 run_id —— 客户端靠它把事件归到一次执行。"""
     async def scenario():

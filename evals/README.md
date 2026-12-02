@@ -33,4 +33,4 @@ uv run --frozen python evals/run_baseline.py --env-file .env --case markdown_mvp
 
 独立桌面 App 在新工作区复测中完成同一任务，见 `results/markdown-mvp-desktop-2026-12-01.md` 和对应报告快照。首次桌面运行暴露最终答复中的占位绝对路径；修正 `write_file` 回执后复测通过。CLI 与桌面各一次有效通过仍不能证明稳定成功率，也不代表 M2～M3 全部验收完成。
 
-M1 的确定性回归位于 `tests/test_e2e.py`：使用相同固定样本，分别验证批准、拒绝和越界读写。它验证工具、审批与沙箱链路，不把假模型预设的报告内容当作真实模型的归类质量证据。M2 尚需把结果核验接入运行时。
+M1 的确定性回归位于 `tests/test_e2e.py`：使用相同固定样本，分别验证批准、拒绝和越界读写。它验证工具、审批与沙箱链路，不把假模型预设的报告内容当作真实模型的归类质量证据。M2 已将限定范围的报告磁盘核验接入运行时、历史与桌面工作台（回归位于 `tests/test_report_verification.py` 与 `tests/test_consumer.py`），打包 App 与 sidecar 实测记录见 `results/m2-report-verification-2026-12-01.md`。M3 的隔离桌面交互验收见 `results/m3-desktop-2026-12-02.md`。

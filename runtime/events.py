@@ -211,6 +211,15 @@ class RunProgress(BaseEvent):
     note: str = ""
 
 
+class ReportVerification(BaseModel):
+    """磁盘核验结果；只针对明确的 Markdown 报告任务。"""
+
+    status: Literal["passed", "failed"]
+    path: str | None = None
+    checks: dict[str, bool] = Field(default_factory=dict)
+    message: str
+
+
 class RunEnd(BaseEvent):
     """任务正常结束。消费循环跑完时发。"""
 
@@ -227,6 +236,7 @@ class RunEnd(BaseEvent):
 
     repair_status: str | None = None
     repair_message: str | None = None
+    report_verification: ReportVerification | None = None
 
 
 class RunCancelled(BaseEvent):

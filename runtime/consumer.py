@@ -64,8 +64,11 @@ from runtime.events import (
     RunEnd,
     RunError,
     StreamNormalizer,
+    ToolEnd,
+    ToolStart,
 )
 from runtime.redaction import redact_sensitive_text
+from runtime.report_verification import MarkdownReportVerifier, is_markdown_report_request
 
 # AgentContext：运行时上下文。
 from agent.context import AgentContext, TaskCancelledError, check_cancelled
@@ -187,9 +190,12 @@ class StreamConsumer:
         # 又脏又长，模型只输出了思考时甚至是空的。
         # model.text 是归一化层滤过思考块的正文，那才是用户该看到的。
         text_parts: list[str] = []
+        verifier = None
 
         try:
             check_cancelled(ctx)
+            if ctx.workspace and is_markdown_report_request(instruction):
+                verifier = MarkdownReportVerifier(ctx.workspace)
             stream = self.agent.stream(
                 {"messages": [HumanMessage(content=instruction)]},
                 {"configurable": {"thread_id": thread_id}},
@@ -217,6 +223,8 @@ class StreamConsumer:
                     for event in self.normalizer.normalize(mode, payload):
                         if isinstance(event, ModelText):
                             text_parts.append(event.text)
+                        if verifier is not None and isinstance(event, (ToolStart, ToolEnd)):
+                            verifier.observe(event)
                         self._emit(event)
             # 无增量输出或正常返回恰逢取消时，也不能误报成功。
             check_cancelled(ctx)
@@ -254,6 +262,18 @@ class StreamConsumer:
             ))
             return
 
+        try:
+            verification = verifier.verify() if verifier is not None else None
+        except Exception as exc:
+            self._emit_terminal(RunError(
+                run_id=self.run_id,
+                message=redact_sensitive_text(f"报告核验失败：{type(exc).__name__}: {exc}"),
+                recoverable=False,
+            ))
+            return
+        if verification is not None:
+            path_note = f"\n文件：{verification.path}" if verification.path else ""
+            output += f"\n\n[系统核验] {verification.message}{path_note}"
         repair = ctx.repair_session
         self._emit_terminal(RunEnd(
             run_id=self.run_id,
@@ -262,6 +282,7 @@ class StreamConsumer:
             duration_ms=duration_ms,
             repair_status=repair.terminal_status or None if repair else None,
             repair_message=repair.terminal_message or None if repair else None,
+            report_verification=verification,
         ))
 
     @staticmethod

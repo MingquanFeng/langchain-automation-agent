@@ -230,6 +230,8 @@
     .run-notice { margin: 0 0 17px 37px; color: #8a94a3; font-size: 10px; }
     .run-notice.error { color: #a6503e; }
     .run-notice.warning { color: #936b25; }
+    .notice-action { margin-left: 8px; border: 1px solid #dce3f0; border-radius: 6px; padding: 2px 8px; background: #fff; color: #365fd0; font-size: 10px; font-weight: 600; vertical-align: middle; }
+    .notice-action:hover:not(:disabled) { background: #f4f6fb; }
     .composer-wrap { border-top: 1px solid var(--line); padding: 14px clamp(14px, 4vw, 36px) 12px; background: #fff; }
     .composer { border: 1px solid #dce2eb; border-radius: 12px; background: #fff; padding: 11px 12px 9px; box-shadow: 0 5px 18px #26354d0a; }
     .composer:focus-within { border-color: #aebff3; box-shadow: 0 0 0 3px #315fe80d, 0 5px 18px #26354d0a; }
@@ -1729,7 +1731,18 @@
           historyStatus.textContent = error.message;
         }
       });
-      actions.append(restore, deleteRun, deleteThread);
+      const reportPath = extractVerifiedReportPath(run.output);
+      if (reportPath) {
+        const locate = document.createElement("button");
+        locate.type = "button";
+        locate.className = "history-action";
+        locate.textContent = "定位报告";
+        locate.title = reportPath;
+        locate.addEventListener("click", () => revealWorkspaceFile(reportPath));
+        actions.append(restore, locate, deleteRun, deleteThread);
+      } else {
+        actions.append(restore, deleteRun, deleteThread);
+      }
       item.append(actions);
       return item;
     }
@@ -1875,6 +1888,11 @@
         if (scope === "legacy") addNotice(`发送下一条消息后，这个旧会话将归入「${directoryLabel(currentWorkingDirectory)}」。`);
         if (run.status === "interrupted") addNotice("这次运行在服务重启时中断；当前展示的是已保存内容。", true);
         if (run.status === "running") addNotice("历史记录仍标记为执行中；恢复会话不会重新启动任务。", true);
+        const reportPath = extractVerifiedReportPath(run?.output);
+        if (reportPath) {
+          const notice = addNotice(`已记录报告成果：${reportPath}`);
+          appendReportLocation(notice, reportPath);
+        }
 
         setBusy(false);
         setTaskState("idle", "已恢复历史会话，可以继续发送消息。未自动重发任何任务。");
@@ -2093,6 +2111,33 @@
       messages.append(row);
       scrollToBottom();
       return bubble;
+    }
+
+    function extractVerifiedReportPath(text) {
+      if (typeof text !== "string" || !text.includes("[系统核验]")) return "";
+      const match = text.match(/^文件：(.+)$/m);
+      return match ? match[1].trim() : "";
+    }
+
+    function revealWorkspaceFile(path) {
+      if (typeof path !== "string" || !path) return;
+      if (window.parent !== window) {
+        window.parent.postMessage({ type: "automation-agent.reveal-file", path }, window.location.origin);
+      } else {
+        addNotice(`文件位置：${path}（在桌面应用中支持直接在 Finder 定位）`);
+      }
+    }
+
+    function appendReportLocation(notice, path) {
+      if (!notice || !path) return;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "notice-action";
+      button.textContent = "在 Finder 中定位";
+      button.title = path;
+      button.addEventListener("click", () => revealWorkspaceFile(path));
+      notice.append(button);
+      scrollToBottom();
     }
 
     function addNotice(text, tone = "info") {
@@ -2349,13 +2394,22 @@
         }
         const repairDone = event.repair_status === "succeeded";
         const repairStopped = Boolean(event.repair_status) && !repairDone;
-        addNotice(event.repair_message || `本轮结束 · ${event.duration_ms ?? 0} ms · ${event.messages ?? 0} 条消息`, repairStopped ? "warning" : "success");
+        const reportCheck = event.report_verification;
+        const reportFailed = reportCheck?.status === "failed";
+        const baseOutcome = reportCheck?.message || event.repair_message
+          || `本轮结束 · ${event.duration_ms ?? 0} ms · ${event.messages ?? 0} 条消息`;
+        const outcomeText = reportCheck?.path ? `${baseOutcome} · ${reportCheck.path}` : baseOutcome;
+        const notice = addNotice(outcomeText, reportFailed ? "error" : repairStopped ? "warning" : "success");
+        if (reportCheck?.path && typeof appendReportLocation === "function") {
+          appendReportLocation(notice, reportCheck.path);
+        }
         closePendingApprovals();
         activeRunId = null;
         void loadChecksForChat(event.run_id);
         setBusy(false);
         // run.end 仅表示模型结束本轮，任务是否达成要以答复和工具结果为准。
-        finishCurrentTask(repairStopped ? "error" : "done", event.repair_message || (repairDone ? "检查通过，修复完成。" : "本轮运行已结束，请查看答复和工具执行结果。"));
+        finishCurrentTask(reportFailed || repairStopped ? "error" : "done",
+          reportCheck?.message || event.repair_message || (repairDone ? "检查通过，修复完成。" : "本轮运行已结束，请查看答复和工具执行结果。"));
         currentAssistantBubble = null;
         void loadSidebarThreads();
         input.focus();
@@ -2708,6 +2762,10 @@
         if (event.data?.type === "automation-agent.directory-removal-result") {
           if (event.data.success) addNotice("已从工作目录列表移除；磁盘文件未删除。");
           else addNotice(`移除工作目录失败：${event.data.error || "未知错误"}`, true);
+          return;
+        }
+        if (event.data?.type === "automation-agent.reveal-file-result") {
+          if (!event.data.success) addNotice(`无法定位文件：${event.data.error || "未知错误"}`, true);
           return;
         }
         if (event.data?.type === "automation-agent.working-directory") {

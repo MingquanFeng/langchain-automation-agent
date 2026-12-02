@@ -13,7 +13,7 @@ UI 不直接依赖 LangChain 或 LangGraph 的原始输出格式，而是消费�
 | 当前事件名称 | 说明 |
 |---|---|
 | run.start | 任务开始 |
-| run.end | 任务结束 |
+| run.end | Agent 循环结束；不单独代表用户目标达成 |
 | run.error | 任务异常 |
 | run.cancelled | 任务取消 |
 | model.text | 模型文本增量 |
@@ -25,6 +25,8 @@ UI 不直接依赖 LangChain 或 LangGraph 的原始输出格式，而是消费�
 | approval.expired | 审批失效 |
 
 任务计划、成果、上下文及用量的专用事件属于后续扩展；新增事件须在 `runtime/events.py` 定义并注册，同时更新客户端处理逻辑。
+
+明确要求汇总全部 Markdown 生成报告的桌面任务，`run.end` 可带 `report_verification`：`status` 为 `passed` 或 `failed`，`path` 是已核对的工作区内绝对路径，`checks` 是各磁盘检查项，`message` 是人类可读结论。运行前在授权工作区记录可见 Markdown 原件的 SHA-256；结束时核对真实工具写入、报告存在且非空、标题与主题章节、所有来源路径、读取记录及原件摘要。核验失败时仍发 `run.end` 表示循环结束，但工作台显示失败，运行历史记为 `failed`，答复末尾附系统核验结论。普通任务不带此字段；超过 200 份 Markdown 或原件总大小 50 MB 时无法完整核验，会明确失败。
 
 ### 15.3 统一事件结构
 

@@ -275,6 +275,39 @@ mod workspace_tests {
         assert!(!health_response_matches("HTTP/1.1 401 Unauthorized\r\n", &valid_body, &readiness2));
     }
 
+    #[test]
+    fn reveal_path_must_stay_inside_working_directories() {
+        let base = std::env::temp_dir().join(format!("axu-reveal-test-{}", std::process::id()));
+        let workspace = base.join("workspace");
+        let outside = base.join("outside");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(workspace.join("out")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let report = workspace.join("out/summary.md");
+        let external = outside.join("secret.md");
+        fs::write(&report, "# ok").unwrap();
+        fs::write(&external, "secret").unwrap();
+        let canonical_workspace = fs::canonicalize(&workspace).unwrap();
+        let allowed = vec![canonical_workspace.clone()];
+
+        let validated = validate_reveal_path(report.to_str().unwrap(), &allowed).unwrap();
+        assert_eq!(validated, fs::canonicalize(&report).unwrap());
+
+        assert!(validate_reveal_path(external.to_str().unwrap(), &allowed).is_err());
+        assert!(validate_reveal_path(workspace.to_str().unwrap(), &allowed).is_err());
+        assert!(validate_reveal_path(workspace.join("missing.md").to_str().unwrap(), &allowed).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = workspace.join("escape.md");
+            std::os::unix::fs::symlink(&external, &link).unwrap();
+            assert!(validate_reveal_path(link.to_str().unwrap(), &allowed).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
 }
 
 #[tauri::command]
@@ -328,6 +361,46 @@ fn remove_working_directory(
         .iter()
         .map(|directory| directory.to_string_lossy().into_owned())
         .collect())
+}
+
+// 严格校验要定位的文件仍在已授权工作目录内，并先解析软链接避免越界跳出目录。
+fn validate_reveal_path(path: &str, working_directories: &[PathBuf]) -> Result<PathBuf, String> {
+    if path.trim().is_empty() || path.chars().any(char::is_control) {
+        return Err("无效的文件路径。".into());
+    }
+    let target = fs::canonicalize(path).map_err(|error| format!("找不到要定位的文件：{error}"))?;
+    if !target.is_file() {
+        return Err("只能定位已生成的文件。".into());
+    }
+    let inside_workspace = working_directories.iter().any(|directory| {
+        fs::canonicalize(directory)
+            .map(|root| target.starts_with(&root))
+            .unwrap_or(false)
+    });
+    if !inside_workspace {
+        return Err("只能定位已授权工作目录内的文件。".into());
+    }
+    Ok(target)
+}
+
+#[tauri::command]
+fn reveal_workspace_file(path: String, state: State<'_, Arc<RuntimeState>>) -> Result<(), String> {
+    let directories = state.info().working_directories;
+    let target = validate_reveal_path(&path, &directories)?;
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(&target)
+            .spawn()
+            .map_err(|error| format!("无法在 Finder 中打开：{error}"))?;
+        return Ok(());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = target;
+        Err("当前仅支持在 macOS Finder 中定位文件。".into())
+    }
 }
 
 #[tauri::command]
@@ -699,7 +772,8 @@ pub fn run() {
             restart_runtime,
             save_model_api_key,
             set_working_directory,
-            remove_working_directory
+            remove_working_directory,
+            reveal_workspace_file
         ])
         .setup(|app| {
             let state = create_runtime_state(app.handle())
