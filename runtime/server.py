@@ -35,6 +35,7 @@ import uuid
 # 用于定义 FastAPI 的 lifespan。
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from secrets import compare_digest
 from typing import Annotated, Literal
 from urllib.parse import unquote
@@ -49,6 +50,7 @@ from starlette.middleware.cors import CORSMiddleware
 # FastAPI 用它做请求体校验和 OpenAPI 文档。
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 from apscheduler.triggers.cron import CronTrigger
+from langchain_core.messages import AIMessage
 
 # RUNTIME：应用运行配置，这里取调度开关和通知渠道。
 from agent.config import DATA_DIR, MODEL, RUNTIME
@@ -56,6 +58,7 @@ from agent.workspace import current_workspace, workspace_scope
 
 # AgentContext：单次调用的运行时上下文。
 from agent.context import AgentContext, RepairSession
+from agent.tools.risk import TOOL_RISK_LEVELS
 
 # 长期记忆服务：HTTP 管理入口与 Agent 工具共用同一套校验和 CRUD。
 from agent.memory import (
@@ -82,6 +85,7 @@ from .redaction import install_log_redaction, redact_sensitive_text
 from .scheduler import list_jobs, start_scheduler, stop_scheduler
 from .storage import ThreadWorkspaceConflict, get_runtime_store
 from .workspaces import resolve_workspace
+from .report_verification import is_markdown_report_request
 
 # ScheduledTask / add_task / all_tasks / remove_task：任务表接口。
 from .tasks import ScheduledTask, add_task, all_tasks, configure_persistence, remove_task
@@ -844,6 +848,15 @@ class CancelCommand(WSCommand):
     type: Literal["cancel"]
 
 
+class ResumeCommand(WSCommand):
+    """显式续跑中断记录，不携带旧授权。"""
+
+    type: Literal["run.resume"]
+    source_run_id: Annotated[str, StringConstraints(min_length=1, max_length=256)]
+    thread_id: Annotated[str, StringConstraints(min_length=1, max_length=256)]
+    workspace: Annotated[str, StringConstraints(min_length=1, max_length=4096)] | None = None
+
+
 class ApprovalCommand(WSCommand):
     type: Literal["approval.respond"]
     run_id: Annotated[str, StringConstraints(min_length=1, max_length=256)]
@@ -853,6 +866,7 @@ class ApprovalCommand(WSCommand):
 
 WS_COMMAND_TYPES = {
     "run.start": StartCommand,
+    "run.resume": ResumeCommand,
     "cancel": CancelCommand,
     "approval.respond": ApprovalCommand,
 }
@@ -868,6 +882,7 @@ async def websocket_events(websocket: WebSocket) -> None:
     {"type": "run.start", "instruction": "列出数据目录下的文件",
      "task_name": "列文件", "thread_id": "可选"}
     {"type": "cancel"}
+    {"type": "run.resume", "source_run_id": "...", "thread_id": "...", "workspace": "..."}
     {"type": "approval.respond", "run_id": "...", "call_id": "...", "approved": true}
     ```
 
@@ -884,7 +899,7 @@ async def websocket_events(websocket: WebSocket) -> None:
        （事件的 + 端点自己产生的）都进同一个队列，
        由唯一的推送任务发出去。
     2. **单连接单任务** —— 同一连接已有活跃 run 时，
-       新的 run.start 会被拒绝，回一条 run.error，
+       新的 run.start 或 run.resume 会被拒绝，回一条 run.error，
        而不是静默取消旧的。
     3. **连接断开要清理** —— 断开时取消这个连接上的所有 run，
        否则消费线程会一直跑下去。
@@ -970,7 +985,7 @@ async def _handle_ws_command(
     """
     kind = payload.get("type")
     # 同连接重复启动只拒绝新命令，不能让界面把仍运行中的旧任务当作失败。
-    if kind == "run.start" and manager.active_for(conn_id):
+    if kind in {"run.start", "run.resume"} and manager.active_for(conn_id):
         await queue.put(RunError(run_id="", message="上一轮还在运行", recoverable=True))
         return
     model = WS_COMMAND_TYPES.get(kind) if isinstance(kind, str) else None
@@ -986,7 +1001,10 @@ async def _handle_ws_command(
             if error["loc"] and error["loc"][0] in model.model_fields
         })
         invalid = "、".join(fields) or "存在未知字段"
-        await queue.put(RunError(run_id="", message=f"{kind} 命令无效：{invalid}", recoverable=kind != "run.start"))
+        await queue.put(RunError(
+            run_id="", message=f"{kind} 命令无效：{invalid}",
+            recoverable=kind not in {"run.start", "run.resume"},
+        ))
         return
 
     if isinstance(command, StartCommand):
@@ -994,6 +1012,8 @@ async def _handle_ws_command(
             await queue.put(RunError(run_id="", message="桌面模式不支持整轮授权，请逐次审批"))
             return
         await _handle_run_start(manager=manager, queue=queue, conn_id=conn_id, command=command, managed=managed)
+    elif isinstance(command, ResumeCommand):
+        await _handle_run_resume(manager=manager, queue=queue, conn_id=conn_id, command=command, managed=managed)
     elif isinstance(command, CancelCommand):
         await _handle_ws_cancel(manager=manager, queue=queue, conn_id=conn_id)
     elif isinstance(command, ApprovalCommand):
@@ -1119,6 +1139,89 @@ async def _handle_run_start(
         task_name=task_name,
         thread_id=handle.thread_id,
         instruction=instruction,
+    ))
+
+
+def _resume_checkpoint_error(agent, thread_id: str, source_finished_at: str | None) -> str | None:
+    """只允许从尚未执行的只读工具节点继续；未知检查点一律拒绝。"""
+    snapshot = agent.get_state({"configurable": {"thread_id": thread_id}})
+    # 删除后续运行记录不会回滚 Checkpointer，时间也必须落在来源中断之前。
+    try:
+        if (not snapshot.created_at or not source_finished_at
+                or datetime.fromisoformat(snapshot.created_at) > datetime.fromisoformat(source_finished_at)):
+            return "检查点晚于中断记录，不能续跑旧任务。"
+    except (TypeError, ValueError):
+        return "检查点时间无法核对，不能续跑旧任务。"
+    if tuple(snapshot.next) != ("tools",):
+        return "检查点没有可安全续跑的只读工具步骤。"
+    messages = (snapshot.values or {}).get("messages", [])
+    if not messages or not isinstance(messages[-1], AIMessage):
+        return "检查点中的待执行工具调用不完整。"
+    calls = messages[-1].tool_calls
+    if not calls or any(TOOL_RISK_LEVELS.get(call.get("name")) != "read_only" for call in calls):
+        return "待执行步骤包含写入、通知、命令或未知工具，不能自动重放。"
+    return None
+
+
+async def _handle_run_resume(
+    *, manager: RunManager, queue: asyncio.Queue, conn_id: str,
+    command: ResumeCommand, managed: bool,
+) -> None:
+    """显式续跑安全检查点；新 run 使用新的上下文和逐次审批。"""
+    try:
+        workspace_path = resolve_workspace(command.workspace, managed=managed)
+    except ValueError as exc:
+        await queue.put(RunError(run_id="", message=str(exc)))
+        return
+    workspace = str(workspace_path) if managed else None
+    store = app.state.runtime_store
+    source = store.get_run(command.source_run_id, workspace=workspace)
+    if source is None or source["status"] != "interrupted" or source["thread_id"] != command.thread_id or source["trigger"] != "api":
+        await queue.put(RunError(run_id="", message="找不到当前工作目录和会话中的可续跑中断记录。"))
+        return
+    if store.has_repair_session(command.source_run_id) or is_markdown_report_request(source["instruction"]):
+        await queue.put(RunError(run_id="", message="该任务含修复或成果核验状态，不能从旧检查点续跑；请核对结果后重新发起。"))
+        return
+    try:
+        agent = await asyncio.to_thread(get_agent)
+        error = await asyncio.to_thread(
+            _resume_checkpoint_error, agent, command.thread_id, source["finished_at"],
+        )
+    except Exception:
+        logger.exception("读取续跑检查点失败：%s", command.source_run_id)
+        await queue.put(RunError(run_id="", message="无法核对中断检查点，任务未续跑。"))
+        return
+    if error:
+        await queue.put(RunError(run_id="", message=error))
+        return
+
+    # Context 不保存在 Checkpointer 中。重新创建时不沿用旧 allow_write、审批或修复轮次。
+    ctx = AgentContext(
+        task_name=source["task_name"], trigger="api", allow_write=False,
+        workspace=workspace, notify_channel=RUNTIME.notify_channel,
+    )
+    try:
+        handle = manager.start(
+            owner=conn_id, instruction=source["instruction"], task_name=source["task_name"],
+            thread_id=command.thread_id, agent=agent, queue=queue,
+            loop=asyncio.get_running_loop(), ctx=ctx, resume=True,
+            on_started=lambda run: store.start_run(
+                run_id=run.run_id, thread_id=run.thread_id, task_name=run.task_name,
+                trigger=ctx.trigger, instruction=run.instruction, started_at=run.started_at,
+                workspace=workspace, resume_source_run_id=command.source_run_id,
+            ),
+            on_terminal=lambda event: _record_terminal_event(store, event),
+        )
+    except (RunBusyError, ThreadWorkspaceConflict) as exc:
+        await queue.put(RunError(run_id="", message=str(exc)))
+        return
+    except Exception:
+        logger.exception("登记续跑失败：%s", command.source_run_id)
+        await queue.put(RunError(run_id="", message="无法登记续跑，任务未启动。"))
+        return
+    await queue.put(RunStart(
+        run_id=handle.run_id, task_name=handle.task_name,
+        thread_id=handle.thread_id, instruction=handle.instruction,
     ))
 
 

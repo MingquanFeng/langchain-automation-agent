@@ -1703,6 +1703,35 @@
       if (run.status === "running") restore.title = "任务仍在运行；刷新历史状态后再打开会话";
       restore.addEventListener("click", () => recoverThread(run, historyScope.value));
 
+      if (run.status === "interrupted" && historyScope.value === "current") {
+        const resume = document.createElement("button");
+        resume.type = "button";
+        resume.className = "history-action";
+        resume.textContent = "尝试安全续跑";
+        resume.disabled = Boolean(activeRunId);
+        resume.title = "只允许从待执行的只读工具步骤继续；审批必须重新进行";
+        resume.addEventListener("click", async () => {
+          if (!await recoverThread(run, "current")) return;
+          beginRecentTask(`续跑：${run.task_name || run.instruction || "中断任务"}`);
+          setBusy(true);
+          currentAssistantBubble = null;
+          try {
+            const ws = await connect();
+            ws.send(JSON.stringify({
+              type: "run.resume",
+              source_run_id: run.run_id,
+              thread_id: run.thread_id,
+              workspace: currentWorkingDirectory || undefined,
+            }));
+          } catch (error) {
+            setBusy(false);
+            finishCurrentTask("error", "无法连接到 Agent，中断任务未续跑。");
+            addNotice(error.message, true);
+          }
+        });
+        actions.append(resume);
+      }
+
       const deleteRun = document.createElement("button");
       deleteRun.type = "button";
       deleteRun.className = "history-action danger";

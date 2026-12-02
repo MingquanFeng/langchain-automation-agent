@@ -39,7 +39,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from fakes import FakeModel
 
 # RuntimeStore：本模块要验证的 SQLite 运行时数据访问层。
-from runtime.storage import RuntimeStore
+from runtime.storage import RuntimeStore, ThreadWorkspaceConflict
 
 
 def test_repair_change_group_survives_restart_and_partial_progress(tmp_path):
@@ -615,6 +615,209 @@ def _receive_until_terminal(websocket, terminal_types: set[str]) -> list[dict]:
         if event["type"] in terminal_types:
             return events
     raise AssertionError(f"未收到终态事件：{[event['type'] for event in events]}")
+
+
+def _checkpoint_before_tools(agent, thread_id: str, tool_name: str, args: dict) -> None:
+    """模拟服务退出时已保存模型决策、但尚未执行工具的检查点。"""
+    config = {"configurable": {"thread_id": thread_id}}
+    agent.update_state(config, {"messages": [
+        HumanMessage(content="只读任务"),
+        AIMessage(content="", tool_calls=[{
+            "name": tool_name, "args": args, "id": "pending-tool", "type": "tool_call",
+        }]),
+    ]}, as_node="model")
+    # create_agent 的 after_model 中间件仍需依次通过；不执行 tools 节点。
+    for _ in range(20):
+        snapshot = agent.get_state(config)
+        if snapshot.next == ("tools",):
+            return
+        assert len(snapshot.next) == 1
+        agent.update_state(config, {}, as_node=snapshot.next[0])
+    raise AssertionError("未到达待执行工具检查点")
+
+
+def test_interrupted_read_only_step_resumes_once_without_replaying_input(
+    isolated_server_store, monkeypatch
+):
+    """显式续跑只执行待处理的只读工具，并留下来源记录。"""
+    import runtime.server as server_mod
+    from agent.graph import build_agent
+
+    thread_id = "thread-safe-resume"
+    agent = build_agent(
+        model=FakeModel(messages=iter([AIMessage(content="目录读取完成")])),
+        checkpointer=InMemorySaver(),
+    )
+    _checkpoint_before_tools(agent, thread_id, "list_files", {})
+    monkeypatch.setattr(server_mod, "get_agent", lambda: agent)
+    isolated_server_store.start_run(
+        run_id="source-read", thread_id=thread_id, task_name="只读任务",
+        trigger="api", instruction="只读任务",
+    )
+
+    with TestClient(server_mod.app) as client:
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({
+                "type": "run.resume", "source_run_id": "source-read", "thread_id": thread_id,
+            })
+            events = _receive_until_terminal(websocket, {"run.end", "run.error"})
+        assert events[0]["type"] == "run.start"
+        assert events[-1]["type"] == "run.end"
+        assert any(event["type"] == "tool.end" and event["name"] == "list_files" for event in events)
+        resumed = isolated_server_store.get_run(events[0]["run_id"])
+        assert resumed["resume_source_run_id"] == "source-read"
+        assert resumed["status"] == "succeeded"
+        assert sum(isinstance(message, HumanMessage) for message in agent.get_state({
+            "configurable": {"thread_id": thread_id},
+        }).values["messages"]) == 1
+
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({
+                "type": "run.resume", "source_run_id": "source-read", "thread_id": thread_id,
+            })
+            refused = websocket.receive_json()
+        assert refused["type"] == "run.error"
+
+
+@pytest.mark.parametrize("tool_name,args", [
+    ("write_file", {"path": "must-not-exist.txt", "content": "x"}),
+    ("notify", {"message": "must-not-send"}),
+])
+def test_interrupted_effect_step_cannot_be_replayed(
+    isolated_server_store, monkeypatch, tool_name, args
+):
+    """写入和外部通知的待执行调用不能由旧检查点自动重放。"""
+    import runtime.server as server_mod
+    from agent.graph import build_agent
+
+    thread_id = f"thread-refuse-{tool_name}"
+    agent = build_agent(
+        model=FakeModel(messages=iter([AIMessage(content="不应调用模型")])),
+        checkpointer=InMemorySaver(),
+    )
+    _checkpoint_before_tools(agent, thread_id, tool_name, args)
+    monkeypatch.setattr(server_mod, "get_agent", lambda: agent)
+    isolated_server_store.start_run(
+        run_id=f"source-{tool_name}", thread_id=thread_id, task_name="高风险任务",
+        trigger="api", instruction="高风险任务",
+    )
+    with TestClient(server_mod.app) as client:
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({
+                "type": "run.resume", "source_run_id": f"source-{tool_name}",
+                "thread_id": thread_id,
+            })
+            event = websocket.receive_json()
+        assert event["type"] == "run.error"
+        assert "不能自动重放" in event["message"]
+        assert [run["run_id"] for run in client.get("/runs").json()] == [f"source-{tool_name}"]
+
+
+def test_resumed_read_step_needs_fresh_approval_before_later_write(
+    isolated_server_store, monkeypatch, tmp_path
+):
+    """旧运行的授权不会传入新 Context；后续写工具仍逐次审批。"""
+    import runtime.server as server_mod
+    from agent.graph import build_agent
+    from agent.tools import files as files_mod
+
+    target = tmp_path / "must-not-exist.txt"
+    monkeypatch.setattr(files_mod, "SANDBOX", tmp_path)
+    thread_id = "thread-resume-approval"
+    write = AIMessage(content="", tool_calls=[{
+        "name": "write_file", "args": {"path": target.name, "content": "x"},
+        "id": "new-write", "type": "tool_call",
+    }])
+    agent = build_agent(
+        model=FakeModel(messages=iter([write, AIMessage(content="用户拒绝，文件未写入")])),
+        checkpointer=InMemorySaver(),
+    )
+    _checkpoint_before_tools(agent, thread_id, "list_files", {})
+    monkeypatch.setattr(server_mod, "get_agent", lambda: agent)
+    isolated_server_store.start_run(
+        run_id="source-approval", thread_id=thread_id, task_name="先读后写",
+        trigger="api", instruction="先读后写",
+    )
+
+    with TestClient(server_mod.app) as client:
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({
+                "type": "run.resume", "source_run_id": "source-approval", "thread_id": thread_id,
+            })
+            events = []
+            for _ in range(30):
+                event = websocket.receive_json()
+                events.append(event)
+                if event["type"] == "approval.request":
+                    websocket.send_json({
+                        "type": "approval.respond", "run_id": event["run_id"],
+                        "call_id": event["call_id"], "approved": False,
+                    })
+                if event["type"] in {"run.end", "run.error"}:
+                    break
+        assert any(event["type"] == "approval.request" and event["name"] == "write_file" for event in events)
+        assert events[-1]["type"] == "run.end"
+        assert not target.exists()
+
+
+def test_resume_source_requires_same_workspace_and_latest_run(tmp_path):
+    """登记新运行时再次核对目录与来源，防止预检查之后发生竞争。"""
+    store = RuntimeStore(tmp_path / "runs.sqlite3")
+    workspace = str((tmp_path / "project").resolve())
+    store.start_run(
+        run_id="source", thread_id="thread", task_name="原任务", trigger="api",
+        instruction="只读任务", workspace=workspace,
+    )
+    store.finish_run("source", status="interrupted")
+    with pytest.raises(ThreadWorkspaceConflict):
+        store.start_run(
+            run_id="wrong-workspace", thread_id="thread", task_name="续跑", trigger="api",
+            instruction="只读任务", workspace=str((tmp_path / "other").resolve()),
+            resume_source_run_id="source",
+        )
+    store.start_run(
+        run_id="later", thread_id="thread", task_name="后续任务", trigger="api",
+        instruction="新问题", workspace=workspace,
+    )
+    store.finish_run("later", status="succeeded")
+    with pytest.raises(ThreadWorkspaceConflict):
+        store.start_run(
+            run_id="stale-source", thread_id="thread", task_name="续跑", trigger="api",
+            instruction="只读任务", workspace=workspace, resume_source_run_id="source",
+        )
+
+
+def test_resume_rejects_checkpoint_created_after_source_interruption(
+    isolated_server_store, monkeypatch
+):
+    """即使后续运行记录被删除，也不能把它的检查点归给旧中断任务。"""
+    import runtime.server as server_mod
+    from agent.graph import build_agent
+
+    thread_id = "thread-stale-checkpoint"
+    agent = build_agent(
+        model=FakeModel(messages=iter([AIMessage(content="不应调用模型")])),
+        checkpointer=InMemorySaver(),
+    )
+    monkeypatch.setattr(server_mod, "get_agent", lambda: agent)
+    isolated_server_store.start_run(
+        run_id="old-source", thread_id=thread_id, task_name="旧任务",
+        trigger="api", instruction="旧任务",
+    )
+    isolated_server_store.finish_run(
+        "old-source", status="interrupted", finished_at=time.time() - 60,
+    )
+    _checkpoint_before_tools(agent, thread_id, "list_files", {})
+
+    with TestClient(server_mod.app) as client:
+        with client.websocket_connect("/ws") as websocket:
+            websocket.send_json({
+                "type": "run.resume", "source_run_id": "old-source", "thread_id": thread_id,
+            })
+            event = websocket.receive_json()
+        assert event["type"] == "run.error"
+        assert "检查点晚于中断记录" in event["message"]
+        assert [run["run_id"] for run in client.get("/runs").json()] == ["old-source"]
 
 
 def test_websocket_success_is_queryable_from_runs_endpoint(

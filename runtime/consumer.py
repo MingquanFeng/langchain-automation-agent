@@ -163,7 +163,7 @@ class StreamConsumer:
 
     # ---------- 主流程 ----------
 
-    def run(self, instruction: str, ctx: AgentContext, thread_id: str) -> None:
+    def run(self, instruction: str, ctx: AgentContext, thread_id: str, *, resume: bool = False) -> None:
         """跑一次 agent，把过程与结果都变成事件投进队列。
 
         参数：
@@ -196,10 +196,10 @@ class StreamConsumer:
 
         try:
             check_cancelled(ctx)
-            if ctx.workspace and is_markdown_report_request(instruction):
+            if ctx.workspace and not resume and is_markdown_report_request(instruction):
                 verifier = MarkdownReportVerifier(ctx.workspace)
             stream = self.agent.stream(
-                {"messages": [HumanMessage(content=instruction)]},
+                None if resume else {"messages": [HumanMessage(content=instruction)]},
                 {"configurable": {"thread_id": thread_id}},
                 context=ctx,
                 # 三种模式：

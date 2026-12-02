@@ -128,6 +128,7 @@ class RunManager:
         ctx: AgentContext,
         on_started: Callable[[RunHandle], None] | None = None,
         on_terminal: Callable[[BaseEvent], None] | None = None,
+        resume: bool = False,
     ) -> RunHandle:
         """登记并启动一次执行。
 
@@ -212,7 +213,7 @@ class RunManager:
         # 这里的任务只是等它跑完。
         def work() -> None:
             try:
-                consumer.run(instruction, ctx, resolved_thread_id)
+                consumer.run(instruction, ctx, resolved_thread_id, resume=resume)
             finally:
                 handle.worker_finished.set()
                 self.finish(run_id)

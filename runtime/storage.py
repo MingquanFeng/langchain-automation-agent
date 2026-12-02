@@ -154,7 +154,8 @@ class RuntimeStore:
                         started_at REAL NOT NULL,
                         finished_at REAL,
                         duration_ms INTEGER,
-                        message_count INTEGER
+                        message_count INTEGER,
+                        resume_source_run_id TEXT
                     )
                     """
                 )
@@ -166,6 +167,12 @@ class RuntimeStore:
                 }
                 if "message_count" not in run_columns:
                     connection.execute("ALTER TABLE agent_runs ADD COLUMN message_count INTEGER")
+                if "resume_source_run_id" not in run_columns:
+                    connection.execute("ALTER TABLE agent_runs ADD COLUMN resume_source_run_id TEXT")
+                connection.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_runs_resume_source "
+                    "ON agent_runs(resume_source_run_id) WHERE resume_source_run_id IS NOT NULL"
+                )
 
                 # 历史列表按开始时间倒序查询；索引避免记录增长后扫描整张表。
                 connection.execute(
@@ -367,6 +374,7 @@ class RuntimeStore:
         workspace: str | None = None,
         repair_source_run_id: str | None = None,
         repair_source_call_id: str | None = None,
+        resume_source_run_id: str | None = None,
     ) -> None:
         """登记一次 Agent 运行。
 
@@ -398,17 +406,28 @@ class RuntimeStore:
                 ).fetchone()
                 if source_valid is None:
                     raise ThreadWorkspaceConflict("失败检查已变化或不属于当前工作目录，不能启动修复。")
+            if resume_source_run_id:
+                source = connection.execute(
+                    "SELECT rowid, status, thread_id FROM agent_runs WHERE run_id = ?",
+                    (resume_source_run_id,),
+                ).fetchone()
+                newer = source is not None and connection.execute(
+                    "SELECT 1 FROM agent_runs WHERE thread_id = ? AND rowid > ? LIMIT 1",
+                    (thread_id, source["rowid"]),
+                ).fetchone()
+                if source is None or source["status"] != "interrupted" or source["thread_id"] != thread_id or newer:
+                    raise ThreadWorkspaceConflict("中断记录已变化或会话已有后续运行，不能续跑。")
             connection.execute(
                 """
                 INSERT INTO agent_runs(
                     run_id, thread_id, task_name, trigger_source, instruction,
-                    status, started_at
-                ) VALUES (?, ?, ?, ?, ?, 'running', ?)
+                    status, started_at, resume_source_run_id
+                ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?)
                 """,
                 (
                     run_id, thread_id, redact_sensitive_text(task_name), trigger,
                     redact_sensitive_text(instruction),
-                    started_at if started_at is not None else time.time(),
+                    started_at if started_at is not None else time.time(), resume_source_run_id,
                 ),
             )
             if repair_source_run_id and repair_source_call_id:
@@ -852,7 +871,7 @@ class RuntimeStore:
                 f"""
                 SELECT run_id, thread_id, task_name, trigger_source, instruction,
                        status, output, error, started_at, finished_at,
-                       duration_ms, message_count
+                       duration_ms, message_count, resume_source_run_id
                 FROM agent_runs
                 WHERE {scope}
                 ORDER BY started_at DESC, rowid DESC
@@ -870,11 +889,19 @@ class RuntimeStore:
             row = connection.execute(
                 f"""SELECT run_id, thread_id, task_name, trigger_source, instruction,
                            status, output, error, started_at, finished_at,
-                           duration_ms, message_count
+                           duration_ms, message_count, resume_source_run_id
                     FROM agent_runs WHERE run_id = ? AND {scope}""",
                 (run_id, *params),
             ).fetchone()
         return self._serialize_run(row) if row is not None else None
+
+    def has_repair_session(self, run_id: str) -> bool:
+        """修复轮次依赖进程内上下文，重启后不得按普通任务续跑。"""
+        self.initialize()
+        with self._connect() as connection:
+            return connection.execute(
+                "SELECT 1 FROM repair_sessions WHERE repair_run_id = ? LIMIT 1", (run_id,),
+            ).fetchone() is not None
 
     def delete_run(self, run_id: str, *, workspace: str | None = None) -> bool:
         """删除一条运行记录，不修改它所属会话的 Checkpointer。"""
