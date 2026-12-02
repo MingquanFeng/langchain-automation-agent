@@ -556,8 +556,59 @@ def test_disconnect_during_approval_cleans_pending_request(client, monkeypatch):
         assert manager.get(approval["run_id"]) is None
         assert handle.approval_broker._pending == {}
         assert not target.exists()
+        record = client.get(f"/runs/{approval['run_id']}").json()
+        assert record["status"] == "cancelled"
+        assert "连接断开" in record["error"]
     finally:
         target.unlink(missing_ok=True)
+
+
+def test_disconnect_preserves_approved_write_and_cancels_next_approval(client, monkeypatch):
+    """断线只能取消尚未执行的步骤，已批准并完成的文件写入必须如实保留。"""
+    from agent.graph import build_agent
+    from agent.tools.files import SANDBOX
+    from fakes import FakeModel
+    from langchain_core.messages import AIMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    first = f"disconnect-first-{uuid.uuid4().hex}.txt"
+    second = f"disconnect-second-{uuid.uuid4().hex}.txt"
+    paths = (SANDBOX / first, SANDBOX / second)
+    calls = [AIMessage(content="", tool_calls=[{
+        "name": "write_file", "args": {"path": name, "content": "已执行"},
+        "id": f"write-{index}", "type": "tool_call",
+    }]) for index, name in enumerate((first, second), start=1)]
+    agent = build_agent(
+        model=FakeModel(messages=iter([*calls, AIMessage(content="完成")])),
+        checkpointer=InMemorySaver(),
+    )
+    monkeypatch.setattr(server_mod, "get_agent", lambda: agent)
+    manager = server_mod.app.state.run_manager
+    try:
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({"type": "run.start", "instruction": "连续写两个文件"})
+            first_approval = _drain_until(ws, {"approval.request"})[-1]
+            ws.send_json({
+                "type": "approval.respond", "run_id": first_approval["run_id"],
+                "call_id": first_approval["call_id"], "approved": True,
+            })
+            second_approval = _drain_until(ws, {"approval.request"})[-1]
+            assert second_approval["call_id"] != first_approval["call_id"]
+            assert paths[0].read_text(encoding="utf-8") == "已执行"
+            assert not paths[1].exists()
+
+        for _ in range(50):
+            if manager.get(first_approval["run_id"]) is None:
+                break
+            time.sleep(0.05)
+        record = client.get(f"/runs/{first_approval['run_id']}").json()
+        assert record["status"] == "cancelled"
+        assert "不会回滚" in record["error"]
+        assert paths[0].read_text(encoding="utf-8") == "已执行"
+        assert not paths[1].exists()
+    finally:
+        for path in paths:
+            path.unlink(missing_ok=True)
 
 
 def test_malformed_approval_response_is_recoverable(client):
@@ -597,6 +648,7 @@ def test_desktop_http_requires_token_but_allows_health_and_preflight(client, des
     }
     for method, path in (
         ("GET", "/runs"),
+        ("GET", "/runs/nonexistent"),
         ("GET", "/threads"),
         ("GET", "/memories"),
         ("POST", "/memories"),
@@ -621,6 +673,27 @@ def test_desktop_http_requires_token_but_allows_health_and_preflight(client, des
     assert response.headers["cache-control"] == "no-store"
     assert client.get("/runs", headers={**headers, "X-Agent-Workspace": str(Path(__file__).parent)}).status_code == 400
     assert client.delete("/tasks/example", headers=headers).status_code == 403
+
+
+def test_run_status_lookup_is_exact_and_workspace_scoped(client, desktop_access):
+    """断线查询用 run_id 精确定位，托管模式仍按工作区和凭证隔离。"""
+    from agent.tools.files import SANDBOX
+
+    run_id = f"run-{uuid.uuid4().hex[:8]}"
+    store = server_mod.app.state.runtime_store
+    store.start_run(
+        run_id=run_id, thread_id=f"thread-{uuid.uuid4().hex}", task_name="断线核对",
+        trigger="desktop", instruction="检查状态", workspace=str(SANDBOX.resolve()),
+    )
+    headers = {"Authorization": f"Bearer {desktop_access.token}"}
+    path = f"/runs/{run_id}"
+    assert client.get(path, headers=headers).json()["status"] == "running"
+    assert client.get(path, params={"scope": "legacy"}, headers=headers).status_code == 404
+    assert client.get("/runs/nonexistent", headers=headers).status_code == 404
+    store.finish_run(run_id, status="cancelled", error="连接断开，已完成操作不会回滚。")
+    result = client.get(path, headers=headers).json()
+    assert result["status"] == "cancelled"
+    assert "不会回滚" in result["error"]
 
 
 def test_model_probe_http_reports_only_safe_result(client, desktop_access, monkeypatch):

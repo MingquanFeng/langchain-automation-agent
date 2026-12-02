@@ -127,6 +127,7 @@ class StreamConsumer:
         queue: "asyncio.Queue[BaseEvent]",
         loop: asyncio.AbstractEventLoop,
         cancel_event: threading.Event | None = None,
+        disconnect_event: threading.Event | None = None,
         max_pending: int = DEFAULT_MAX_PENDING,
         on_terminal: Callable[[BaseEvent], None] | None = None,
     ) -> None:
@@ -142,6 +143,7 @@ class StreamConsumer:
 
         # 取消标志。跨线程置位，消费循环每轮检查。
         self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
+        self.disconnect_event = disconnect_event if disconnect_event is not None else threading.Event()
         self.on_terminal = on_terminal
 
         # 归一化层：把 (模式名, 载荷) 变成事件。
@@ -232,9 +234,12 @@ class StreamConsumer:
         except Exception as exc:
             if isinstance(exc, TaskCancelledError) or self.cancel_event.is_set():
                 self._persist_cancelled_approval_result(ctx, thread_id)
+                disconnected = self.disconnect_event.is_set()
                 if ctx.repair_session is not None:
-                    ctx.repair_session.close("cancelled", "修复已停止：用户取消了任务。")
-                self._emit_terminal(RunCancelled(run_id=self.run_id, reason="用户取消"))
+                    message = "修复已停止：连接断开或服务退出。" if disconnected else "修复已停止：用户取消了任务。"
+                    ctx.repair_session.close("cancelled", message)
+                reason = "连接断开或服务退出，交互任务已取消；已完成的操作不会回滚。" if disconnected else "用户取消；已完成的操作不会回滚。"
+                self._emit_terminal(RunCancelled(run_id=self.run_id, reason=reason))
                 return
             # 模型调用失败（API 401、重试耗尽）等异常逃出消费循环。
             # 异常路径必须发出一条结束事件。

@@ -350,6 +350,15 @@ def list_agent_runs(
     return app.state.runtime_store.list_runs(limit=limit, offset=offset, workspace=_history_workspace(scope))
 
 
+@app.get("/runs/{run_id}")
+def get_agent_run(run_id: str, scope: HistoryScope = "current") -> dict:
+    """断线后按 ID 查询真实落库状态，不依据断线时的客户端推测。"""
+    run = app.state.runtime_store.get_run(run_id, workspace=_history_workspace(scope))
+    if run is None:
+        raise HTTPException(status_code=404, detail="此范围内没有该运行记录")
+    return run
+
+
 @app.get("/runs/{run_id}/checks")
 def list_run_checks(run_id: str, scope: HistoryScope = "current") -> list[dict]:
     """读取一次运行的脱敏检查与修复记录。"""

@@ -81,6 +81,7 @@ class RunHandle:
     instruction: str
     task_name: str
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    disconnect_event: threading.Event = field(default_factory=threading.Event)
     started_at: float = 0.0
     task: asyncio.Task | None = None
     approval_broker: ApprovalBroker | None = None
@@ -189,6 +190,7 @@ class RunManager:
             queue=queue,
             loop=loop,
             cancel_event=handle.cancel_event,
+            disconnect_event=handle.disconnect_event,
             on_terminal=on_terminal,
         )
         broker = ApprovalBroker(
@@ -279,6 +281,8 @@ class RunManager:
         handle = self.get(run_id)
         if handle is None:
             return False
+        if disconnect:
+            handle.disconnect_event.set()
         handle.cancel_event.set()
         if disconnect and handle.consumer is not None:
             handle.consumer.close()

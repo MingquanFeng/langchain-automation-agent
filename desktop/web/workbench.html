@@ -885,7 +885,7 @@
             <option value="current">当前目录</option>
             <option value="legacy">未归档（旧版会话）</option>
           </select>
-          <p id="historyScopeHint">恢复会话后，可以从上次停下的位置继续。</p>
+          <p id="historyScopeHint">打开历史会话后可发送新消息；未完成任务不会自动续跑。</p>
         </div>
         <div class="history-head-actions">
           <button class="history-refresh" id="refreshHistoryButton" type="button">刷新</button>
@@ -1684,9 +1684,9 @@
       const restore = document.createElement("button");
       restore.type = "button";
       restore.className = "history-action";
-      restore.textContent = "查看并恢复会话";
+      restore.textContent = "打开历史会话";
       restore.disabled = Boolean(activeRunId) || run.status === "running";
-      if (run.status === "running") restore.title = "任务仍在运行；刷新历史状态后再恢复会话";
+      if (run.status === "running") restore.title = "任务仍在运行；刷新历史状态后再打开会话";
       restore.addEventListener("click", () => recoverThread(run, historyScope.value));
 
       const deleteRun = document.createElement("button");
@@ -1874,8 +1874,9 @@
         }
         if (snapshot.truncated) addNotice("会话较长，当前只显示最近 500 条消息；继续对话仍沿用完整会话记忆。");
         if (scope === "legacy") addNotice(`发送下一条消息后，这个旧会话将归入「${directoryLabel(currentWorkingDirectory)}」。`);
-        if (run.status === "interrupted") addNotice("这次运行在服务重启时中断；当前展示的是已保存内容。", true);
-        if (run.status === "running") addNotice("历史记录仍标记为执行中；恢复会话不会重新启动任务。", true);
+        if (run.status === "interrupted") addNotice("这次运行在服务重启时中断；当前展示的是已保存内容。已执行操作不会回滚。", true);
+        if (run.status === "cancelled") addNotice("这次运行已取消；已执行操作不会回滚，请先核对成果再继续。", true);
+        if (run.status === "running") addNotice("历史记录仍标记为执行中；打开会话不会重新启动任务。", true);
         const reportPath = extractVerifiedReportPath(run?.output);
         if (reportPath) {
           const notice = addNotice(`已记录报告成果：${reportPath}`);
@@ -1883,7 +1884,7 @@
         }
 
         setBusy(false);
-        setTaskState("idle", "已恢复历史会话，可以继续发送消息。未自动重发任何任务。");
+        setTaskState("idle", "已打开历史会话，可发送新消息；未完成任务不会自动续跑。");
         void loadSidebarThreads();
         document.querySelectorAll(".nav-item").forEach((button) => {
           const active = button.dataset.navTarget === "chat";
@@ -2405,11 +2406,11 @@
         input.focus();
       } else if (event.type === "run.cancelled") {
         finishToolRecordGroup(event.run_id, "cancelled");
-        addNotice("本轮已取消");
+        addNotice(event.reason || "本轮已取消；已执行操作不会回滚。");
         closePendingApprovals();
         activeRunId = null;
         setBusy(false);
-        finishCurrentTask("cancelled", "任务已取消，可以调整要求后再试。");
+        finishCurrentTask("cancelled", "任务已取消；请先核对已执行操作，再决定后续指令。");
         currentAssistantBubble = null;
         void loadSidebarThreads();
         input.focus();
@@ -2484,11 +2485,42 @@
           setConnection(failed ? "error" : "idle", failed ? "连接失败" : "连接已关闭");
           if (!settled) settleFailure("Agent 服务连接已关闭。请检查服务状态后重试。");
           if (activeRunId) {
+            const disconnectedRunId = activeRunId;
             closePendingApprovals();
             activeRunId = null;
             setBusy(false);
-            finishCurrentTask("error", "连接中断，任务结果尚未确认。请先检查服务状态。");
-            addNotice("连接中断；任务结果未确认。重新连接不会重发任务；确认状态后可手动发送新消息。", true);
+            finishCurrentTask("error", "连接中断，任务终态待查询；已执行操作不会回滚。");
+            const notice = addNotice("连接中断；服务将请求取消本轮，当前调用可能仍在结束。已执行操作不会回滚，重连不会重发任务。", true);
+            const checkStatus = document.createElement("button");
+            checkStatus.type = "button";
+            checkStatus.className = "history-action";
+            checkStatus.textContent = "查询本轮状态";
+            checkStatus.addEventListener("click", async () => {
+              checkStatus.disabled = true;
+              try {
+                const response = await serviceFetch(historyPath(`/runs/${encodeURIComponent(disconnectedRunId)}`, "current"));
+                if (!response.ok) throw await apiError(response, "查询运行状态失败");
+                const run = await response.json();
+                const state = runStatusLabels[run.status] || "状态未知";
+                const detail = run.status === "running" ? "当前调用仍可能执行；稍后再次查询。"
+                  : run.error || "请查看历史和工作目录中的实际结果。";
+                addNotice(`本轮状态：${state}。${detail} 已执行操作不会回滚。`);
+              } catch (error) {
+                addNotice(`无法确认本轮状态：${error.message}。请重连后查询，或切回原工作目录查看历史。`, true);
+              } finally {
+                checkStatus.disabled = false;
+              }
+            });
+            const openHistory = document.createElement("button");
+            openHistory.type = "button";
+            openHistory.className = "history-action";
+            openHistory.textContent = "查看历史会话";
+            openHistory.addEventListener("click", () => {
+              historyDialog.showModal();
+              void loadThreadHistory(true);
+              void loadRunHistory(true);
+            });
+            notice.append(checkStatus, openHistory);
           }
         });
       });
@@ -2619,7 +2651,7 @@
     historyScope.addEventListener("change", () => {
       historyScopeHint.textContent = historyScope.value === "legacy"
         ? "旧版没有记录目录。打开旧会话并继续发送消息，即可归入当前目录。"
-        : "恢复会话后，可以从上次停下的位置继续。";
+        : "打开历史会话后可发送新消息；未完成任务不会自动续跑。";
       void loadThreadHistory(true);
       void loadRunHistory(true);
     });

@@ -862,6 +862,20 @@ class RuntimeStore:
             ).fetchall()
         return [self._serialize_run(row) for row in rows]
 
+    def get_run(self, run_id: str, *, workspace: str | None = None) -> dict | None:
+        """按精确 run_id 查询终态；沿用历史列表的工作区隔离与脱敏序列化。"""
+        self.initialize()
+        scope, params = self._run_scope(workspace)
+        with self._connect() as connection:
+            row = connection.execute(
+                f"""SELECT run_id, thread_id, task_name, trigger_source, instruction,
+                           status, output, error, started_at, finished_at,
+                           duration_ms, message_count
+                    FROM agent_runs WHERE run_id = ? AND {scope}""",
+                (run_id, *params),
+            ).fetchone()
+        return self._serialize_run(row) if row is not None else None
+
     def delete_run(self, run_id: str, *, workspace: str | None = None) -> bool:
         """删除一条运行记录，不修改它所属会话的 Checkpointer。"""
         self.initialize()
