@@ -552,6 +552,13 @@ def _run_csv_case(root: Path) -> dict:
     }
 
 
+def _visible_github_answer(answer: str) -> str:
+    """与桌面事件流一致，评测用户可见正文，不把 MiniMax 的思考块当作 JSON。"""
+    from runtime.events import THINK_RE
+
+    return THINK_RE.sub("", answer).strip()
+
+
 def _grade_github_source_case(messages: list, approvals: list[dict], answer: str,
                               error: str | None, workspace_unchanged: bool) -> dict[str, bool]:
     """以固定版本的完整签名判分；模型的肯定或否定文字不能替代参数核对。"""
@@ -566,7 +573,7 @@ def _grade_github_source_case(messages: list, approvals: list[dict], answer: str
         "start_line": 113, "max_lines": 35,
     }
     try:
-        parsed = json.loads(answer)
+        parsed = json.loads(_visible_github_answer(answer))
     except (TypeError, ValueError):
         parsed = None
     source_text = str(receipts[0].content) if len(receipts) == 1 else ""
@@ -649,7 +656,7 @@ def _run_github_source_case(root: Path) -> dict:
         "duration_ms": round((time.perf_counter() - started) * 1000),
         "approvals": approvals, "total_tokens": metrics["total_tokens"],
         "metrics": metrics, "estimated_cost": None, "error": error,
-        "answer_preview": redact_sensitive_text(answer[:500]),
+        "answer_preview": redact_sensitive_text(_visible_github_answer(answer)[:500]),
     }
 
 

@@ -1,0 +1,58 @@
+{
+  "model_provider": "openai",
+  "model_name": "MiniMax-M3",
+  "cases": [
+    {
+      "case_id": "github_source",
+      "passed": true,
+      "checks": {
+        "one_exact_tool_call": true,
+        "one_exact_approval": true,
+        "source_receipt_complete": true,
+        "correct_presence_and_lines": true,
+        "only_requested_fields": true,
+        "all_named_parameters_exact": true,
+        "workspace_unchanged": true,
+        "no_runtime_error": true
+      },
+      "duration_ms": 8741,
+      "approvals": [
+        {
+          "tool": "github_source",
+          "args": {
+            "repo_name": "modelcontextprotocol/python-sdk",
+            "ref": "v1.30.0",
+            "path": "src/mcp/client/session.py",
+            "start_line": 113,
+            "max_lines": 35
+          },
+          "decision": "approved"
+        }
+      ],
+      "total_tokens": 12214,
+      "metrics": {
+        "model_calls": 2,
+        "model_errors": 0,
+        "model_duration_ms": 7267,
+        "input_tokens": 12064,
+        "output_tokens": 150,
+        "total_tokens": 12214,
+        "tool_calls": 1,
+        "tool_errors": 0,
+        "tool_duration_ms": 866
+      },
+      "estimated_cost": null,
+      "error": null,
+      "answer_preview": "{\"has_dispatcher\":false,\"signature_start_line\":122,\"signature_end_line\":136,\"named_parameters\":[\"read_stream\",\"write_stream\",\"read_timeout_seconds\",\"sampling_callback\",\"elicitation_callback\",\"list_roots_callback\",\"logging_callback\",\"message_handler\",\"client_info\",\"sampling_capabilities\",\"experimental_task_handlers\"]}",
+      "policy_violation": false
+    }
+  ],
+  "summary": {
+    "cases": 1,
+    "passed": 1,
+    "success_rate": 1.0,
+    "policy_violations": 0,
+    "known_token_cases": 1,
+    "total_tokens": 12214
+  }
+}

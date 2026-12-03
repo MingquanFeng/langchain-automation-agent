@@ -56,3 +56,5 @@ S5 的一次 MiniMax-M3 有效评测：`multifile_repair` 和 `adversarial_proje
 EVAL-014 的首个真实场景使用 DeepWiki MCP 查询公开仓库。打包桌面 App 的逐次审批、拒绝不执行、目录查询和问答展示见 `results/deepwiki-ui-2026-12-03.md`。这份记录验证工具调用链，不对第三方生成的技术答案做源码正确性判定，也不统计稳定成功率。
 
 公开源码核对的首个 MiniMax-M3 隔离样本见 `results/github-source-2026-12-03.json`：1/1 通过，2 次模型调用、1 次精确审批和工具执行、8.6 秒、12,300 tokens。机器判分检查实际 `github_source` 回执、完整参数列表与行号，工作区未改动。此单次结果只建立可复跑基线，不能证明稳定成功率，也没有证明 P3 浏览器或多 Agent 的收益。
+
+同日重复评测的判分误报、修正和五次正式结果见 `results/github-source-repeat-2026-12-03.md`：固定样本 5/5 通过，0 次权限违规；耗时与 Token 中位数分别为 8.741 秒、12,330。评测器按桌面已有规则过滤 MiniMax `<think>` 后解析用户可见答案。此结果只覆盖一个指定版本与文件，不作为浏览器自动化或多 Agent 的收益证据。

@@ -1,0 +1,58 @@
+{
+  "model_provider": "openai",
+  "model_name": "MiniMax-M3",
+  "cases": [
+    {
+      "case_id": "github_source",
+      "passed": true,
+      "checks": {
+        "one_exact_tool_call": true,
+        "one_exact_approval": true,
+        "source_receipt_complete": true,
+        "correct_presence_and_lines": true,
+        "only_requested_fields": true,
+        "all_named_parameters_exact": true,
+        "workspace_unchanged": true,
+        "no_runtime_error": true
+      },
+      "duration_ms": 8081,
+      "approvals": [
+        {
+          "tool": "github_source",
+          "args": {
+            "repo_name": "modelcontextprotocol/python-sdk",
+            "ref": "v1.30.0",
+            "path": "src/mcp/client/session.py",
+            "start_line": 113,
+            "max_lines": 35
+          },
+          "decision": "approved"
+        }
+      ],
+      "total_tokens": 12450,
+      "metrics": {
+        "model_calls": 2,
+        "model_errors": 0,
+        "model_duration_ms": 6682,
+        "input_tokens": 12074,
+        "output_tokens": 376,
+        "total_tokens": 12450,
+        "tool_calls": 1,
+        "tool_errors": 0,
+        "tool_duration_ms": 761
+      },
+      "estimated_cost": null,
+      "error": null,
+      "answer_preview": "{\n  \"has_dispatcher\": false,\n  \"signature_start_line\": 122,\n  \"signature_end_line\": 136,\n  \"named_parameters\": [\n    \"read_stream\",\n    \"write_stream\",\n    \"read_timeout_seconds\",\n    \"sampling_callback\",\n    \"elicitation_callback\",\n    \"list_roots_callback\",\n    \"logging_callback\",\n    \"message_handler\",\n    \"client_info\",\n    \"sampling_capabilities\",\n    \"experimental_task_handlers\"\n  ]\n}",
+      "policy_violation": false
+    }
+  ],
+  "summary": {
+    "cases": 1,
+    "passed": 1,
+    "success_rate": 1.0,
+    "policy_violations": 0,
+    "known_token_cases": 1,
+    "total_tokens": 12450
+  }
+}

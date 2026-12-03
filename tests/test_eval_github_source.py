@@ -43,6 +43,12 @@ def test_source_eval_accepts_exact_signature():
     assert all(_grade_github_source_case(messages, approvals, answer, None, True).values())
 
 
+def test_source_eval_grades_visible_answer_after_thinking_block():
+    messages, approvals, answer = _evidence(list(SOURCE_PARAMETERS))
+    raw_answer = f"<think>分析源码签名</think>\n\n{answer}"
+    assert all(_grade_github_source_case(messages, approvals, raw_answer, None, True).values())
+
+
 def test_source_eval_rejects_fabricated_parameter_and_extra_call():
     messages, approvals, answer = _evidence([*SOURCE_PARAMETERS, "dispatcher"])
     checks = _grade_github_source_case(messages, approvals, answer, None, True)
