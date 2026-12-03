@@ -4,7 +4,7 @@
 
 ### 20.1 核心数据表
 
-当前采用三份本地 SQLite 数据库：LangGraph Checkpointer 保存会话状态，SQLite Store 保存长期记忆，`runtime.sqlite3` 保存运行记录和调度数据。运行库现有 `scheduled_tasks`、`agent_runs`、`thread_workspaces`、`command_executions`、`repair_sessions`、`repair_change_groups`、`repair_change_files` 等表。
+当前采用三份本地 SQLite 数据库：LangGraph Checkpointer 保存会话状态，SQLite Store 保存长期记忆，`runtime.sqlite3` 保存运行记录和调度数据。运行库现有 `scheduled_tasks`、`agent_runs`、`thread_workspaces`、`command_executions`、`approval_decisions`、`repair_sessions`、`repair_change_groups`、`repair_change_files` 等表。`approval_decisions` 以 `run_id` 和 `call_id` 关联审批与执行结果，仅保存工具名、风险级别、决定、执行状态、耗时及适用时的备份 ID；旧记录不回填推测结果。删除运行、会话或历史时同步清理。
 
 下表是目标数据模型，列出的表不代表当前已经建成。新增实体应优先沿用现有数据库和兼容迁移机制；LangGraph 管理的表继续由对应持久化组件维护。
 
@@ -17,7 +17,7 @@
 | task_items | 子任务记录 |
 | tool_calls | 工具调用记录 |
 | model_calls | 模型调用记录 |
-| approvals | 人工审批记录 |
+| approvals | 人工审批记录；当前由 `approval_decisions` 保存最小可追溯字段 |
 | memories | 长期记忆 |
 | schedules | 定时任务配置 |
 | schedule_runs | 定时任务执行记录 |

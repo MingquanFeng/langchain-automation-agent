@@ -27,6 +27,7 @@ import json
 
 # logging：标准库的日志模块。
 import logging
+import re
 
 # uuid：生成连接 id。
 import uuid
@@ -75,7 +76,7 @@ from agent.memory import (
 from .runner import get_agent
 
 # BaseEvent / RunError / RunStart：事件模型。
-from .events import BaseEvent, RunError, RunStart, RunProgress, THINK_RE
+from .events import BaseEvent, RunError, RunStart, RunProgress, ToolStart, ToolEnd, ToolError, THINK_RE
 
 # RunBusyError / RunManager：run 的生命周期管理。
 from .runs import RunBusyError, RunManager
@@ -428,6 +429,17 @@ def list_run_checks(run_id: str, scope: HistoryScope = "current") -> list[dict]:
         "repair_backup_ids", "repairable",
     )
     return [{key: check[key] for key in fields} for check in checks]
+
+
+@app.get("/runs/{run_id}/approvals")
+def list_run_approvals(run_id: str, scope: HistoryScope = "current") -> list[dict]:
+    """按工作区读取审批决定及实际执行状态，不返回工具参数。"""
+    approvals = app.state.runtime_store.get_run_approvals(
+        run_id, workspace=_history_workspace(scope),
+    )
+    if approvals is None:
+        raise HTTPException(status_code=404, detail="此范围内没有该运行记录")
+    return approvals
 
 
 @app.post("/repair/recover")
@@ -1168,6 +1180,12 @@ async def _handle_run_start(
             on_terminal=lambda event: _record_terminal_event(
                 app.state.runtime_store, event, ctx
             ),
+            on_approval=lambda run_id, call_id, name, outcome, decided_at: (
+                app.state.runtime_store.record_approval(
+                    run_id, call_id, name, TOOL_RISK_LEVELS[name], outcome, decided_at,
+                )
+            ),
+            on_tool_event=lambda event: _record_approved_tool_event(app.state.runtime_store, event),
         )
     except (RunBusyError, ThreadWorkspaceConflict) as exc:
         # 上一轮还在运行 —— 拒绝，不静默取消旧的。
@@ -1255,6 +1273,12 @@ async def _handle_run_resume(
                 workspace=workspace, resume_source_run_id=command.source_run_id,
             ),
             on_terminal=lambda event: _record_terminal_event(store, event, ctx),
+            on_approval=lambda run_id, call_id, name, outcome, decided_at: (
+                store.record_approval(
+                    run_id, call_id, name, TOOL_RISK_LEVELS[name], outcome, decided_at,
+                )
+            ),
+            on_tool_event=lambda event: _record_approved_tool_event(store, event),
         )
     except (RunBusyError, ThreadWorkspaceConflict) as exc:
         await queue.put(RunError(run_id="", message=str(exc)))
@@ -1267,6 +1291,29 @@ async def _handle_run_resume(
         run_id=handle.run_id, task_name=handle.task_name,
         thread_id=handle.thread_id, instruction=handle.instruction,
     ))
+
+
+_BACKUP_ID_PATTERN = re.compile(r"\b\d{8}T\d{6}Z-[0-9a-f]{12}\b")
+
+
+def _record_approved_tool_event(store, event: BaseEvent) -> None:
+    """将工具回执关联到已批准调用；编辑结果只提取备份 ID。"""
+    if not isinstance(event, (ToolStart, ToolEnd, ToolError)):
+        return
+    if isinstance(event, ToolStart):
+        status, duration_ms, backup_ids = "running", None, None
+    elif isinstance(event, ToolError):
+        status, duration_ms, backup_ids = "failed", event.duration_ms, None
+    else:
+        status = "succeeded" if event.ok else "failed"
+        duration_ms = event.duration_ms
+        backup_ids = None
+        if event.name in {"edit_file", "edit_files", "restore_file_backup"}:
+            backup_ids = list(dict.fromkeys(_BACKUP_ID_PATTERN.findall(event.result_preview or "")))
+    store.record_approved_tool_result(
+        event.run_id, event.call_id, status=status,
+        duration_ms=duration_ms, backup_ids=backup_ids,
+    )
 
 
 def _record_terminal_event(store, event: BaseEvent, ctx: AgentContext | None = None) -> None:

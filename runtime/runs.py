@@ -128,6 +128,8 @@ class RunManager:
         ctx: AgentContext,
         on_started: Callable[[RunHandle], None] | None = None,
         on_terminal: Callable[[BaseEvent], None] | None = None,
+        on_approval: Callable[[str, str, str, str, float], None] | None = None,
+        on_tool_event: Callable[[BaseEvent], None] | None = None,
         resume: bool = False,
     ) -> RunHandle:
         """登记并启动一次执行。
@@ -143,6 +145,8 @@ class RunManager:
             ctx：运行时上下文。
             on_started：可选的运行登记回调，在消费线程启动前调用。
             on_terminal：可选的结束事件回调，用于保存执行结果。
+            on_approval：可选的审批结果回调，批准必须先持久化才执行工具。
+            on_tool_event：可选的工具状态回调，用于关联已批准调用。
 
         返回：
             登记好的 RunHandle。
@@ -193,12 +197,14 @@ class RunManager:
             cancel_event=handle.cancel_event,
             disconnect_event=handle.disconnect_event,
             on_terminal=on_terminal,
+            on_tool_event=on_tool_event,
         )
         broker = ApprovalBroker(
             run_id=run_id,
             emit=consumer.emit_event,
             cancel_event=handle.cancel_event,
             outcomes=ctx.approval_results,
+            on_outcome=on_approval,
         )
         handle.approval_broker = broker
         handle.consumer = consumer

@@ -71,6 +71,7 @@ class ApprovalBroker:
         cancel_event: threading.Event,
         timeout: float = DEFAULT_APPROVAL_TIMEOUT_SECONDS,
         outcomes: dict[str, str] | None = None,
+        on_outcome: Callable[[str, str, str, str, float], None] | None = None,
     ) -> None:
         # run_id：授权属于哪一次 Agent 执行，客户端应在应答中原样返回。
         self.run_id = run_id
@@ -87,6 +88,8 @@ class ApprovalBroker:
         # AgentContext 持有该映射。工具中间件在 request 返回后读取它，
         # 从而区分拒绝、超时与取消，不能把三者都笼统当作“未批准”。
         self.outcomes = outcomes if outcomes is not None else {}
+        # 桌面运行传入持久化回调；测试和非托管调用可保持内存审批语义。
+        self.on_outcome = on_outcome
 
         # call_id → _PendingApproval。只保留尚未完成的请求，不保存历史决定。
         self._pending: dict[str, _PendingApproval] = {}
@@ -176,6 +179,11 @@ class ApprovalBroker:
             with self._turn:
                 del self._pending[call_id]
                 self._turn.notify_all()
+            outcome = self.outcomes.get(call_id)
+            if outcome and self.on_outcome is not None:
+                # 批准结果必须先落库，再允许工具获得 True；写库失败时抛出，
+                # 上层闸门不会执行有副作用的 handler。
+                self.on_outcome(self.run_id, call_id, name, outcome, time.time())
 
     def respond(self, call_id: str, approved: bool) -> bool:
         """完成一个仍在等待的请求；未知或已处理的 call_id 返回 False。"""

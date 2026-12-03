@@ -65,6 +65,7 @@ from runtime.events import (
     RunError,
     StreamNormalizer,
     ToolEnd,
+    ToolError,
     ToolStart,
 )
 from runtime.redaction import redact_sensitive_text
@@ -130,6 +131,7 @@ class StreamConsumer:
         disconnect_event: threading.Event | None = None,
         max_pending: int = DEFAULT_MAX_PENDING,
         on_terminal: Callable[[BaseEvent], None] | None = None,
+        on_tool_event: Callable[[BaseEvent], None] | None = None,
     ) -> None:
         # agent：编译好的 CompiledStateGraph。
         self.agent = agent
@@ -145,6 +147,7 @@ class StreamConsumer:
         self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
         self.disconnect_event = disconnect_event if disconnect_event is not None else threading.Event()
         self.on_terminal = on_terminal
+        self.on_tool_event = on_tool_event
 
         # 归一化层：把 (模式名, 载荷) 变成事件。
         self.normalizer = StreamNormalizer(run_id)
@@ -372,6 +375,12 @@ class StreamConsumer:
             队列容量（asyncio.Queue 的 maxsize）—— 已入队的事件
             max_pending —— 在途（已投递未入队）的事件
         """
+        if self.on_tool_event is not None and isinstance(event, (ToolStart, ToolEnd, ToolError)):
+            try:
+                self.on_tool_event(event)
+            except Exception:
+                # 工具可能已经产生副作用；审计故障不能把它伪装成未执行。
+                logger.exception("无法保存工具执行状态：%s", self.run_id)
         # 背压：在途事件太多就先停下，等事件循环消化。
         with self._slot_free:
             while self._pending >= self.max_pending:

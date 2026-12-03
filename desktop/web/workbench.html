@@ -1792,6 +1792,11 @@
       checks.textContent = "正在读取检查记录…";
       item.append(checks);
       void loadChecksForRun(run, checks, historyScope.value);
+      const approvals = document.createElement("div");
+      approvals.className = "history-checks";
+      approvals.textContent = "正在读取审批记录…";
+      item.append(approvals);
+      void loadApprovalsForRun(run, approvals, historyScope.value);
       const recordedText = run.output || run.error;
       if (recordedText) {
         const output = document.createElement("details");
@@ -1934,6 +1939,42 @@
           renderCheckModel(check, container, canRepair ? async () => {
             if (await recoverThread(run, scope)) startRepair({ runId: run.run_id, callId: check.call_id });
           } : null);
+        }
+      } catch (error) {
+        container.textContent = error.message;
+      }
+    }
+
+    async function loadApprovalsForRun(run, container, scope = "current") {
+      try {
+        const response = await serviceFetch(historyPath(`/runs/${encodeURIComponent(run.run_id)}/approvals`, scope));
+        if (!response.ok) throw await apiError(response, "读取审批记录失败");
+        const approvals = await response.json();
+        container.replaceChildren();
+        if (!approvals.length) {
+          container.textContent = "这次运行没有持久审批记录；旧运行可能未记录。";
+          return;
+        }
+        const outcomes = { approved: "已批准", rejected: "已拒绝", timed_out: "已超时", cancelled: "已取消", failed: "审批失败" };
+        const statuses = { running: "执行中", succeeded: "执行成功", failed: "执行失败", interrupted: "执行中断" };
+        for (const approval of approvals) {
+          const details = document.createElement("details");
+          details.className = "history-output";
+          const summary = document.createElement("summary");
+          const commandStatus = approval.command_status;
+          const execution = commandStatus || approval.execution_status;
+          summary.textContent = `审批 · ${approval.tool_name} · ${outcomes[approval.outcome] || approval.outcome} · ${statuses[execution] || execution || "未执行或状态未知"}`;
+          const body = document.createElement("pre");
+          body.textContent = [
+            `调用 ID：${approval.call_id}`,
+            `风险等级：${approval.risk_level}`,
+            `决定时间：${formatRunDate(approval.decided_at * 1000)}`,
+            `执行耗时：${approval.execution_duration_ms == null ? "未知" : `${approval.execution_duration_ms} 毫秒`}`,
+            `命令退出码：${approval.exit_code == null ? "无记录" : approval.exit_code}`,
+            `备份 ID：${(approval.backup_ids || []).join("、") || "无记录"}`,
+          ].join("\n");
+          details.append(summary, body);
+          container.append(details);
         }
       } catch (error) {
         container.textContent = error.message;

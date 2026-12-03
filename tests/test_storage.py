@@ -555,6 +555,8 @@ def test_command_audit_migrates_and_repair_history_cascades(tmp_path):
 
     store = RuntimeStore(path)
     store.initialize()
+    with store._connect() as migrated:
+        assert migrated.execute("SELECT name FROM sqlite_master WHERE name = 'approval_decisions'").fetchone()
     workspace = str(tmp_path / "project")
     store.start_run(run_id="source", thread_id="thread", task_name="check", trigger="api", instruction="run", workspace=workspace)
     execution_id = store.start_command_execution(
@@ -597,6 +599,41 @@ def test_command_audit_migrates_and_repair_history_cascades(tmp_path):
     with store._connect() as connection:
         assert connection.execute("SELECT COUNT(*) FROM command_executions").fetchone()[0] == 0
         assert connection.execute("SELECT COUNT(*) FROM repair_sessions").fetchone()[0] == 0
+
+
+def test_approval_history_scoping_command_result_and_deletion(tmp_path):
+    """审批和命令结果按调用关联；跨工作区不可读，三种删除路径清理关联。"""
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    workspace = str(tmp_path / "project")
+    for run_id, thread_id in (("one", "first"), ("two", "second"), ("three", "third")):
+        store.start_run(run_id=run_id, thread_id=thread_id, task_name="操作", trigger="api",
+                        instruction="操作", workspace=workspace)
+        store.record_approval(run_id, "call", "run_command", "workspace_command", "approved", 1.0)
+    store.record_approved_tool_result("one", "call", status="running")
+    command_id = store.start_command_execution(
+        run_id="one", call_id="call", category="python_test", argv='["python3"]',
+        cwd=".", timeout_seconds=30, workspace=workspace,
+    )
+    store.finish_command_execution(command_id, status="failed", exit_code=1, output_summary="failed")
+    store.record_approved_tool_result("one", "call", status="failed", duration_ms=25)
+    record = RuntimeStore(store.path).get_run_approvals("one", workspace=workspace)[0]
+    assert record["outcome"] == "approved"
+    assert record["execution_status"] == "failed"
+    assert record["command_status"] == "failed"
+    assert record["exit_code"] == 1
+    assert record["execution_duration_ms"] == 25
+    assert "argv" not in record
+    assert store.get_run_approvals("one", workspace=str(tmp_path / "other")) is None
+    with pytest.raises(sqlite3.IntegrityError):
+        store.record_approval("one", "call", "run_command", "workspace_command", "rejected", 2.0)
+    for run_id in ("one", "two", "three"):
+        store.finish_run(run_id, status="succeeded")
+    assert store.delete_run("one", workspace=workspace)
+    assert store.get_run_approvals("one", workspace=workspace) is None
+    assert store.delete_runs_for_thread("second") == 1
+    assert store.clear_runs(workspace=workspace) == 1
+    with store._connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM approval_decisions").fetchone()[0] == 0
 
 
 # ============================================================

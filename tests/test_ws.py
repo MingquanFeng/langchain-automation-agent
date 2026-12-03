@@ -477,6 +477,13 @@ def test_write_tool_waits_for_matching_approval(client, monkeypatch):
             events = _drain_until(ws, {"run.end", "run.cancelled"})
         assert target.read_text() == "approved"
         assert any(event["type"] == "tool.start" and event["call_id"] == "write-1" for event in events)
+        approvals = client.get(f"/runs/{approval['run_id']}/approvals").json()
+        assert len(approvals) == 1
+        assert approvals[0]["call_id"] == "write-1"
+        assert approvals[0]["outcome"] == "approved"
+        assert approvals[0]["execution_status"] == "succeeded"
+        assert approvals[0]["backup_ids"] == []
+        assert "args" not in approvals[0]
     finally:
         target.unlink(missing_ok=True)
 
@@ -508,6 +515,10 @@ def test_edit_approval_exposes_diff_then_writes_and_backs_up(client, monkeypatch
     assert events[-1]["type"] == "run.end"
     assert target.read_text(encoding="utf-8") == "mode=new\n"
     assert len(list(backups.glob("*.json"))) == 1
+    approvals = client.get(f"/runs/{approval['run_id']}/approvals").json()
+    assert approvals[0]["outcome"] == "approved"
+    assert approvals[0]["execution_status"] == "succeeded"
+    assert approvals[0]["backup_ids"] == [next(backups.glob("*.json")).stem]
 
 
 def test_only_the_run_owner_can_approve_a_tool_call(client, monkeypatch):
@@ -569,6 +580,9 @@ def test_rejecting_approval_prevents_write_and_repeated_response(client, monkeyp
         assert not any(event["type"] == "tool.start" for event in events)
         assert any(event["type"] == "tool.error" for event in events)
         assert any(event["type"] == "run.error" and event["recoverable"] for event in events)
+        approvals = client.get(f"/runs/{approval['run_id']}/approvals").json()
+        assert approvals[0]["outcome"] == "rejected"
+        assert approvals[0]["execution_status"] is None
     finally:
         target.unlink(missing_ok=True)
 
@@ -587,6 +601,9 @@ def test_cancel_during_approval_prevents_write(client, monkeypatch):
         assert any(event["type"] == "run.progress" for event in events)
         assert not target.exists()
         assert not any(event["type"] == "tool.start" for event in events)
+        approvals = client.get(f"/runs/{approval['run_id']}/approvals").json()
+        assert approvals[0]["outcome"] == "cancelled"
+        assert approvals[0]["execution_status"] is None
     finally:
         target.unlink(missing_ok=True)
 

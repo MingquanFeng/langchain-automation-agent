@@ -237,6 +237,24 @@ class RuntimeStore:
                     "CREATE INDEX IF NOT EXISTS idx_command_executions_run_id "
                     "ON command_executions(run_id, id)"
                 )
+                # 审批只保存决定和最小执行状态，不落完整参数或文件正文。
+                # 旧库增量建表；历史审批不回填为猜测的允许或拒绝。
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS approval_decisions (
+                        run_id TEXT NOT NULL,
+                        call_id TEXT NOT NULL,
+                        tool_name TEXT NOT NULL,
+                        risk_level TEXT NOT NULL,
+                        outcome TEXT NOT NULL,
+                        decided_at REAL NOT NULL,
+                        execution_status TEXT,
+                        execution_duration_ms INTEGER,
+                        backup_ids TEXT NOT NULL DEFAULT '[]',
+                        PRIMARY KEY (run_id, call_id)
+                    )
+                    """
+                )
                 command_columns = {
                     row["name"] for row in connection.execute("PRAGMA table_info(command_executions)")
                 }
@@ -511,6 +529,71 @@ class RuntimeStore:
                 ),
             )
             return cursor.rowcount > 0
+
+    def record_approval(
+        self, run_id: str, call_id: str, tool_name: str, risk_level: str,
+        outcome: str, decided_at: float,
+    ) -> None:
+        """在放行工具前保存一次审批决定；重复 call_id 不能覆盖旧决定。"""
+        if outcome not in {"approved", "rejected", "timed_out", "cancelled", "failed"}:
+            raise ValueError("审批结果无效")
+        self.initialize()
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT INTO approval_decisions "
+                "(run_id, call_id, tool_name, risk_level, outcome, decided_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (run_id, call_id, tool_name, risk_level, outcome, decided_at),
+            )
+
+    def record_approved_tool_result(
+        self, run_id: str, call_id: str, *, status: str,
+        duration_ms: int | None = None, backup_ids: list[str] | None = None,
+    ) -> None:
+        """只更新已批准调用的执行结果；没有审批记录时不推断授权。"""
+        if status not in {"running", "succeeded", "failed"}:
+            raise ValueError("工具执行状态无效")
+        self.initialize()
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE approval_decisions SET execution_status = ?, "
+                "execution_duration_ms = COALESCE(?, execution_duration_ms), "
+                "backup_ids = CASE WHEN ? IS NULL THEN backup_ids ELSE ? END "
+                "WHERE run_id = ? AND call_id = ? AND outcome = 'approved'",
+                (
+                    status, duration_ms,
+                    None if backup_ids is None else 1,
+                    json.dumps(backup_ids, ensure_ascii=False) if backup_ids is not None else None,
+                    run_id, call_id,
+                ),
+            )
+
+    def get_run_approvals(self, run_id: str, *, workspace: str | None = None) -> list[dict] | None:
+        """读取一次运行的审批、执行状态及同 call_id 的命令结果。"""
+        self.initialize()
+        scope, params = self._run_scope(workspace)
+        with self._connect() as connection:
+            owner = connection.execute(
+                f"SELECT 1 FROM agent_runs WHERE run_id = ? AND {scope}",
+                (run_id, *params),
+            ).fetchone()
+            if owner is None:
+                return None
+            rows = connection.execute(
+                "SELECT a.call_id, a.tool_name, a.risk_level, a.outcome, a.decided_at, "
+                "a.execution_status, a.execution_duration_ms, a.backup_ids, "
+                "c.category AS command_category, c.status AS command_status, c.exit_code "
+                "FROM approval_decisions a LEFT JOIN command_executions c "
+                "ON c.run_id = a.run_id AND c.call_id = a.call_id "
+                "WHERE a.run_id = ? ORDER BY a.decided_at, a.rowid",
+                (run_id,),
+            ).fetchall()
+        results = []
+        for row in rows:
+            item = dict(row)
+            item["backup_ids"] = self._safe_json_string_list(item["backup_ids"])
+            results.append(item)
+        return results
 
     def start_command_execution(
         self,
@@ -848,6 +931,11 @@ class RuntimeStore:
                 "WHERE status = 'running'", (now,),
             )
             connection.execute(
+                "UPDATE approval_decisions SET execution_status = 'interrupted' "
+                "WHERE execution_status = 'running' AND run_id IN "
+                "(SELECT run_id FROM agent_runs WHERE status = 'running')"
+            )
+            connection.execute(
                 "UPDATE repair_sessions SET status = 'interrupted', finished_at = ? "
                 "WHERE status = 'running' AND repair_run_id IN "
                 "(SELECT run_id FROM agent_runs WHERE status = 'running')", (now,),
@@ -1023,6 +1111,7 @@ class RuntimeStore:
                 "DELETE FROM command_executions WHERE run_id = ? OR repair_source_run_id = ?",
                 (run_id, run_id),
             )
+            connection.execute("DELETE FROM approval_decisions WHERE run_id = ?", (run_id,))
             connection.execute(
                 "DELETE FROM repair_sessions WHERE repair_run_id = ? OR source_run_id = ?",
                 (run_id, run_id),
@@ -1086,6 +1175,9 @@ class RuntimeStore:
                     (*run_ids, *run_ids),
                 )
                 connection.execute(
+                    f"DELETE FROM approval_decisions WHERE run_id IN ({placeholders})", run_ids,
+                )
+                connection.execute(
                     f"DELETE FROM repair_sessions WHERE repair_run_id IN ({placeholders}) OR source_run_id IN ({placeholders})",
                     (*run_ids, *run_ids),
                 )
@@ -1116,6 +1208,9 @@ class RuntimeStore:
                 connection.execute(
                     f"DELETE FROM command_executions WHERE run_id IN ({placeholders}) OR repair_source_run_id IN ({placeholders})",
                     (*run_ids, *run_ids),
+                )
+                connection.execute(
+                    f"DELETE FROM approval_decisions WHERE run_id IN ({placeholders})", run_ids,
                 )
                 connection.execute(
                     f"DELETE FROM repair_sessions WHERE repair_run_id IN ({placeholders}) OR source_run_id IN ({placeholders})",

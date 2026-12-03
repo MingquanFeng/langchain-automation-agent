@@ -22,7 +22,7 @@
 | WS | `/ws` | 任务启动、取消、逐次审批及实时事件 |
 | GET | `/threads`、`/threads/messages` | 会话列表与检查点消息 |
 | DELETE | `/threads` | 删除会话及关联运行记录 |
-| GET | `/runs`、`/runs/{run_id}/checks` | 运行历史与开发检查记录 |
+| GET | `/runs`、`/runs/{run_id}/checks`、`/runs/{run_id}/approvals` | 运行历史、开发检查与审批执行记录 |
 | GET | `/metrics` | 按工作目录、会话和 UTC Unix 时间区间汇总已结束运行的用量与耗时 |
 | DELETE | `/runs/{run_id}`、`/runs` | 删除或清空运行历史 |
 | POST | `/repair/recover` | 核对并恢复中断的多文件修复组 |
@@ -31,7 +31,7 @@
 | GET | `/tasks`、`/jobs` | 独立服务的定时任务与调度状态 |
 | POST、DELETE | `/tasks`、`/tasks/{name}` | 独立服务的定时任务增删；桌面托管服务禁用 |
 
-计划中的任务暂停与继续、工具和模型查询、Skills、MCP、用量统计等接口，待对应功能实现时按当前 HTTP 和 `/ws` 边界增加；此处不预先指定不存在的路径。
+`/runs/{run_id}/approvals` 按当前工作区隔离，返回审批结果、工具执行状态、同一调用的命令状态及适用时的备份 ID；不返回完整工具参数或文件正文。旧运行没有审批记录时返回空列表。计划中的任务暂停与继续、工具和模型查询等接口，待对应功能实现时按当前 HTTP 和 `/ws` 边界增加。
 
 ### 19.3 本地通信安全
 

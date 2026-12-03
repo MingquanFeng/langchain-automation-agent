@@ -54,6 +54,29 @@ def test_reject_and_duplicate_response_do_not_approve_request():
     assert broker.outcomes["call-1"] == "rejected"
 
 
+def test_approval_persistence_failure_never_returns_permission():
+    """批准决定无法落库时，审批调用抛错，工具闸门不能收到 True。"""
+    emitted = queue.Queue()
+    broker = ApprovalBroker(
+        run_id="run-test", emit=emitted.put, cancel_event=threading.Event(),
+        on_outcome=lambda *_: (_ for _ in ()).throw(OSError("database unavailable")),
+    )
+    result = {}
+
+    def request():
+        try:
+            result["approved"] = broker.request("write_file", "call", {"path": "file"})
+        except OSError as exc:
+            result["error"] = str(exc)
+
+    thread = threading.Thread(target=request)
+    thread.start()
+    emitted.get(timeout=1)
+    assert broker.respond("call", True)
+    thread.join(timeout=1)
+    assert result == {"error": "database unavailable"}
+
+
 def test_expired_request_is_cleaned_and_late_response_is_rejected():
     """超时按拒绝处理，过期 call_id 不能再被应答放行。"""
     broker, _, emitted = _broker(timeout=0.01)
