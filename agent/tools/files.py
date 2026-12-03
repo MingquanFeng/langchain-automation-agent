@@ -30,6 +30,8 @@ from datetime import datetime
 
 # dataclass：保存一次目录扫描中被过滤和被截断的统计信息。
 from dataclasses import dataclass, field
+import csv
+import io
 
 # json：标准库，处理 JSON 序列化与反序列化。
 import json
@@ -82,6 +84,13 @@ def workspace_root() -> Path:
 # 200KB 大约是几万字，足够读完一份报告或一段代码；
 # 再大的文件应该用 offset / limit 分段读。
 MAX_READ_BYTES = 200_000
+
+# CSV 解析要先读取整个文件，才能准确给出总行数和列宽错误。
+# 沿用普通文本读取的 200KB 输入上限，再限制单次输出，避免表格灌满模型上下文。
+MAX_CSV_ROWS = 20
+MAX_CSV_COLUMNS = 30
+MAX_CSV_CELL_CHARS = 200
+MAX_CSV_OUTPUT_CHARS = 12_000
 
 # DEFAULT_READ_LINES：read_file 不指定 limit 时返回多少行。
 #
@@ -897,6 +906,95 @@ def read_json(path: str) -> str:
     return json.dumps(parsed, ensure_ascii=False, indent=2)
 
 
+@tool(parse_docstring=True)
+def read_csv(path: str, offset: int = 0, limit: int = MAX_CSV_ROWS) -> str:
+    """读取 UTF-8 CSV 的表头、总数据行数和指定范围的数据行，不执行单元格内容。
+
+    Args:
+        path: 工作目录内的 .csv 文件路径。
+        offset: 从第几条数据行开始，从 0 计数；不包含表头。
+        limit: 本次最多读取 20 条数据行。继续读取时增加 offset。
+
+    Returns:
+        JSON 文本，包含 columns、total_rows、offset、rows 和 has_more。
+        文件过大、编码或列数不合规、路径越界时返回错误说明。
+    """
+    if offset < 0 or not 1 <= limit <= MAX_CSV_ROWS:
+        return f"offset 须不小于 0，limit 须为 1-{MAX_CSV_ROWS}。"
+    target, err = _resolve_safe(path)
+    if target is None:
+        return err
+    if _is_sensitive_path(path, target):
+        return "出于安全原因，不能读取敏感配置或密钥文件。"
+    if not target.is_file():
+        return f"CSV 文件不存在或不是普通文件：{path}"
+    if target.suffix.lower() != ".csv":
+        return "read_csv 只读取 .csv 文件。"
+
+    # 只读上限 + 1 字节；文件在检查后增长也不会使本次读取无限扩大。
+    try:
+        with target.open("rb") as handle:
+            raw = handle.read(MAX_READ_BYTES + 1)
+    except OSError:
+        return f"无法读取 CSV 文件：{path}"
+    if len(raw) > MAX_READ_BYTES:
+        return f"CSV 超过 {MAX_READ_BYTES} 字节，需先拆分后再读取。"
+    try:
+        source = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return "CSV 不是 UTF-8 文本，请先转换编码。"
+
+    reader = csv.reader(io.StringIO(source, newline=""), strict=True)
+    try:
+        columns = next(reader, [])
+        if not columns:
+            return "CSV 为空或没有表头。"
+        if len(columns) > MAX_CSV_COLUMNS:
+            return f"CSV 有 {len(columns)} 列，超过 {MAX_CSV_COLUMNS} 列上限。"
+        rows: list[list[str]] = []
+        total_rows = 0
+        truncated_cells = 0
+        row_truncations: list[int] = []
+        for row in reader:
+            if len(row) != len(columns):
+                return f"CSV 第 {reader.line_num} 行有 {len(row)} 列，表头有 {len(columns)} 列；请检查格式。"
+            if total_rows >= offset and len(rows) < limit:
+                preview = []
+                row_truncated = 0
+                for value in row:
+                    if len(value) > MAX_CSV_CELL_CHARS:
+                        row_truncated += 1
+                    preview.append(value[:MAX_CSV_CELL_CHARS])
+                rows.append(preview)
+                row_truncations.append(row_truncated)
+                truncated_cells += row_truncated
+            total_rows += 1
+    except csv.Error as exc:
+        return f"CSV 格式错误（第 {reader.line_num} 行）：{exc}。"
+
+    # JSON 保留引号和换行的真实单元格边界；不把 CSV 公式当代码运行。
+    payload = {
+        "columns": [value[:MAX_CSV_CELL_CHARS] for value in columns],
+        "total_rows": total_rows,
+        "offset": offset,
+        "rows": rows,
+        "has_more": offset + len(rows) < total_rows,
+        "truncated_cells": truncated_cells,
+        "truncated_columns": sum(len(value) > MAX_CSV_CELL_CHARS for value in columns),
+        "output_truncated": False,
+    }
+    result = json.dumps(payload, ensure_ascii=False)
+    while len(result) > MAX_CSV_OUTPUT_CHARS and rows:
+        rows.pop()
+        payload["truncated_cells"] -= row_truncations.pop()
+        payload["has_more"] = True
+        payload["output_truncated"] = True
+        result = json.dumps(payload, ensure_ascii=False)
+    if len(result) > MAX_CSV_OUTPUT_CHARS:
+        return "CSV 表头过长，无法在单次输出上限内展示。"
+    return result
+
+
 # ============================================================
 # 4. 工具清单
 # ============================================================
@@ -915,6 +1013,7 @@ FILE_TOOLS = [
     list_files,
     read_file,
     read_json,
+    read_csv,
     write_file,
     append_file,
     save_json,

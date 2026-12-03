@@ -29,7 +29,7 @@ def test_automatic_retry_is_limited_to_registered_read_only_tools():
     "tool_name",
     [
         "directory_tree", "search_files", "search_text", "list_files", "read_file",
-        "read_json", "list_file_backups", "list_memories",
+        "read_json", "read_csv", "list_file_backups", "list_memories",
     ],
 )
 def test_read_only_tools_are_allowed_without_write_permission(tool_name):

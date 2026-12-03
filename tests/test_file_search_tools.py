@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 from pathlib import Path
 from threading import Barrier
 
@@ -179,3 +180,67 @@ def test_concurrent_workspace_contexts_keep_file_reads_and_writes_isolated(tmp_p
     assert "已写入 out/result.txt" in results[1][1]
     assert f"绝对路径：{projects[0] / 'out/result.txt'}" in results[0][1]
     assert f"绝对路径：{projects[1] / 'out/result.txt'}" in results[1][1]
+
+
+def test_read_csv_parses_quoted_cells_and_paginates_without_executing_formulas(workspace):
+    """CSV 解析保留单元格边界、BOM 和分页；公式只作为文本返回。"""
+    (workspace / "sales.csv").write_text(
+        '\ufeffname,amount,note\n甲,12,"含,逗号"\n乙,8,"跨\n行"\n丙,3,=1+1\n',
+        encoding="utf-8",
+    )
+    first = json.loads(files_mod.read_csv.invoke({"path": "sales.csv", "limit": 2}))
+    assert first["columns"] == ["name", "amount", "note"]
+    assert first["total_rows"] == 3
+    assert first["rows"] == [["甲", "12", "含,逗号"], ["乙", "8", "跨\n行"]]
+    assert first["has_more"] is True
+    last = json.loads(files_mod.read_csv.invoke({"path": "sales.csv", "offset": 2}))
+    assert last["rows"] == [["丙", "3", "=1+1"]]
+    assert last["has_more"] is False
+
+
+def test_read_csv_keeps_workspace_and_secret_boundaries(workspace):
+    """CSV 工具复用文件沙箱，不读取密钥路径或越界软链接。"""
+    (workspace / ".env.csv").write_text("token,value\nsecret,1\n", encoding="utf-8")
+    outside = workspace.parent / f"{workspace.name}-outside.csv"
+    outside.write_text("name,value\noutside,1\n", encoding="utf-8")
+    (workspace / "escape.csv").symlink_to(outside)
+    try:
+        assert "安全原因" in files_mod.read_csv.invoke({"path": ".env.csv"})
+        assert "允许范围" in files_mod.read_csv.invoke({"path": "escape.csv"})
+        assert "允许范围" in files_mod.read_csv.invoke({"path": str(outside)})
+    finally:
+        outside.unlink(missing_ok=True)
+
+
+def test_read_csv_rejects_bad_shape_encoding_and_oversize(workspace):
+    """错误 CSV 不返回貌似完整的数据，输入上限不读完整大文件。"""
+    (workspace / "wide.csv").write_text(
+        ",".join(f"c{i}" for i in range(files_mod.MAX_CSV_COLUMNS + 1)) + "\n",
+        encoding="utf-8",
+    )
+    (workspace / "uneven.csv").write_text("a,b\n1\n", encoding="utf-8")
+    (workspace / "bad.csv").write_bytes(b"a,b\n\xff,1\n")
+    (workspace / "large.csv").write_bytes(b"a\n" + b"x" * files_mod.MAX_READ_BYTES)
+    (workspace / "empty.csv").write_bytes(b"")
+
+    assert "超过 30 列" in files_mod.read_csv.invoke({"path": "wide.csv"})
+    assert "表头有 2 列" in files_mod.read_csv.invoke({"path": "uneven.csv"})
+    assert "不是 UTF-8" in files_mod.read_csv.invoke({"path": "bad.csv"})
+    assert "超过 200000 字节" in files_mod.read_csv.invoke({"path": "large.csv"})
+    assert "没有表头" in files_mod.read_csv.invoke({"path": "empty.csv"})
+    assert "1-20" in files_mod.read_csv.invoke({"path": "empty.csv", "limit": 21})
+    assert "不小于 0" in files_mod.read_csv.invoke({"path": "empty.csv", "offset": -1})
+
+
+def test_read_csv_caps_output_and_reports_truncated_cells(workspace):
+    """大量宽单元格也不能绕过模型输出上限。"""
+    header = ",".join(f"c{i}" for i in range(files_mod.MAX_CSV_COLUMNS))
+    row = ",".join("x" * (files_mod.MAX_CSV_CELL_CHARS + 1) for _ in range(files_mod.MAX_CSV_COLUMNS))
+    (workspace / "dense.csv").write_text(header + "\n" + "\n".join([row] * 20), encoding="utf-8")
+    output = files_mod.read_csv.invoke({"path": "dense.csv"})
+    data = json.loads(output)
+    assert len(output) <= files_mod.MAX_CSV_OUTPUT_CHARS
+    assert 0 < len(data["rows"]) < 20
+    assert data["truncated_cells"] == len(data["rows"]) * files_mod.MAX_CSV_COLUMNS
+    assert data["has_more"] is True
+    assert data["output_truncated"] is True

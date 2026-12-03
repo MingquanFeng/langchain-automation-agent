@@ -52,6 +52,7 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     "search_text": "read_only",
     "read_file": "read_only",
     "read_json": "read_only",
+    "read_csv": "read_only",
     "list_file_backups": "read_only",
     "list_memories": "read_only",
 

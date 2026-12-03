@@ -243,6 +243,35 @@ def test_write_tool_actually_runs(tmp_path, monkeypatch):
     assert "今日要点三条" in (tmp_path / "out" / "report.md").read_text(encoding="utf-8")
 
 
+def test_read_csv_runs_in_read_only_agent_without_approval(tmp_path):
+    """模型经正式工具清单读取当前工作区 CSV，无副作用审批。"""
+    import json
+
+    (tmp_path / "sales.csv").write_text("item,amount\n甲,12\n乙,8\n", encoding="utf-8")
+    approvals = []
+    agent = build_agent(
+        model=make_model(
+            tool_call("read_csv", {"path": "sales.csv"}, "csv-read"),
+            AIMessage(content="两条记录。"),
+        ),
+        checkpointer=InMemorySaver(),
+    )
+    result = agent.invoke(
+        {"messages": [HumanMessage(content="分析当前目录的 sales.csv")]},
+        {"configurable": {"thread_id": "csv-read-only"}},
+        context=AgentContext(
+            task_name="csv_analysis", workspace=str(tmp_path), allow_write=False,
+            approval_handler=lambda *args: approvals.append(args) or False,
+        ),
+    )
+    tool_result = next(message for message in result["messages"]
+                       if isinstance(message, ToolMessage) and message.tool_call_id == "csv-read")
+    parsed = json.loads(tool_result.content)
+    assert parsed["columns"] == ["item", "amount"]
+    assert parsed["rows"] == [["甲", "12"], ["乙", "8"]]
+    assert approvals == []
+
+
 @pytest.mark.parametrize("approved", [True, False], ids=["approved", "rejected"])
 def test_markdown_report_flow_respects_single_write_approval(tmp_path, approved):
     """用固定文档走完整文件链；拒绝审批时不能留下报告或改动原件。"""
