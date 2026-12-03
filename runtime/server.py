@@ -800,9 +800,7 @@ def create_task(req: ScheduledTaskRequest, request: Request) -> dict:
         created：任务名。
         cron：注册进去的 cron 表达式。
 
-    任务会先持久化，再重建调度器使其立即生效。
-    start_scheduler() 内部会先停掉旧调度器再重建，
-    所以这里直接调用是安全的。
+    任务会先持久化；仅当独立服务启用调度时，才同步已运行调度器。
 
     """
     if getattr(request.app.state, "desktop_access", None) is not None:
@@ -820,8 +818,8 @@ def create_task(req: ScheduledTaskRequest, request: Request) -> dict:
     )
     add_task(task)
 
-    # 重建调度器，让新任务立刻生效。
-    start_scheduler()
+    if RUNTIME.scheduler_enabled:
+        start_scheduler()
     return {"created": task.name, "cron": task.cron}
 
 
@@ -834,14 +832,13 @@ def delete_task(name: str, request: Request) -> dict:
         removed：被删的任务名。
         ok：是否真的删掉了（任务本来就不存在时为 False）。
 
-    注意：
-    同样需要重启调度器才生效，
-    这里已经顺手调了 start_scheduler()。
+    注意：启用调度时原位移除 job；正在运行的任务不会被撤销。
     """
     if getattr(request.app.state, "desktop_access", None) is not None:
         raise HTTPException(status_code=403, detail="桌面托管服务未启用定时任务管理")
     removed = remove_task(name)
-    start_scheduler()
+    if RUNTIME.scheduler_enabled:
+        start_scheduler()
     return {"removed": name, "ok": removed}
 
 

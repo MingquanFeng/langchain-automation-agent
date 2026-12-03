@@ -95,7 +95,7 @@ def _execute(task: ScheduledTask) -> None:
 # ============================================================
 
 def start_scheduler(tasks: list[ScheduledTask] | None = None) -> BackgroundScheduler:
-    """启动调度器并注册全部任务。重复调用会先停掉旧的。
+    """启动调度器并同步任务；重复调用复用已有实例。
 
     参数：
         tasks：
@@ -106,10 +106,9 @@ def start_scheduler(tasks: list[ScheduledTask] | None = None) -> BackgroundSched
         启动后的 BackgroundScheduler 实例。
 
     注意：
-    重复调用不会叠加注册，
-    因为每次都先 shutdown 掉旧的实例再新建一个。
-    所以 POST /tasks、DELETE /tasks/{name} 之后
-    可以直接重新 start_scheduler() 来让改动生效。
+    POST /tasks、DELETE /tasks/{name} 后原位更新 job，
+    不关闭正在执行任务所属的调度器。运行中的任务仍会执行完，
+    同一会话另有任务时由 THREAD_RUNS 拒绝并发写入。
 
     注意：
     CronTrigger.from_crontab() 用的是标准 5 段 cron
@@ -117,25 +116,24 @@ def start_scheduler(tasks: list[ScheduledTask] | None = None) -> BackgroundSched
     """
     global _scheduler
 
-    # 已有一个就先停掉，避免同一个任务被注册两遍。
-    if _scheduler is not None:
-        _scheduler.shutdown(wait=False)
-
     # 时区来自 RUNTIME.timezone（环境变量 SCHEDULER_TIMEZONE）。
     #
     # 这里必须显式指定，
     # 否则 APScheduler 会用机器本地时区，
     # 服务器时区一变，cron 的触发时刻就跟着漂。
-    scheduler = BackgroundScheduler(timezone=RUNTIME.timezone)
+    scheduler = _scheduler or BackgroundScheduler(timezone=RUNTIME.timezone)
+    created = _scheduler is None
+
+    # 删除已经停用或从注册表移除的 job；正在执行的调用不会因此被撤销。
+    active_tasks = [task for task in (tasks if tasks is not None else all_tasks()) if task.enabled]
+    active_names = {task.name for task in active_tasks}
+    for job in scheduler.get_jobs():
+        if job.id not in active_names:
+            scheduler.remove_job(job.id)
 
     # tasks 为 None 时取默认任务表，
     # 否则用调用方传进来的列表。
-    for task in tasks if tasks is not None else all_tasks():
-
-        # enabled=False 的任务跳过，不注册。
-        # 这样可以保留任务定义但临时停掉它。
-        if not task.enabled:
-            continue
+    for task in active_tasks:
 
         scheduler.add_job(
             # 所有任务共用 _execute 这一个执行函数，
@@ -151,12 +149,9 @@ def start_scheduler(tasks: list[ScheduledTask] | None = None) -> BackgroundSched
             # 避免重复注册同一个任务。
             replace_existing=True,
 
-            # 错过触发时间后，1 小时内仍然补跑一次。
-            #
-            # 服务停机重启、机器休眠之后，
-            # APScheduler 不会把错过的任务补齐，
-            # 这个参数让「错过一点」的任务还有机会执行。
-            misfire_grace_time=3600,
+            # 只容忍正常调度抖动。休眠后超过 30 秒的旧触发跳过，
+            # 不在用户离开时补执行；进程退出期间的触发本来也不会保留。
+            misfire_grace_time=30,
 
             # 同一个任务同时最多跑一个实例。
             #
@@ -170,12 +165,13 @@ def start_scheduler(tasks: list[ScheduledTask] | None = None) -> BackgroundSched
         )
         logger.info("已注册定时任务：%s (%s)", task.name, task.cron)
 
-    # start() 之后调度器才真正在后台线程里跑。
-    scheduler.start()
+    # 首次创建才启动；更新已运行调度器时保留原有 executor 和在途任务。
+    if created:
+        scheduler.start()
 
     # 保存实例，供 stop_scheduler() 和 list_jobs() 使用。
     _scheduler = scheduler
-    logger.info("调度器已启动，时区 %s", RUNTIME.timezone)
+    logger.info("调度器已同步，时区 %s", RUNTIME.timezone)
     return scheduler
 
 
@@ -189,8 +185,8 @@ def stop_scheduler() -> None:
 
     注意：
     shutdown(wait=False) 表示不等待正在跑的任务结束。
-    服务关闭时这样调用可以尽快退出，
-    代价是正在执行的那个任务会被中途掐断。
+    进程仍在时运行线程可能继续；进程退出会终止它，
+    历史中的未完成运行在下次启动时标记为 interrupted。
     """
     global _scheduler
     if _scheduler is not None:

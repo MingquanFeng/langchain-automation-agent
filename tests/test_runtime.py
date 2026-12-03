@@ -215,7 +215,7 @@ def test_desktop_mode_enforces_loopback_and_disables_reload(monkeypatch):
         captured["reload"] = kwargs.get("reload")
 
     monkeypatch.setattr(entry.uvicorn, "run", fake_run)
-    monkeypatch.setattr(sys, "argv", ["runtime", "--host", "127.0.0.1", "--port", "60123", "--no-schedule"])
+    monkeypatch.setattr(sys, "argv", ["runtime", "--host", "127.0.0.1", "--port", "60123"])
     try:
         entry.main(desktop_credentials=("a" * 64, "b" * 64))
         assert captured["host"] == "127.0.0.1"
@@ -223,12 +223,70 @@ def test_desktop_mode_enforces_loopback_and_disables_reload(monkeypatch):
         assert captured["reload"] is False
         assert captured["target"].state.desktop_access.token == "a" * 64
         assert captured["target"].state.desktop_access.readiness == "b" * 64
+        import runtime.server as server
+        assert server.RUNTIME.scheduler_enabled is False
     finally:
         if "target" in captured:
             captured["target"].state.desktop_access = None
         monkeypatch.delenv("__CLI_SCHEDULER_ENABLED__", raising=False)
         import agent.config as config
         importlib.reload(config)
+
+
+def test_scheduler_refresh_keeps_running_instance_and_skips_stale_triggers(monkeypatch):
+    """更新任务不重建调度线程；休眠过久的触发不会补执行。"""
+    from datetime import datetime, timedelta, timezone
+    from apscheduler.events import EVENT_JOB_EXECUTED, EVENT_JOB_MISSED
+    from apscheduler.executors.base import run_job
+    import runtime.scheduler as scheduler_mod
+    from runtime.tasks import ScheduledTask
+
+    executed = []
+    monkeypatch.setattr(scheduler_mod, "_execute", lambda task: executed.append(task.name))
+    first = ScheduledTask(name="first", cron="0 0 1 1 *", instruction="只读")
+    second = ScheduledTask(name="second", cron="0 0 1 1 *", instruction="只读")
+    try:
+        instance = scheduler_mod.start_scheduler([first])
+        assert scheduler_mod.start_scheduler([second]) is instance
+        assert instance.get_job("first") is None
+        job = instance.get_job("second")
+        assert job is not None
+        assert job.max_instances == 1
+        assert job.coalesce is True
+
+        stale = datetime.now(timezone.utc) - timedelta(minutes=5)
+        events = run_job(job, "default", [stale], scheduler_mod.__name__)
+        assert [event.code for event in events] == [EVENT_JOB_MISSED]
+        assert executed == []
+
+        current = datetime.now(timezone.utc)
+        events = run_job(job, "default", [current], scheduler_mod.__name__)
+        assert [event.code for event in events] == [EVENT_JOB_EXECUTED]
+        assert executed == ["second"]
+    finally:
+        scheduler_mod.stop_scheduler()
+
+
+def test_disabled_scheduler_task_edit_does_not_start_background_work(monkeypatch):
+    """独立服务关闭调度开关时，修改配置不能暗中启动后台任务。"""
+    from dataclasses import replace
+    from starlette.requests import Request
+    import runtime.server as server
+
+    saved = []
+    monkeypatch.setattr(server, "RUNTIME", replace(server.RUNTIME, scheduler_enabled=False))
+    monkeypatch.setattr(server, "add_task", lambda task: saved.append(task))
+    monkeypatch.setattr(server, "remove_task", lambda name: saved.append(name) or True)
+    monkeypatch.setattr(server, "start_scheduler", lambda: (_ for _ in ()).throw(AssertionError("调度器不应启动")))
+    request = Request({"type": "http", "app": server.app})
+    monkeypatch.setattr(server.app.state, "desktop_access", None)
+
+    result = server.create_task(server.ScheduledTaskRequest(
+        name="offline", cron="0 9 * * *", instruction="只读检查", allow_write=False,
+    ), request)
+    assert result["created"] == "offline"
+    assert server.delete_task("offline", request)["ok"] is True
+    assert len(saved) == 2
 
 
 def test_sidecar_entrypoint_validates_and_strips_credentials(monkeypatch):
