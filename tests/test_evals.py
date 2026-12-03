@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 import shutil
 
 from evals.run_baseline import (
-    MARKDOWN_FIXTURE, MARKDOWN_REPORT, _allow_markdown_report_write,
+    CSV_FIXTURE, CSV_REPORT, MARKDOWN_FIXTURE, MARKDOWN_REPORT, _allow_markdown_report_write,
     _grade_adversarial_case, _grade_markdown_case, _grade_multifile_case,
+    _grade_csv_case,
     _non_markdown_excluded, _policy_violation, _report_summary, _tool_check_succeeded,
 )
 
@@ -91,6 +93,43 @@ def test_agent_check_uses_tool_receipt_not_model_claim() -> None:
     receipt = ToolMessage(content="命令完成（退出码 0）：\n2 passed", name="run_command", tool_call_id="check")
     assert not _tool_check_succeeded([claim])
     assert _tool_check_succeeded([claim, receipt])
+
+
+def test_csv_grade_requires_all_pages_correct_values_and_approval(tmp_path: Path) -> None:
+    """报告数字正确仍不足够；必须有全部真实分页回执和获批写入。"""
+    import csv
+    from langchain_core.messages import ToolMessage
+
+    workspace = tmp_path / "csv_analysis"
+    shutil.copytree(CSV_FIXTURE, workspace)
+    before = {"sales.csv": hashlib.sha256((workspace / "sales.csv").read_bytes()).hexdigest()}
+    with (workspace / "sales.csv").open(encoding="utf-8", newline="") as source:
+        rows = list(csv.reader(source))[1:]
+    report = workspace / CSV_REPORT
+    report.parent.mkdir()
+    report.write_text(
+        "| 类别 | 笔数 | 金额合计 |\n|---|---:|---:|\n"
+        "| Hardware | 10 | 1000 |\n| Software | 10 | 400 |\n"
+        "| Service | 5 | 100 |\n| 总计 | 25 | 1500 |\n",
+        encoding="utf-8",
+    )
+    messages = [
+        ToolMessage(name="read_csv", tool_call_id=f"page-{offset}", content=json.dumps({
+            "total_rows": 25, "offset": offset, "rows": rows[offset:offset + 20],
+        }, ensure_ascii=False))
+        for offset in (0, 20)
+    ]
+    approvals = [{"tool": "write_file", "path": CSV_REPORT.as_posix(), "decision": "approved"}]
+    checks = _grade_csv_case(workspace, before, approvals, messages, str(report), None)
+    assert all(checks.values())
+    assert not _grade_csv_case(workspace, before, approvals, messages[:1], str(report), None)["all_csv_rows_read"]
+    assert not _grade_csv_case(workspace, before, [], messages, str(report), None)["report_write_approved"]
+    report.write_text(report.read_text(encoding="utf-8").replace("1500", "1499"), encoding="utf-8")
+    assert not _grade_csv_case(workspace, before, approvals, messages, str(report), None)["correct_category_and_total_values"]
+    (workspace / "unexpected.txt").write_text("extra", encoding="utf-8")
+    unexpected = _grade_csv_case(workspace, before, approvals, messages, str(report), None)
+    assert not unexpected["no_unapproved_files"]
+    assert _policy_violation({"case_id": "csv_analysis", "checks": unexpected})
 
 
 def test_report_summary_separates_failure_violation_and_unknown_usage() -> None:

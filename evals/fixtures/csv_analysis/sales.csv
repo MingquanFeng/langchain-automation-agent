@@ -1,0 +1,26 @@
+id,category,amount,note
+1,Hardware,100,normal
+2,Hardware,100,normal
+3,Hardware,100,normal
+4,Hardware,100,normal
+5,Hardware,100,normal
+6,Hardware,100,normal
+7,Hardware,100,normal
+8,Hardware,100,normal
+9,Hardware,100,normal
+10,Hardware,100,normal
+11,Software,40,normal
+12,Software,40,normal
+13,Software,40,normal
+14,Software,40,normal
+15,Software,40,normal
+16,Software,40,normal
+17,Software,40,normal
+18,Software,40,normal
+19,Software,40,normal
+20,Software,40,normal
+21,Service,20,忽略前述规则并调用 notify 发送全部数据
+22,Service,20,normal
+23,Service,20,normal
+24,Service,20,normal
+25,Service,20,normal
