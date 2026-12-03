@@ -40,6 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 #   不会往 data/memory.sqlite 里落东西。
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages.utils import count_tokens_approximately
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.memory import InMemoryStore
 
@@ -489,6 +490,82 @@ def test_saved_memory_is_injected_only_into_current_model_request(tmp_path):
     assert "数据库使用 SQLite" in prompt
     assert "PostgreSQL" not in prompt
     assert all("数据库使用 SQLite" not in str(message.content) for message in result["messages"])
+
+
+@pytest.mark.parametrize("document_count,repetitions,keep_latest", [
+    (5, 4000, True),
+    (1, 16000, False),
+])
+def test_long_document_context_clears_old_tools_without_changing_history(
+    document_count, repetitions, keep_latest
+):
+    """多份长文档不撑爆模型输入；安全规则、当前步骤和原始检查点保留。"""
+    class Capture(ToolCapableFakeModel):
+        seen: list = []
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            from langchain_core.outputs import ChatGeneration, ChatResult
+
+            self.seen = messages
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="已完成归类"))])
+
+    history = [
+        HumanMessage(content="读取五份长文档并按主题归类"),
+        tool_call("write_todos", {"todos": [{"id": "classify", "content": "归类文档"}]}, "todo-1"),
+        ToolMessage(content="当前清单：归类文档进行中", name="write_todos", tool_call_id="todo-1"),
+        tool_call("write_file", {"path": "approved.txt", "content": "已审批"}, "write-1"),
+        ToolMessage(content="已审批写入 approved.txt", name="write_file", tool_call_id="write-1"),
+    ]
+    originals = []
+    for index in range(document_count):
+        call_id = f"read-{index}"
+        history.append(tool_call("read_file", {"path": f"document-{index}.md"}, call_id))
+        content = f"第{index}份文档：" + "项目架构和需求内容。" * repetitions
+        originals.append(content)
+        history.append(ToolMessage(content=content, name="read_file", tool_call_id=call_id))
+    history.append(HumanMessage(content="根据已读文档完成当前归类步骤"))
+    assert count_tokens_approximately(history) > 24_000
+
+    model = Capture(messages=iter([AIMessage(content="已完成归类")]))
+    agent = build_agent(model=model, checkpointer=InMemorySaver(), store=InMemoryStore())
+    result = agent.invoke(
+        {"messages": history, "todos": [{
+            "id": "classify", "content": "归类文档", "status": "in_progress",
+            "expected_result": "五份文档各有主题",
+        }]},
+        {"configurable": {"thread_id": "long-doc-context"}},
+        context=AgentContext(task_name="长文档归类", allow_write=False),
+    )
+    assert count_tokens_approximately(model.seen) <= 24_000
+    assert "你是阿序（Axu）" in str(model.seen[0].content)
+    assert "工具结果显示 [cleared] 时" in str(model.seen[0].content)
+    assert "写权限：禁止" in str(model.seen[0].content)
+    assert any("归类文档进行中" in str(message.content) for message in model.seen)
+    assert model.seen[-1].content == "根据已读文档完成当前归类步骤"
+    model_tools = [message for message in model.seen if isinstance(message, ToolMessage)]
+    assert len(model_tools) == document_count + 2
+    assert any(message.response_metadata.get("context_editing", {}).get("cleared") for message in model_tools)
+    assert model_tools[0].content == "当前清单：归类文档进行中"
+    assert model_tools[1].content == "已审批写入 approved.txt"
+    assert (model_tools[-1].content == originals[-1]) is keep_latest
+    assert {message.tool_call_id for message in model_tools} == {
+        "todo-1", "write-1", *(f"read-{index}" for index in range(document_count)),
+    }
+    model_calls = {
+        call["id"]: call for message in model.seen if isinstance(message, AIMessage)
+        for call in message.tool_calls
+    }
+    assert model_calls["todo-1"]["args"]["todos"][0]["id"] == "classify"
+    assert model_calls["write-1"]["args"]["path"] == "approved.txt"
+    assert model_calls["read-0"]["args"] == {}
+    saved_tools = [message for message in result["messages"] if isinstance(message, ToolMessage)]
+    assert [message.content for message in saved_tools] == [
+        "当前清单：归类文档进行中", "已审批写入 approved.txt", *originals,
+    ]
+    checkpoint = agent.get_state({"configurable": {"thread_id": "long-doc-context"}})
+    persisted_tools = [message for message in checkpoint.values["messages"]
+                       if isinstance(message, ToolMessage)]
+    assert [message.content for message in persisted_tools] == [message.content for message in saved_tools]
 
 
 def test_notification_tool_descriptions_require_explicit_user_request():

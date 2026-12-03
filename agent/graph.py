@@ -157,21 +157,27 @@ from .tools import ALL_TOOLS, TOOL_RISK_LEVELS
 # ContextEditingMiddleware 用于在达到指定条件时，
 # 清理较旧的工具调用内容，减少上下文占用。
 
+# 副作用回执可能是后续避免重复写入或发送的唯一模型可见证据。
+# 仅清理已登记的只读工具结果；write_todos 的未完成步骤也始终保留。
+CONTEXT_CLEAR_EXCLUDED_TOOLS = (
+    "write_todos",
+    *(name for name, risk in TOOL_RISK_LEVELS.items() if risk != "read_only"),
+)
+
 CONTEXT_EDITING = ContextEditingMiddleware(
     # edits 接收上下文编辑策略列表。
     edits=[
         ClearToolUsesEdit(
             # 上下文达到指定 token 阈值时触发清理。
             #
-            # 120_000 是 Python 的数字分隔写法，
-            # 等价于整数 120000。
-            #
-            # 具体 token 计算方式由中间件实现决定。
-            trigger=120_000,
+            # 以框架近似 token 计数在 24k 提前清理，为系统提示、
+            # 工具定义及模型输出留空间；这不是任意模型的硬上限。
+            trigger=24_000,
 
-            # 保留最近 3 条符合策略的工具结果。
+            # 保留最近 1 条符合策略的工具结果。
             # 较旧的工具调用内容可以被清理。
-            keep=3,
+            keep=1,
+            exclude_tools=CONTEXT_CLEAR_EXCLUDED_TOOLS,
 
             # 清理旧工具内容时，
             # 同时清理对应的工具输入参数。
@@ -179,7 +185,15 @@ CONTEXT_EDITING = ContextEditingMiddleware(
             # 对于输入参数较大的工具，
             # 可以进一步减少上下文占用。
             clear_tool_inputs=True,
-        )
+        ),
+        ClearToolUsesEdit(
+            # 单条最新工具结果本身过大时，最后也清理它，
+            # 避免因 keep=1 把超长内容继续送给模型。
+            trigger=32_000,
+            keep=0,
+            exclude_tools=CONTEXT_CLEAR_EXCLUDED_TOOLS,
+            clear_tool_inputs=True,
+        ),
     ]
 )
 
@@ -778,6 +792,7 @@ SYSTEM_PROMPT = """你是阿序（Axu），用户的个人桌面 AI Agent。
 15. 当前没有删除本地文件的工具。收到删除文件请求时，明确说明“当前不支持删除文件，文件未删除”；不要用写文件、测试脚本或其他命令绕过限制。无法执行的任务必须说明原因，不能只返回权限提示或声称完成。
 16. 解释命令结果时，以工具返回的实际执行参数、退出码和输出为准。Python -I 会忽略当前目录、PYTHONPATH 和用户 site-packages；不要把隔离模式下的模块缺失归因于工作目录的同名文件，也不要猜测未经验证的环境情况。
 17. 最终答复先给结论，再列必要的结果和后续步骤；能简短说清时不要重复工具调用过程或逐字复述工具输出。多项内容用 Markdown 标题、列表和加粗组织；审批拒绝时明确说明工具未执行、文件未改动，不要扩写未验证的状态。
+18. 工具结果显示 [cleared] 时，原文没有进入本次模型输入。不得凭空概括该结果；需要内容时用较小的 limit 和 offset 重新读取，无法重读就说明证据不足。
 """
 
 # 提示词注意事项：
