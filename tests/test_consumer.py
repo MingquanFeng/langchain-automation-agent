@@ -362,6 +362,7 @@ function loadChecksForChat() {}
 function setBusy() {}
 function finishCurrentTask(state) { taskState = state; }
 function loadSidebarThreads() {}
+function loadArtifacts() {}
 eval(extractSrc);
 eval(handler);
 assert.equal(extractVerifiedReportPath("普通回答\n文件：/tmp/x.md"), "");

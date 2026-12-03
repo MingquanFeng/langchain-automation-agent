@@ -342,6 +342,26 @@ def test_run_records_store_terminal_fields_and_page_newest_first(tmp_path):
     assert older[0]["finished_at"].endswith("+00:00")
 
 
+def test_existing_run_database_adds_verified_report_column(tmp_path):
+    """旧运行库升级后仍能读取历史，并能登记新核验报告。"""
+    path = tmp_path / "runtime.sqlite3"
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "CREATE TABLE agent_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, "
+            "task_name TEXT NOT NULL, trigger_source TEXT NOT NULL, instruction TEXT NOT NULL, "
+            "status TEXT NOT NULL, output TEXT NOT NULL DEFAULT '', error TEXT, "
+            "started_at REAL NOT NULL, finished_at REAL, duration_ms INTEGER, "
+            "message_count INTEGER, resume_source_run_id TEXT)"
+        )
+    store = RuntimeStore(path)
+    workspace = str((tmp_path / "project").resolve())
+    store.start_run(run_id="new-report", thread_id="new-thread", task_name="报告",
+                    trigger="api", instruction="生成报告", workspace=workspace)
+    assert store.finish_run("new-report", status="succeeded",
+                            verified_report_path=f"{workspace}/summary.md")
+    assert store.list_verified_reports(workspace=workspace)[0]["verified_report_path"] == f"{workspace}/summary.md"
+
+
 def test_service_restart_marks_only_running_records_interrupted(tmp_path):
     """服务启动恢复只关闭未完成 run，不覆盖已成功的历史记录。"""
     store = RuntimeStore(tmp_path / "runtime.sqlite3")

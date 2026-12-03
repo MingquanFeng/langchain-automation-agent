@@ -211,6 +211,58 @@ def test_run_start_echoes_the_run_metadata(client):
     assert start["instruction"] == "列出数据目录下的文件"
 
 
+def test_artifacts_use_verified_record_and_current_disk_metadata(client, monkeypatch, tmp_path):
+    """成果只来自通过系统核验的当前目录运行，元数据实时取磁盘。"""
+    from datetime import datetime
+    from runtime.events import ReportVerification, RunEnd
+
+    current = tmp_path / "current"
+    other = tmp_path / "other"
+    current.mkdir()
+    other.mkdir()
+    report = current / "summary.md"
+    report.write_text("# 已核验报告\n", encoding="utf-8")
+    escaped = other / "outside.md"
+    escaped.write_text("# 其他目录\n", encoding="utf-8")
+    (current / "escape.md").symlink_to(escaped)
+    monkeypatch.setattr(server_mod, "DATA_DIR", current)
+    store = server_mod.app.state.runtime_store
+
+    for run_id, workspace, path in (
+        ("valid", current, report),
+        ("other", other, escaped),
+        ("escape", current, current / "escape.md"),
+        ("missing", current, current / "missing.md"),
+    ):
+        store.start_run(run_id=run_id, thread_id=f"artifact-{run_id}", task_name="报告任务",
+                        trigger="api", instruction="生成报告", workspace=str(workspace))
+        server_mod._record_terminal_event(store, RunEnd(
+            run_id=run_id, output="完成", report_verification=ReportVerification(
+                status="passed", path=str(path), message="报告已核验",
+            ),
+        ))
+    store.start_run(run_id="unverified", thread_id="artifact-unverified", task_name="普通任务",
+                    trigger="api", instruction="回答问题", workspace=str(current))
+    store.finish_run("unverified", status="succeeded", output="模型提到 summary.md")
+
+    artifacts = client.get("/artifacts").json()
+    assert len(artifacts) == 1
+    artifact = artifacts[0]
+    stat = report.stat()
+    assert artifact["run_id"] == "valid"
+    assert artifact["name"] == report.name
+    assert artifact["path"] == str(report.resolve())
+    assert artifact["relative_path"] == "summary.md"
+    assert artifact["size_bytes"] == stat.st_size
+    assert datetime.fromisoformat(artifact["modified_at"]).timestamp() == pytest.approx(stat.st_mtime)
+
+    report.write_text("# 更新后的报告\n", encoding="utf-8")
+    refreshed = client.get("/artifacts").json()[0]
+    assert refreshed["size_bytes"] == report.stat().st_size
+    report.unlink()
+    assert client.get("/artifacts").json() == []
+
+
 # ---------- 长期记忆管理 API ----------
 
 def test_memory_api_supports_explicit_crud(client):
@@ -648,6 +700,7 @@ def test_desktop_http_requires_token_but_allows_health_and_preflight(client, des
     }
     for method, path in (
         ("GET", "/runs"),
+        ("GET", "/artifacts"),
         ("GET", "/runs/nonexistent"),
         ("GET", "/threads"),
         ("GET", "/memories"),

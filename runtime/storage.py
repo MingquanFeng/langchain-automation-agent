@@ -155,7 +155,8 @@ class RuntimeStore:
                         finished_at REAL,
                         duration_ms INTEGER,
                         message_count INTEGER,
-                        resume_source_run_id TEXT
+                        resume_source_run_id TEXT,
+                        verified_report_path TEXT
                     )
                     """
                 )
@@ -169,6 +170,8 @@ class RuntimeStore:
                     connection.execute("ALTER TABLE agent_runs ADD COLUMN message_count INTEGER")
                 if "resume_source_run_id" not in run_columns:
                     connection.execute("ALTER TABLE agent_runs ADD COLUMN resume_source_run_id TEXT")
+                if "verified_report_path" not in run_columns:
+                    connection.execute("ALTER TABLE agent_runs ADD COLUMN verified_report_path TEXT")
                 connection.execute(
                     "CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_runs_resume_source "
                     "ON agent_runs(resume_source_run_id) WHERE resume_source_run_id IS NOT NULL"
@@ -448,6 +451,7 @@ class RuntimeStore:
         duration_ms: int | None = None,
         message_count: int | None = None,
         finished_at: float | None = None,
+        verified_report_path: str | None = None,
     ) -> bool:
         """更新运行终态与结果。
 
@@ -468,7 +472,7 @@ class RuntimeStore:
                 """
                 UPDATE agent_runs
                 SET status = ?, output = ?, error = ?, duration_ms = ?,
-                    message_count = ?, finished_at = ?
+                    message_count = ?, finished_at = ?, verified_report_path = ?
                 WHERE run_id = ?
                   AND status = 'running'
                 """,
@@ -476,7 +480,8 @@ class RuntimeStore:
                     status, redact_sensitive_text(output),
                     redact_sensitive_text(error) if error is not None else None,
                     duration_ms, message_count,
-                    finished_at if finished_at is not None else time.time(), run_id,
+                    finished_at if finished_at is not None else time.time(),
+                    verified_report_path if status == "succeeded" else None, run_id,
                 ),
             )
             return cursor.rowcount > 0
@@ -894,6 +899,20 @@ class RuntimeStore:
                 (run_id, *params),
             ).fetchone()
         return self._serialize_run(row) if row is not None else None
+
+    def list_verified_reports(self, *, workspace: str, limit: int = 50, offset: int = 0) -> list[dict]:
+        """只列当前工作目录内已通过系统核验的报告来源。"""
+        self.initialize()
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT r.run_id, r.task_name, r.verified_report_path "
+                "FROM agent_runs r JOIN thread_workspaces tw ON tw.thread_id = r.thread_id "
+                "WHERE tw.workspace = ? AND r.status = 'succeeded' "
+                "AND r.verified_report_path IS NOT NULL "
+                "ORDER BY r.finished_at DESC, r.rowid DESC LIMIT ? OFFSET ?",
+                (workspace, limit, offset),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def has_repair_session(self, run_id: str) -> bool:
         """修复轮次依赖进程内上下文，重启后不得按普通任务续跑。"""

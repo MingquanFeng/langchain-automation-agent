@@ -35,7 +35,8 @@ import uuid
 # 用于定义 FastAPI 的 lifespan。
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
+from pathlib import Path
 from secrets import compare_digest
 from typing import Annotated, Literal
 from urllib.parse import unquote
@@ -361,6 +362,34 @@ def get_agent_run(run_id: str, scope: HistoryScope = "current") -> dict:
     if run is None:
         raise HTTPException(status_code=404, detail="此范围内没有该运行记录")
     return run
+
+
+@app.get("/artifacts")
+def list_artifacts() -> list[dict]:
+    """从当前工作目录的已核验报告记录读取实时磁盘元数据。"""
+    root = current_workspace(DATA_DIR).resolve()
+    reports = app.state.runtime_store.list_verified_reports(workspace=str(root), limit=100)
+    artifacts: list[dict] = []
+    for report in reports:
+        try:
+            path = Path(report["verified_report_path"]).resolve(strict=True)
+            relative = path.relative_to(root)
+            if not path.is_file():
+                continue
+            stat = path.stat()
+        except (OSError, ValueError):
+            # 文件已删除或符号链接已指向其他目录时，不展示可打开的旧成果。
+            continue
+        artifacts.append({
+            "run_id": report["run_id"],
+            "task_name": report["task_name"],
+            "name": path.name,
+            "path": str(path),
+            "relative_path": relative.as_posix(),
+            "size_bytes": stat.st_size,
+            "modified_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+        })
+    return artifacts
 
 
 @app.get("/runs/{run_id}/checks")
@@ -1227,6 +1256,7 @@ async def _handle_run_resume(
 
 def _record_terminal_event(store, event: BaseEvent) -> None:
     """把 WebSocket run 的最终事件同步到本地运行记录。"""
+    verification = None
     if event.type == "run.end":
         verification = getattr(event, "report_verification", None)
         status = "failed" if verification is not None and verification.status == "failed" else "succeeded"
@@ -1251,6 +1281,8 @@ def _record_terminal_event(store, event: BaseEvent) -> None:
             error=error,
             duration_ms=getattr(event, "duration_ms", None),
             message_count=getattr(event, "messages", None),
+            verified_report_path=(verification.path if verification is not None
+                                  and verification.status == "passed" else None),
         )
     except Exception:
         # 运行记录写入失败不能中断事件推送或改变 Agent 的实际结果。

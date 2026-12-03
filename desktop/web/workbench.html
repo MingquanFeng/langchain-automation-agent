@@ -558,6 +558,13 @@
     .execution-todo[data-state="in_progress"] .execution-todo-copy small { color: #416be3; }
     .execution-todo-empty { margin: 10px 0 0; color: #929db0; font-size: 10px; line-height: 1.6; }
     .execution-todo-empty[hidden] { display: none; }
+    .artifact-list { display: grid; gap: 7px; max-height: 230px; overflow: auto; margin: 10px 0 0; padding: 0; list-style: none; }
+    .artifact-item { min-width: 0; padding: 9px; border: 1px solid var(--line); border-radius: 9px; background: var(--paper); }
+    .artifact-item strong { display: block; overflow: hidden; color: var(--ink); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+    .artifact-item small { display: block; overflow-wrap: anywhere; margin-top: 3px; color: var(--muted); font-size: 9px; }
+    .artifact-item button, .artifact-refresh { border: 1px solid var(--line); border-radius: 7px; padding: 4px 7px; color: var(--blue); background: var(--paper); font-size: 9px; font-weight: 650; }
+    .artifact-item button { margin-top: 7px; }
+    .artifact-empty { color: var(--muted); font-size: 10px; }
 
     .embedded > body > .topbar { display: none; }
     /* 桌面 App 通过 iframe 嵌入工作台；嵌入模式同样使用完整可用宽度。 */
@@ -615,6 +622,71 @@
       .task-card { min-height: 130px; }
       .welcome { margin-top: 4px; }
     }
+    #themeSelect { min-height: 32px; border: 1px solid var(--line); border-radius: 8px; padding: 0 8px; color: var(--ink); background: var(--paper); font-size: 11px; }
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --blue: #9ab4ff; --blue-soft: #253753; --ink: #edf2fb; --muted: #acb9cc;
+      --line: #40516a; --paper: #202c3d; --canvas: #111a28;
+      --amber: #f1bc77; --green: #82d3aa; --red: #f29a91;
+    }
+    html[data-theme="dark"] body { background: #111a28; }
+    html[data-theme="dark"] .sidebar, html[data-theme="dark"] .assistant-rail,
+    html[data-theme="dark"] .chat-panel, html[data-theme="dark"] .rail-card,
+    html[data-theme="dark"] .history-dialog, html[data-theme="dark"] .memory-dialog,
+    html[data-theme="dark"] .settings-dialog { border-color: var(--line); color: var(--ink); background: #1c2838; }
+    html[data-theme="dark"] .task-card, html[data-theme="dark"] .thread-project,
+    html[data-theme="dark"] .embedded .sidebar-bottom { background: #233448; border-color: var(--line); }
+    html[data-theme="dark"] .sidebar-brand strong, html[data-theme="dark"] .thread-project-name,
+    html[data-theme="dark"] .welcome h2, html[data-theme="dark"] .rail-card-head h2,
+    html[data-theme="dark"] .history-section-head h3, html[data-theme="dark"] .history-item-title,
+    html[data-theme="dark"] .history-session-title, html[data-theme="dark"] .memory-option-copy strong,
+    html[data-theme="dark"] .settings-option-copy strong, html[data-theme="dark"] .markdown-body h1,
+    html[data-theme="dark"] .markdown-body h2, html[data-theme="dark"] .markdown-body h3,
+    html[data-theme="dark"] .markdown-body strong { color: var(--ink); }
+    html[data-theme="dark"] .nav-item, html[data-theme="dark"] .thread-item,
+    html[data-theme="dark"] .thread-rail-head, html[data-theme="dark"] .history-instruction,
+    html[data-theme="dark"] .memory-item-content, html[data-theme="dark"] .task-state-copy p,
+    html[data-theme="dark"] .recent-task-copy strong, html[data-theme="dark"] .execution-todo-copy span,
+    html[data-theme="dark"] .history-item-meta, html[data-theme="dark"] .bubble { color: #d5dfed; }
+    html[data-theme="dark"] .nav-item:hover, html[data-theme="dark"] .nav-item.active,
+    html[data-theme="dark"] .thread-item:hover, html[data-theme="dark"] .thread-item.active,
+    html[data-theme="dark"] .saved-directory:hover { color: #9ce0b8; background: #29443c; }
+    html[data-theme="dark"] .side-nav .new-chat, html[data-theme="dark"] .working-directory-button,
+    html[data-theme="dark"] .settings-close, html[data-theme="dark"] .memory-close,
+    html[data-theme="dark"] .history-close { color: var(--blue); background: #263752; border-color: var(--line); }
+    html[data-theme="dark"] .bubble, html[data-theme="dark"] .activity details,
+    html[data-theme="dark"] .tool-record-group > details, html[data-theme="dark"] .composer,
+    html[data-theme="dark"] .composer-wrap, html[data-theme="dark"] .history-panel-head,
+    html[data-theme="dark"] .memory-head, html[data-theme="dark"] .memory-toolbar,
+    html[data-theme="dark"] .history-item, html[data-theme="dark"] .history-session-item,
+    html[data-theme="dark"] .memory-item, html[data-theme="dark"] .memory-form,
+    html[data-theme="dark"] #directoryContextMenu { color: var(--ink); background: var(--paper); border-color: var(--line); }
+    html[data-theme="dark"] .message.user .bubble { color: #e7edff; background: #2b3f64; border-color: #46649a; }
+    html[data-theme="dark"] .markdown-body pre, html[data-theme="dark"] .markdown-body code,
+    html[data-theme="dark"] .history-output pre, html[data-theme="dark"] .approval-args pre.approval-diff { color: #dce5f4; background: #152132; border-color: var(--line); }
+    html[data-theme="dark"] .composer textarea, html[data-theme="dark"] .memory-form textarea,
+    html[data-theme="dark"] .memory-toolbar select, html[data-theme="dark"] .memory-form select,
+    html[data-theme="dark"] #historyScope, html[data-theme="dark"] input[type="text"] { color: var(--ink); background: #202c3d; border-color: var(--line); }
+    html[data-theme="dark"] .settings-option button, html[data-theme="dark"] .memory-action,
+    html[data-theme="dark"] .history-action, html[data-theme="dark"] .history-refresh,
+    html[data-theme="dark"] .history-clear, html[data-theme="dark"] .history-load-more,
+    html[data-theme="dark"] .notice-action, html[data-theme="dark"] .directory-add,
+    html[data-theme="dark"] .sidebar-retry { color: var(--blue); background: #263752; border-color: var(--line); }
+    html[data-theme="dark"] .approval-card { color: #f7e4c9; background: #342b24; border-color: #946c3d; border-left-color: var(--amber); }
+    html[data-theme="dark"] .approval-actions { background: #3b3025; border-color: #745537; }
+    html[data-theme="dark"] .approval-title, html[data-theme="dark"] .approval-risk,
+    html[data-theme="dark"] .approval-args summary { color: #f5ce95; }
+    html[data-theme="dark"] .approval-risk { background: #443321; border-color: #88663e; }
+    html[data-theme="dark"] .approval-description, html[data-theme="dark"] .approval-preview,
+    html[data-theme="dark"] .approval-args pre { color: #e1d4c3; }
+    html[data-theme="dark"] .approval-reject { color: #e5edf9; background: #364357; border-color: #64748b !important; }
+    html[data-theme="dark"] .approval-allow { color: #201a11; background: #f3bb74; }
+    html[data-theme="dark"] .run-notice.warning { color: #f3c47d; }
+    html[data-theme="dark"] .run-notice.error { color: #f5a6a0; }
+    html[data-theme="dark"] .history-status-badge[data-state="succeeded"] { color: #9de0b9; background: #244538; }
+    html[data-theme="dark"] .history-status-badge[data-state="failed"],
+    html[data-theme="dark"] .history-status-badge[data-state="interrupted"] { color: #ffaaa1; background: #522f32; }
+    html[data-theme="dark"] .history-status-badge[data-state="running"] { color: #b8caff; background: #2c3c60; }
   </style>
 </head>
 <body>
@@ -760,6 +832,13 @@
           <li class="recent-empty">完成的任务会显示在这里</li>
         </ul>
       </section>
+      <section class="rail-card artifact-card" aria-labelledby="artifactHeading">
+        <div class="rail-card-head">
+          <h2 id="artifactHeading">成果文件</h2>
+          <button class="artifact-refresh" id="refreshArtifactsButton" type="button">刷新</button>
+        </div>
+        <ul class="artifact-list" id="artifactList" aria-live="polite"><li class="artifact-empty">当前目录暂无已核验报告</li></ul>
+      </section>
     </aside>
   </main>
 
@@ -795,6 +874,14 @@
           <span>设置供应商、模型、Base URL 和 API Key，并测试连接。</span>
         </div>
         <button id="openModelSettingsButton" type="button">配置模型</button>
+      </div>
+      <div class="settings-option">
+        <span class="settings-option-icon" aria-hidden="true">◐</span>
+        <div class="settings-option-copy">
+          <strong>界面主题</strong>
+          <span>选择浅色或深色；设置仅保存在本机。</span>
+        </div>
+        <select id="themeSelect" aria-label="界面主题"><option value="light">浅色</option><option value="dark">深色</option></select>
       </div>
       <div class="settings-option">
         <span class="settings-option-icon" aria-hidden="true">⌘</span>
@@ -933,6 +1020,7 @@
     const newChatButton = $("#newChatButton");
     const sidebarSettingsButton = $("#sidebarSettingsButton");
     const settingsDialog = $("#settingsDialog");
+    const themeSelect = $("#themeSelect");
     const memoryDialog = $("#memoryDialog");
     const memoryScope = $("#memoryScope");
     const memoryStatus = $("#memoryStatus");
@@ -990,6 +1078,8 @@
     const executionTodoEmpty = $("#executionTodoEmpty");
     const executionTodoList = $("#executionTodoList");
     const recentTaskList = $("#recentTaskList");
+    const artifactList = $("#artifactList");
+    const refreshArtifactsButton = $("#refreshArtifactsButton");
     let socket = null;
     let connectPromise = null;
     let serviceOrigin = window.location.origin;
@@ -1014,6 +1104,15 @@
     let memoryRecords = [];
     let sidebarRequest = 0;
     let recoveryRequest = 0;
+    let artifactRequest = 0;
+
+    function applyTheme(theme) {
+      const selected = theme === "dark" ? "dark" : "light";
+      document.documentElement.dataset.theme = selected;
+      themeSelect.value = selected;
+      document.querySelector('meta[name="theme-color"]').content = selected === "dark" ? "#111a28" : "#f3f5f8";
+    }
+    try { applyTheme(localStorage.getItem("axu-theme")); } catch { applyTheme("light"); }
 
     function serviceFetch(path, { method = "GET", body } = {}) {
       const headers = serviceAccessToken ? { Authorization: `Bearer ${serviceAccessToken}` } : {};
@@ -1177,6 +1276,7 @@
       directoryChoices.replaceChildren(...savedDirectories.map(directoryChoice));
       historyScope.hidden = !currentWorkingDirectory;
       if (changed) void loadSidebarThreads();
+      void loadArtifacts();
       if (socket?.readyState === WebSocket.OPEN) void recoverInterruptedRepairs();
     }
 
@@ -1989,6 +2089,58 @@
       }
     }
 
+    async function loadArtifacts() {
+      const request = ++artifactRequest;
+      const workspace = currentWorkingDirectory;
+      artifactList.replaceChildren();
+      const empty = document.createElement("li");
+      empty.className = "artifact-empty";
+      if (!workspace || !serviceAccessToken) {
+        empty.textContent = "连接并选择工作目录后显示成果";
+        artifactList.append(empty);
+        return;
+      }
+      empty.textContent = "正在读取成果…";
+      artifactList.append(empty);
+      try {
+        const response = await serviceFetch("/artifacts");
+        if (!response.ok) throw await apiError(response, "读取成果失败");
+        const artifacts = await response.json();
+        if (request !== artifactRequest || workspace !== currentWorkingDirectory) return;
+        if (!Array.isArray(artifacts)) throw new Error("成果数据格式无效");
+        artifactList.replaceChildren();
+        if (!artifacts.length) {
+          empty.textContent = "当前目录暂无已核验报告";
+          artifactList.append(empty);
+          return;
+        }
+        for (const artifact of artifacts) {
+          const item = document.createElement("li");
+          item.className = "artifact-item";
+          const name = document.createElement("strong");
+          name.textContent = artifact.name;
+          const path = document.createElement("small");
+          path.textContent = artifact.path;
+          const details = document.createElement("small");
+          const size = new Intl.NumberFormat("zh-CN").format(artifact.size_bytes);
+          details.textContent = `${size} 字节 · ${new Date(artifact.modified_at).toLocaleString("zh-CN")}`;
+          const locate = document.createElement("button");
+          locate.type = "button";
+          locate.textContent = "在 Finder 中定位";
+          locate.addEventListener("click", () => {
+            if (workspace !== currentWorkingDirectory) return;
+            revealWorkspaceFile(artifact.path);
+          });
+          item.append(name, path, details, locate);
+          artifactList.append(item);
+        }
+      } catch (error) {
+        if (request !== artifactRequest || workspace !== currentWorkingDirectory) return;
+        empty.textContent = error.message;
+        artifactList.replaceChildren(empty);
+      }
+    }
+
     function beginRecentTask(instruction) {
       currentTask = { instruction, state: "connecting", createdAt: new Date() };
       recentTasks.unshift(currentTask);
@@ -2441,6 +2593,7 @@
         if (reportCheck?.path && typeof appendReportLocation === "function") {
           appendReportLocation(notice, reportCheck.path);
         }
+        if (reportCheck?.status === "passed") void loadArtifacts();
         closePendingApprovals();
         activeRunId = null;
         void loadChecksForChat(event.run_id);
@@ -2509,6 +2662,7 @@
           connectPromise = null;
           setConnection("connected", "已连接");
           void loadSidebarThreads();
+          void loadArtifacts();
           void recoverInterruptedRepairs();
           resolve(currentSocket);
         }, { once: true });
@@ -2695,6 +2849,7 @@
       void loadThreadHistory(true);
       void loadRunHistory(true);
     });
+    refreshArtifactsButton.addEventListener("click", () => { void loadArtifacts(); });
     historyScope.addEventListener("change", () => {
       historyScopeHint.textContent = historyScope.value === "legacy"
         ? "旧版没有记录目录。打开旧会话并继续发送消息，即可归入当前目录。"
@@ -2740,6 +2895,10 @@
       homeButton.setAttribute("aria-current", "page");
     });
     closeSettingsDialogButton.addEventListener("click", () => settingsDialog.close());
+    themeSelect.addEventListener("change", () => {
+      applyTheme(themeSelect.value);
+      try { localStorage.setItem("axu-theme", themeSelect.value); } catch { /* 本轮仍保留所选主题。 */ }
+    });
 
     openMemorySettingsButton.addEventListener("click", () => {
       settingsDialog.close();
