@@ -32,9 +32,14 @@
 
 当前项目以 `run_command(argv, cwd, timeout_seconds)` 执行白名单内的开发检查。每次调用单独审批，并限制工作区、运行时长和输出。当前不提供任意 Shell 命令或 Python 代码执行入口。
 
+运行 `python` 或 `python3 -m pytest` 时，若最近的 Python 项目有 `.venv`，且其中的解释器符号链接指向当前 PATH 中同一个 Python，命令会改用该虚拟环境并继续加上 `-I`。审批预览和审计记录显示实际解释器路径；不符合条件时仍使用原命令。此行为不开放依赖安装。
+
 | 工具 | 功能 |
 |---|---|
 | run_command | 在授权工作区执行已登记的 Git 只读或项目检查命令 |
+| install_python_dependency | 逐次审批后，从 PyPI 安装指定版本 wheel 到当前 Python 项目的 `.venv` |
+
+`install_python_dependency(package, version, cwd, timeout_seconds)` 只接受包名和明确版本；固定使用官方 PyPI、隔离模式与 wheel，不接受 Shell、requirements 文件、自定义源或安装选项。项目须已有 `.venv`，且解释器符号链接指向当前 PATH 中同一个 Python。安装会联网并修改虚拟环境，审批卡显示完整参数；取消、超时和失败会进入命令审计。包及其依赖仍是第三方代码，安装后导入或运行时可能执行代码。
 
 运行环境与时间信息可在后续按实际任务需要新增受限工具。
 

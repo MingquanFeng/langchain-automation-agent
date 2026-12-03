@@ -300,6 +300,137 @@ def test_python_pytest_runs_in_isolated_mode(command_workspace):
     assert "workspace module must not run" not in output
 
 
+def test_python_pytest_uses_audited_project_venv(command_workspace, monkeypatch):
+    """项目 .venv 的解释器必须在审批中可见，保存的命令也能原样复跑。"""
+    venv = command_workspace / ".venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = test\n", encoding="utf-8")
+    interpreter = venv / "bin" / "python3"
+    interpreter.symlink_to(Path(sys.executable).resolve())
+    original_which = commands_mod.shutil.which
+    monkeypatch.setattr(
+        commands_mod.shutil, "which",
+        lambda name, path=None: sys.executable if name == "python3" else original_which(name, path=path),
+    )
+
+    preview, error = commands_mod.prepare_command_preview({
+        "argv": ["python3", "-m", "pytest", "tests", "-q"], "cwd": ".",
+    })
+    assert not error
+    assert preview["argv"] == [str(interpreter), "-I", "-m", "pytest", "tests", "-q"]
+    saved, saved_error = commands_mod.validate_saved_command(preview["argv"], ".", 60)
+    assert not saved_error and saved["argv"] == preview["argv"]
+
+    interpreter.unlink()
+    interpreter.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fallback, fallback_error = commands_mod.prepare_command_preview({
+        "argv": ["python3", "-m", "pytest", "tests", "-q"], "cwd": ".",
+    })
+    assert not fallback_error
+    assert fallback["argv"][0] == "python3"
+    _, stale_error = commands_mod.validate_saved_command(preview["argv"], ".", 60)
+    assert stale_error
+
+
+def test_install_preview_requires_pinned_pypi_wheel_in_project_venv(command_workspace, monkeypatch):
+    """安装入口固定来源与参数，且只使用当前项目可核验的 .venv。"""
+    preview, error = commands_mod.prepare_install_preview({"package": "pytest", "version": "9.2.0"})
+    assert preview == {"argv": []}
+    assert ".venv" in error
+
+    venv = command_workspace / ".venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = test\n", encoding="utf-8")
+    interpreter = venv / "bin" / "python3"
+    interpreter.symlink_to(Path(sys.executable).resolve())
+    original_which = commands_mod.shutil.which
+    monkeypatch.setattr(
+        commands_mod.shutil, "which",
+        lambda name, path=None: sys.executable if name == "python3" else original_which(name, path=path),
+    )
+
+    preview, error = commands_mod.prepare_install_preview({"package": "pytest", "version": "9.2.0"})
+    assert not error
+    assert preview["category"] == "python_dependency"
+    assert preview["argv"][:6] == [str(interpreter), "-I", "-m", "pip", "--isolated", "install"]
+    assert preview["argv"][-3:] == ["--index-url", "https://pypi.org/simple", "pytest==9.2.0"]
+    assert "--only-binary=:all:" in preview["argv"]
+    approval = prepare_approval_preview(
+        "install_python_dependency", "install-1", {"package": "pytest", "version": "9.2.0"}, AgentContext(),
+    )
+    assert approval.error is None and approval.args["argv"] == preview["argv"]
+
+    for args in (
+        {"package": "pytest;echo", "version": "9.2.0"},
+        {"package": "../pytest", "version": "9.2.0"},
+        {"package": "pytest", "version": "9.2.0;echo"},
+        {"package": "pytest", "version": ""},
+    ):
+        rejected, reason = commands_mod.prepare_install_preview(args)
+        assert rejected == {"argv": []} and reason
+
+
+def test_install_requires_approval_and_records_exact_command(command_workspace, monkeypatch):
+    """拒绝不启动进程；批准后只执行审批展示的参数并写入审计。"""
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from agent.graph import build_agent
+    from fakes import FakeModel
+    import runtime.storage as storage_mod
+
+    venv = command_workspace / ".venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = test\n", encoding="utf-8")
+    (venv / "bin" / "python3").symlink_to(Path(sys.executable).resolve())
+    original_which = commands_mod.shutil.which
+    monkeypatch.setattr(
+        commands_mod.shutil, "which",
+        lambda name, path=None: sys.executable if name == "python3" else original_which(name, path=path),
+    )
+    calls, records = [], []
+    monkeypatch.setattr(
+        commands_mod, "_run_process",
+        lambda argv, cwd, timeout, context: (calls.append(argv) or ("succeeded", 0, "installed")),
+    )
+
+    class AuditStore:
+        def start_command_execution(self, **kwargs):
+            records.append(("start", kwargs))
+            return 1
+
+        def finish_command_execution(self, execution_id, **kwargs):
+            records.append(("finish", kwargs))
+
+    monkeypatch.setattr(storage_mod, "get_runtime_store", lambda: AuditStore())
+    args = {"package": "pytest", "version": "9.2.0"}
+    for allowed in (False, True):
+        approvals = []
+        model = FakeModel(messages=iter([
+            AIMessage(content="", tool_calls=[{
+                "name": "install_python_dependency", "args": args,
+                "id": f"install-{allowed}", "type": "tool_call",
+            }]),
+            AIMessage(content="完成"),
+        ]))
+        agent = build_agent(model=model, checkpointer=InMemorySaver())
+        agent.invoke(
+            {"messages": [HumanMessage(content="安装 pytest 9.2.0")]},
+            {"configurable": {"thread_id": f"install-{allowed}"}},
+            context=AgentContext(
+                workspace=str(command_workspace), allow_write=True,
+                approval_handler=lambda name, call_id, preview: approvals.append(preview) or allowed,
+            ),
+        )
+        assert len(approvals) == 1
+        assert len(calls) == int(allowed)
+        assert len(records) == 2 * int(allowed)
+        if allowed:
+            assert calls[0] == approvals[0]["argv"]
+            assert records[0][1]["category"] == "python_dependency"
+            assert json.loads(records[0][1]["argv"]) == calls[0]
+            assert records[1][1]["status"] == "succeeded"
+
+
 def test_run_command_records_audited_success(command_workspace, monkeypatch):
     """真实 pytest --version 是安全的白名单命令，审计保存开始与终态。"""
     records = []

@@ -56,6 +56,8 @@ def test_command_tool_requires_approval_even_with_legacy_write_permission():
     """高风险命令不得被旧 allow_write=True 绕过。"""
     assert decide_tool_permission("run_command", allow_write=False) == "require_approval"
     assert decide_tool_permission("run_command", allow_write=True) == "require_approval"
+    assert decide_tool_permission("install_python_dependency", allow_write=False) == "require_approval"
+    assert decide_tool_permission("install_python_dependency", allow_write=True) == "require_approval"
 
 
 @pytest.mark.parametrize("tool_name", ["deepwiki_structure", "deepwiki_question", "github_source"])

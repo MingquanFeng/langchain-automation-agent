@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import shutil
 import subprocess
@@ -30,6 +31,8 @@ MAX_OUTPUT_BYTES = 64 * 1024
 _ALLOWED_NPM_SCRIPTS = frozenset({"test", "lint", "build", "check", "format:check", "format-check"})
 _CARGO_SUBCOMMANDS = frozenset({"check", "test", "build", "clippy"})
 _NODE_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
+_PACKAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+_PACKAGE_VERSION = re.compile(r"[0-9][A-Za-z0-9.!+_-]{0,63}")
 
 
 def _redact(value: object) -> str:
@@ -96,6 +99,22 @@ def _nearest_python_project_root(cwd: Path, root: Path) -> Path | None:
     return None
 
 
+def _project_venv_python(project_root: Path | None, name: str) -> Path | None:
+    """仅选用指向当前 PATH 中同一 Python 的项目虚拟环境解释器。"""
+    if project_root is None or not (project_root / ".venv" / "pyvenv.cfg").is_file():
+        return None
+    candidate = project_root / ".venv" / "bin" / name
+    installed = shutil.which(name, path=_safe_environment()["PATH"])
+    if not candidate.is_symlink() or installed is None:
+        return None
+    try:
+        if candidate.resolve(strict=True) == Path(installed).resolve(strict=True):
+            return candidate
+    except OSError:
+        return None
+    return None
+
+
 def _validate_argv(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[list[str], Path, str]:
     """校验结构化命令并返回规范化 argv、cwd 与命令类别。"""
     if not isinstance(argv, list) or not argv or any(not isinstance(item, str) or not item for item in argv):
@@ -118,7 +137,13 @@ def _validate_argv(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[lis
             raise CommandValidationError("只允许 git status、git diff、git diff --check、git log 或 git log --oneline。")
         return argv, resolved_cwd, "git_check"
 
-    if command in {"pytest", sys.executable, "python", "python3"}:
+    python_project = _nearest_python_project_root(resolved_cwd, root)
+    venv_commands = {name: _project_venv_python(python_project, name) for name in ("python", "python3")}
+    venv_paths = {str(path) for path in venv_commands.values() if path is not None}
+    if command in {"pytest", sys.executable, "python", "python3"} | venv_paths:
+        if command in venv_commands and venv_commands[command] is not None:
+            command = str(venv_commands[command])
+            argv = [command, *argv[1:]]
         # 审计库保存的是补入 -I 的真实 argv；修复入口只能原样复跑它。
         # 仍只允许恰好位于解释器后、pytest 模块前的这一项隔离参数。
         isolated = command != "pytest" and len(argv) > 1 and argv[1] == "-I"
@@ -126,7 +151,7 @@ def _validate_argv(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[lis
         is_pytest = command == "pytest" or (len(suffix) >= 2 and suffix[:2] == ["-m", "pytest"])
         if not is_pytest:
             raise CommandValidationError("Python 仅允许 pytest 或 python -m pytest。")
-        if _nearest_python_project_root(resolved_cwd, root) is None:
+        if python_project is None:
             raise CommandValidationError("当前工作目录未识别为 Python 项目，不能运行 pytest。")
         path_args = suffix if command == "pytest" else suffix[2:]
         for arg in path_args:
@@ -195,10 +220,51 @@ def prepare_command_preview(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
     return preview, ""
 
 
+def prepare_install_preview(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """只为当前 Python 项目的可信 .venv 构造固定的 PyPI wheel 安装命令。"""
+    package = args.get("package")
+    version = args.get("version")
+    cwd = args.get("cwd", ".")
+    timeout_seconds = args.get("timeout_seconds", MAX_TIMEOUT_SECONDS)
+    if not isinstance(package, str) or _PACKAGE_NAME.fullmatch(package) is None:
+        return {"argv": []}, "package 只能是 PyPI 包名。"
+    if not isinstance(version, str) or _PACKAGE_VERSION.fullmatch(version) is None:
+        return {"argv": []}, "version 必须是明确的包版本。"
+    if not isinstance(timeout_seconds, int) or isinstance(timeout_seconds, bool) or not 1 <= timeout_seconds <= MAX_TIMEOUT_SECONDS:
+        return {"argv": []}, f"timeout_seconds 必须在 1-{MAX_TIMEOUT_SECONDS} 秒之间。"
+    try:
+        resolved_cwd = _resolve_cwd(cwd)
+    except CommandValidationError as exc:
+        return {"argv": []}, str(exc)
+    project_root = _nearest_python_project_root(resolved_cwd, _workspace_root())
+    if project_root is None:
+        return {"argv": []}, "当前工作目录未识别为 Python 项目。"
+    venv = project_root / ".venv"
+    if venv.is_symlink() or (venv / "bin").is_symlink():
+        return {"argv": []}, "项目虚拟环境目录不能是符号链接。"
+    interpreter = _project_venv_python(project_root, "python3")
+    if interpreter is None:
+        return {"argv": []}, "当前项目没有可用的 .venv/bin/python3；请先由用户创建虚拟环境。"
+    argv = [
+        str(interpreter), "-I", "-m", "pip", "--isolated", "install",
+        "--require-virtualenv", "--no-input", "--no-cache-dir",
+        "--disable-pip-version-check", "--only-binary=:all:",
+        "--index-url", "https://pypi.org/simple", f"{package}=={version}",
+    ]
+    return {
+        "argv": argv,
+        "cwd": str(resolved_cwd.relative_to(_workspace_root())) or ".",
+        "timeout_seconds": timeout_seconds,
+        "category": "python_dependency",
+        "package": package,
+        "version": version,
+    }, ""
+
+
 def validate_saved_command(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[dict[str, Any], str]:
     """重验审计命令，并确认归一化参数与保存值完全一致。"""
     raw_argv = list(argv)
-    if len(raw_argv) >= 4 and raw_argv[0] in {sys.executable, "python", "python3"} and raw_argv[1] == "-I":
+    if len(raw_argv) >= 4 and raw_argv[1:4] == ["-I", "-m", "pytest"]:
         raw_argv.pop(1)
     preview, error = prepare_command_preview({
         "argv": raw_argv, "cwd": cwd, "timeout_seconds": timeout_seconds,
@@ -388,4 +454,70 @@ def run_command(
     )
 
 
-COMMAND_TOOLS = [run_command]
+@tool(parse_docstring=True)
+def install_python_dependency(
+    package: str,
+    version: str,
+    runtime: ToolRuntime[AgentContext],
+    cwd: str = ".",
+    timeout_seconds: int = MAX_TIMEOUT_SECONDS,
+) -> str:
+    """经单次审批，将 PyPI 指定版本的 wheel 安装到当前项目 .venv。
+
+    不接受 Shell、requirements 文件、自定义源、源码包或安装选项。
+
+    Args:
+        package: PyPI 包名，例如 pytest。
+        version: 明确版本，例如 9.2.0。
+        cwd: 当前工作目录内的 Python 项目目录，默认项目根目录。
+        timeout_seconds: 安装超时秒数，范围 1-300，默认 300。
+    """
+    preview, error = prepare_install_preview({
+        "package": package, "version": version, "cwd": cwd,
+        "timeout_seconds": timeout_seconds,
+    })
+    if error:
+        return f"依赖未安装：{error}"
+
+    context = getattr(runtime, "context", None)
+    call_id = str(getattr(runtime, "tool_call_id", "") or "")
+    from runtime.storage import get_runtime_store
+
+    audit_store = get_runtime_store()
+    audit_id = audit_store.start_command_execution(
+        run_id=str(getattr(context, "run_id", "") or ""),
+        call_id=call_id,
+        category="python_dependency",
+        argv=json.dumps(preview["argv"], ensure_ascii=False),
+        cwd=preview["cwd"],
+        timeout_seconds=timeout_seconds,
+        workspace=str(files_mod.workspace_root()),
+    )
+    try:
+        status, exit_code, output = _run_process(
+            preview["argv"], _resolve_cwd(cwd), timeout_seconds, context,
+        )
+    except TaskCancelledError:
+        audit_store.finish_command_execution(
+            audit_id, status="cancelled", exit_code=None, output_summary="用户取消安装",
+        )
+        raise
+    except OSError as exc:
+        message = _redact(f"无法启动安装：{type(exc).__name__}: {exc}")
+        audit_store.finish_command_execution(
+            audit_id, status="failed", exit_code=None, output_summary=message,
+        )
+        return message
+
+    audit_store.finish_command_execution(
+        audit_id, status=status, exit_code=exit_code, output_summary=output,
+    )
+    label = {"succeeded": "完成", "failed": "失败", "timed_out": "超时"}[status]
+    return (
+        f"安装{label}（退出码 {exit_code}）：\n"
+        f"实际执行参数：{json.dumps(preview['argv'], ensure_ascii=False)}\n"
+        f"工作目录：{preview['cwd']}\n输出：\n{output or '（无输出）'}"
+    )
+
+
+COMMAND_TOOLS = [run_command, install_python_dependency]

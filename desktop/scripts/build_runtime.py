@@ -93,6 +93,9 @@ def main() -> None:
         # 内置 Skill 是按需读取的文本资源；PyInstaller 不会仅凭 Python import 收集。
         "--add-data",
         f"{PROJECT_ROOT / 'agent' / 'skills'}:agent/skills",
+        # jsonschema 的 URL 格式校验依赖 rfc3987_syntax 的 Lark 语法文件。
+        "--collect-data",
+        "rfc3987_syntax",
         "--hidden-import",
         "langchain_deepseek",
         "--hidden-import",

@@ -74,6 +74,7 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     # 受控开发命令可能启动本地子进程；即使旧入口传入 allow_write，
     # 也必须在交互式工作台逐次批准。
     "run_command": "workspace_command",
+    "install_python_dependency": "workspace_command",
 
     # 通知工具：可能向 webhook 接收方投递消息。
     "notify": "external_effect",

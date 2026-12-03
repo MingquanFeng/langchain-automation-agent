@@ -161,6 +161,12 @@ def test_tool_is_callable(tool, tmp_path, monkeypatch):
             timeout_seconds=10,
             runtime=SimpleNamespace(context=AgentContext(), tool_call_id="probe-command"),
         )
+    elif tool.name == "install_python_dependency":
+        # 枚举测试所在目录没有 .venv，应安全返回未安装，不接触网络或真实环境。
+        result = tool.func(
+            package="pytest", version="9.2.0",
+            runtime=SimpleNamespace(context=AgentContext(), tool_call_id="probe-install"),
+        )
     elif tool.name == "github_source":
         # 全工具枚举只验证调用契约；专项测试验证实际请求与返回边界。
         result = tool.invoke({"repo_name": "invalid", "ref": "v1", "path": "a.py"})
