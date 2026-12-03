@@ -483,6 +483,10 @@
     .markdown-body pre { overflow: auto; margin: 4px 0 10px; border: 1px solid #e8ebf2; border-radius: 8px; padding: 9px 11px; color: #354154; background: #f7f8fb; font: 11px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre; }
     .markdown-body code { border-radius: 4px; padding: 1px 4px; color: #465473; background: #f0f2f7; font: .9em ui-monospace, SFMono-Regular, Menlo, monospace; }
     .markdown-body pre code { border: 0; padding: 0; background: transparent; font-size: inherit; }
+    .markdown-table-scroll { margin: 4px 0 10px; overflow-x: auto; }
+    .markdown-body table { width: 100%; border-collapse: collapse; font-size: 11px; line-height: 1.5; }
+    .markdown-body th, .markdown-body td { min-width: 70px; border: 1px solid #e3e8f1; padding: 6px 8px; text-align: left; vertical-align: top; }
+    .markdown-body th { color: #34445f; background: #f5f7fb; font-weight: 700; }
     .markdown-body strong { color: #2c3b56; font-weight: 720; }
     .message.user .bubble { border-color: #d7e2ff; border-radius: 13px 4px 13px 13px; color: #2f4778; background: linear-gradient(135deg, #eaf0ff, #f3f6ff); }
     .activity, .run-notice { margin-left: 37px; }
@@ -664,6 +668,8 @@
     html[data-theme="dark"] .message.user .bubble { color: #e7edff; background: #2b3f64; border-color: #46649a; }
     html[data-theme="dark"] .markdown-body pre, html[data-theme="dark"] .markdown-body code,
     html[data-theme="dark"] .history-output pre, html[data-theme="dark"] .approval-args pre.approval-diff { color: #dce5f4; background: #152132; border-color: var(--line); }
+    html[data-theme="dark"] .markdown-body th, html[data-theme="dark"] .markdown-body td { border-color: var(--line); }
+    html[data-theme="dark"] .markdown-body th { color: var(--ink); background: #253449; }
     html[data-theme="dark"] .composer textarea, html[data-theme="dark"] .memory-form textarea,
     html[data-theme="dark"] .memory-toolbar select, html[data-theme="dark"] .memory-form select,
     html[data-theme="dark"] #historyScope, html[data-theme="dark"] input[type="text"] { color: var(--ink); background: #202c3d; border-color: var(--line); }
@@ -2196,6 +2202,26 @@
       parent.append(document.createTextNode(text.slice(offset)));
     }
 
+    function splitMarkdownTableRow(line) {
+      const cells = [];
+      let cell = "";
+      // 表格单元格可能包含转义竖线；只在未转义的竖线处分列。
+      const row = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+      for (let index = 0; index < row.length; index++) {
+        if (row[index] === "\\" && row[index + 1] === "|") {
+          cell += "|";
+          index++;
+        } else if (row[index] === "|") {
+          cells.push(cell.trim());
+          cell = "";
+        } else {
+          cell += row[index];
+        }
+      }
+      cells.push(cell.trim());
+      return cells;
+    }
+
     function renderMarkdown(text) {
       const fragment = document.createDocumentFragment();
       const lines = String(text).replace(/\r\n?/g, "\n").split("\n");
@@ -2221,6 +2247,43 @@
           fragment.append(element);
           index++;
           continue;
+        }
+        if (index + 1 < lines.length && lines[index].includes("|")) {
+          // 同时匹配表头和分隔行，避免流式输入中的半张表格被误认成完整表格。
+          const headers = splitMarkdownTableRow(lines[index]);
+          const separators = splitMarkdownTableRow(lines[index + 1]);
+          if (headers.length >= 2 && headers.length === separators.length && separators.every((cell) => /^:?-{3,}:?$/.test(cell))) {
+            const wrapper = document.createElement("div");
+            wrapper.className = "markdown-table-scroll";
+            const table = document.createElement("table");
+            const head = document.createElement("thead");
+            const headerRow = document.createElement("tr");
+            for (const header of headers) {
+              const cell = document.createElement("th");
+              appendInlineMarkdown(cell, header);
+              headerRow.append(cell);
+            }
+            head.append(headerRow);
+            table.append(head);
+            const body = document.createElement("tbody");
+            index += 2;
+            while (index < lines.length && lines[index].trim() && lines[index].includes("|")) {
+              const values = splitMarkdownTableRow(lines[index]);
+              if (values.length !== headers.length) break;
+              const row = document.createElement("tr");
+              for (const value of values) {
+                const cell = document.createElement("td");
+                appendInlineMarkdown(cell, value);
+                row.append(cell);
+              }
+              body.append(row);
+              index++;
+            }
+            table.append(body);
+            wrapper.append(table);
+            fragment.append(wrapper);
+            continue;
+          }
         }
         const firstListItem = lines[index].match(/^\s*([-*+]\s+|\d+[.)]\s+)/);
         if (firstListItem) {

@@ -36,3 +36,23 @@ test("完整标题和列表继续正常渲染", () => {
   assert.equal(result.children[1].tag, "ul");
   assert.equal(result.children[1].children.length, 2);
 });
+
+test("源码核对表格生成表头和数据行，并保留转义竖线", () => {
+  const result = render("| 行号 | 参数 |\n| --- | --- |\n| L124 | `read_stream: A \\| B` |\n| L125 | `write_stream` |");
+  const wrapper = result.children[0];
+  assert.equal(wrapper.tag, "div");
+  assert.equal(wrapper.className, "markdown-table-scroll");
+  const table = wrapper.children[0];
+  assert.equal(table.tag, "table");
+  assert.equal(table.children[0].children[0].children[0].children[0].text, "行号");
+  const rows = table.children[1].children;
+  assert.equal(rows.length, 2);
+  const code = rows[0].children[1].children.find((child) => child.tag === "code");
+  assert.equal(code.textContent, "read_stream: A | B");
+});
+
+test("未完成的表格分隔行按普通段落渲染", () => {
+  const result = render("| 行号 | 参数 |\n| --- | -");
+  assert.equal(result.children.length, 1);
+  assert.equal(result.children[0].tag, "p");
+});
