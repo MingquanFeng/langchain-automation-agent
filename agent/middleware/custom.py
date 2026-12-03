@@ -23,6 +23,7 @@ from __future__ import annotations
 
 # Any：typing 的任意类型标注，用于描述钩子的返回值。
 from typing import Any
+import logging
 import re
 
 # AgentMiddleware：所有自定义中间件的基类。
@@ -40,7 +41,11 @@ from langgraph.runtime import Runtime
 
 # AgentContext：单次调用的运行时上下文结构，见 agent/context.py。
 from ..context import AgentContext
+from ..memory import relevant_memory_context
 from ..tools.risk import decide_tool_permission
+from ..workspace import workspace_scope
+
+logger = logging.getLogger(__name__)
 
 
 # ============================================================
@@ -207,6 +212,15 @@ class ContextInjectionMiddleware(AgentMiddleware):
             f"触发方式：{ctx.trigger}\n"
             f"写权限：{permission_text}"
         )
+        latest = next((message for message in reversed(request.messages)
+                       if isinstance(message, HumanMessage) and isinstance(message.content, str)), None)
+        if request.runtime.store is not None and latest is not None:
+            try:
+                with workspace_scope(ctx.workspace):
+                    extra += relevant_memory_context(request.runtime.store, latest.content)
+            except Exception:
+                # Store 暂时不可读时继续当前任务；不退回其他工作目录的记忆。
+                logger.exception("读取相关长期记忆失败，本轮跳过注入")
 
         # system_prompt 只是只读 property，直接赋值已废弃；改用 override 造新 request
         base = request.system_message

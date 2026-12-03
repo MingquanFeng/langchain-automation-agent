@@ -50,8 +50,10 @@ from langgraph.store.memory import InMemoryStore
 # SANDBOX：文件工具允许触碰的根目录，也就是 data/。
 from agent.context import AgentContext
 from agent.graph import build_agent
+from agent.memory import save_memory_record
 from agent.tools import ALL_TOOLS
 from agent.tools.files import SANDBOX
+from agent.workspace import workspace_scope
 
 
 # 辅助：把「模型每一轮该说什么」编排成脚本。
@@ -452,6 +454,41 @@ def test_context_injected_into_system_prompt():
     assert model.seen[-1] == "hi"
     # 持久化历史保留原记录，但本次不能再新增助手权限提示。
     assert sum(getattr(m, "name", None) == "context_hint" for m in result["messages"]) == 1
+
+
+def test_saved_memory_is_injected_only_into_current_model_request(tmp_path):
+    """相关记忆进入系统上下文，不写回会话消息或另一个项目。"""
+    class Capture(ToolCapableFakeModel):
+        seen: list = []
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            from langchain_core.outputs import ChatGeneration, ChatResult
+
+            self.seen = [str(message.content) for message in messages]
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="ok"))])
+
+    store = InMemoryStore()
+    project = tmp_path / "current"
+    other = tmp_path / "other"
+    project.mkdir()
+    other.mkdir()
+    with workspace_scope(project):
+        save_memory_record(store, scope="project", memory_kind="fact",
+                           content="数据库使用 SQLite", source="settings")
+    with workspace_scope(other):
+        save_memory_record(store, scope="project", memory_kind="fact",
+                           content="数据库使用 PostgreSQL", source="settings")
+    model = Capture(messages=iter([AIMessage(content="ok")]))
+    agent = build_agent(model=model, checkpointer=InMemorySaver(), store=store)
+    result = agent.invoke(
+        {"messages": [HumanMessage(content="数据库是什么？")]},
+        {"configurable": {"thread_id": "memory-prompt"}},
+        context=AgentContext(task_name="memory-prompt", workspace=str(project)),
+    )
+    prompt = "\n".join(model.seen)
+    assert "数据库使用 SQLite" in prompt
+    assert "PostgreSQL" not in prompt
+    assert all("数据库使用 SQLite" not in str(message.content) for message in result["messages"])
 
 
 def test_notification_tool_descriptions_require_explicit_user_request():

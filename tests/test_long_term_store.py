@@ -45,6 +45,7 @@ from agent.memory import (
     current_memory_namespaces,
     delete_memory_record,
     list_memory_records,
+    relevant_memory_context,
     save_memory_record,
 )
 from agent.workspace import workspace_scope
@@ -434,6 +435,76 @@ def test_expired_records_are_hidden_and_lazily_deleted(monkeypatch, tmp_path):
     assert list_memory_records(store, scope="project")["items"] == []
     namespace = memory_module.current_memory_namespaces().project
     assert store.get(namespace, created["id"]) is None
+
+
+def test_relevant_memory_respects_scope_expiration_and_deletion(monkeypatch, tmp_path):
+    """只注入当前项目的相关事实和用户偏好；过期与删除立即失效。"""
+    project_a = tmp_path / "a"
+    project_b = tmp_path / "b"
+    project_a.mkdir()
+    project_b.mkdir()
+    _use_memory_context(monkeypatch, project_a)
+    store = InMemoryStore()
+    start = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(memory_module, "_utc_now", lambda: start)
+    preference = save_memory_record(
+        store, scope="user", memory_kind="preference", content="默认使用简体中文",
+        source="settings",
+    )
+    sqlite = save_memory_record(
+        store, scope="project", memory_kind="fact", content="数据库使用 SQLite",
+        source="settings",
+    )
+    save_memory_record(
+        store, scope="project", memory_kind="fact", content="前端使用 Tauri",
+        source="settings",
+    )
+    expiring = save_memory_record(
+        store, scope="project", memory_kind="fact", content="数据库迁移窗口为三十天",
+        source="settings", expiration_policy="30_days",
+    )
+    with workspace_scope(project_b):
+        save_memory_record(
+            store, scope="project", memory_kind="fact", content="数据库使用 PostgreSQL",
+            source="settings",
+        )
+
+    context = relevant_memory_context(store, "数据库用什么？")
+    assert "默认使用简体中文" in context
+    assert "数据库使用 SQLite" in context
+    assert "数据库迁移窗口为三十天" in context
+    assert "PostgreSQL" not in context
+    assert "Tauri" not in context
+    with workspace_scope(project_b):
+        other_context = relevant_memory_context(store, "数据库用什么？")
+    assert "PostgreSQL" in other_context
+    assert "SQLite" not in other_context
+
+    monkeypatch.setattr(memory_module, "_utc_now", lambda: start + timedelta(days=31))
+    assert "数据库迁移窗口为三十天" not in relevant_memory_context(store, "数据库用什么？")
+    delete_memory_record(store, scope="project", memory_id=sqlite["id"], expected_revision=1)
+    delete_memory_record(store, scope="user", memory_id=preference["id"], expected_revision=1)
+    assert relevant_memory_context(store, "数据库用什么？") == ""
+    assert expiring["id"] != sqlite["id"]
+
+
+def test_relevant_memory_has_strict_context_budget(monkeypatch, tmp_path):
+    """记忆数量和总字符数均有上限，单条过长记录不会被截成误导片段。"""
+    _use_memory_context(monkeypatch, tmp_path / "project")
+    store = InMemoryStore()
+    for index in range(10):
+        save_memory_record(
+            store, scope="user", memory_kind="preference",
+            content=f"偏好{index}：" + "简短" * 80, source="settings",
+        )
+    save_memory_record(
+        store, scope="project", memory_kind="preference",
+        content="长记忆" * 700, source="settings",
+    )
+    context = relevant_memory_context(store, "本轮任务")
+    assert len(context) <= memory_module.MEMORY_CONTEXT_MAX_CHARS
+    assert context.count("- user:") <= memory_module.MEMORY_CONTEXT_MAX_ITEMS
+    assert "长记忆" not in context
 
 
 def test_stale_revision_and_duplicate_content_are_rejected(monkeypatch, tmp_path):
