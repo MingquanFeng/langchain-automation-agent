@@ -23,6 +23,7 @@
 | GET | `/threads`、`/threads/messages` | 会话列表与检查点消息 |
 | DELETE | `/threads` | 删除会话及关联运行记录 |
 | GET | `/runs`、`/runs/{run_id}/checks`、`/runs/{run_id}/approvals` | 运行历史、开发检查与审批执行记录 |
+| GET | `/runs/{run_id}/calls`、`/runs/{run_id}/trace` | 逐次模型/工具调用；同一运行的汇总、调用与审批 JSON 导出 |
 | GET | `/metrics` | 按工作目录、会话和 UTC Unix 时间区间汇总已结束运行的用量与耗时 |
 | DELETE | `/runs/{run_id}`、`/runs` | 删除或清空运行历史 |
 | POST | `/repair/recover` | 核对并恢复中断的多文件修复组 |
@@ -32,6 +33,8 @@
 | POST、DELETE | `/tasks`、`/tasks/{name}` | 独立服务的定时任务增删；桌面托管服务禁用 |
 
 `/runs/{run_id}/approvals` 按当前工作区隔离，返回审批结果、工具执行状态、同一调用的命令状态及适用时的备份 ID；不返回完整工具参数或文件正文。旧运行没有审批记录时返回空列表。计划中的任务暂停与继续、工具和模型查询等接口，待对应功能实现时按当前 HTTP 和 `/ws` 边界增加。
+
+`/runs/{run_id}/calls` 与 `/runs/{run_id}/trace` 使用相同工作区隔离。逐次调用只含调用 ID、模型/工具类别、工具名、成功或失败、耗时、错误类型与可得 Token；不重复保存输入和输出。运行记录中的 `model_provider`、`model_name` 是任务开始时的模型配置。缺失用量与没有核实价格的费用保持 `null`。
 
 ### 19.3 本地通信安全
 

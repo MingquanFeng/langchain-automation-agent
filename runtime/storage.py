@@ -165,7 +165,9 @@ class RuntimeStore:
                         total_tokens INTEGER,
                         tool_calls INTEGER,
                         tool_errors INTEGER,
-                        tool_duration_ms INTEGER
+                        tool_duration_ms INTEGER,
+                        model_provider TEXT,
+                        model_name TEXT
                     )
                     """
                 )
@@ -187,6 +189,9 @@ class RuntimeStore:
                 ):
                     if name not in run_columns:
                         connection.execute(f"ALTER TABLE agent_runs ADD COLUMN {name} INTEGER")
+                for name in ("model_provider", "model_name"):
+                    if name not in run_columns:
+                        connection.execute(f"ALTER TABLE agent_runs ADD COLUMN {name} TEXT")
                 connection.execute(
                     "CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_runs_resume_source "
                     "ON agent_runs(resume_source_run_id) WHERE resume_source_run_id IS NOT NULL"
@@ -236,6 +241,28 @@ class RuntimeStore:
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS idx_command_executions_run_id "
                     "ON command_executions(run_id, id)"
+                )
+                # 只保存调用元数据；模型提示词、工具参数和返回正文不进入轨迹表。
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS run_call_records (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        run_id TEXT NOT NULL,
+                        call_id TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        duration_ms INTEGER NOT NULL,
+                        error_type TEXT,
+                        input_tokens INTEGER,
+                        output_tokens INTEGER,
+                        total_tokens INTEGER,
+                        finished_at REAL NOT NULL,
+                        UNIQUE (run_id, kind, call_id)
+                    )"""
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_run_call_records_run_id "
+                    "ON run_call_records(run_id, id)"
                 )
                 # 审批只保存决定和最小执行状态，不落完整参数或文件正文。
                 # 旧库增量建表；历史审批不回填为猜测的允许或拒绝。
@@ -411,6 +438,8 @@ class RuntimeStore:
         repair_source_run_id: str | None = None,
         repair_source_call_id: str | None = None,
         resume_source_run_id: str | None = None,
+        model_provider: str | None = None,
+        model_name: str | None = None,
     ) -> None:
         """登记一次 Agent 运行。
 
@@ -457,13 +486,15 @@ class RuntimeStore:
                 """
                 INSERT INTO agent_runs(
                     run_id, thread_id, task_name, trigger_source, instruction,
-                    status, started_at, resume_source_run_id
-                ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?)
+                    status, started_at, resume_source_run_id, model_provider, model_name
+                ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)
                 """,
                 (
                     run_id, thread_id, redact_sensitive_text(task_name), trigger,
                     redact_sensitive_text(instruction),
                     started_at if started_at is not None else time.time(), resume_source_run_id,
+                    redact_sensitive_text(model_provider) if model_provider is not None else None,
+                    redact_sensitive_text(model_name) if model_name is not None else None,
                 ),
             )
             if repair_source_run_id and repair_source_call_id:
@@ -473,6 +504,44 @@ class RuntimeStore:
                     (run_id, repair_source_run_id, repair_source_call_id, thread_id, workspace,
                      started_at if started_at is not None else time.time()),
                 )
+
+    def record_run_call(self, record: dict) -> None:
+        """即时保存一次模型或工具调用的最小元数据。"""
+        kind = record.get("kind")
+        status = record.get("status")
+        if kind not in {"model", "tool"} or status not in {"succeeded", "failed"}:
+            raise ValueError("调用轨迹类型或状态无效")
+        self.initialize()
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT INTO run_call_records "
+                "(run_id, call_id, kind, name, status, duration_ms, error_type, "
+                "input_tokens, output_tokens, total_tokens, finished_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (record["run_id"], record["call_id"], kind,
+                 redact_sensitive_text(record.get("name", "")), status,
+                 record["duration_ms"], record.get("error_type"),
+                 record.get("input_tokens"), record.get("output_tokens"),
+                 record.get("total_tokens"), time.time()),
+            )
+
+    def get_run_calls(self, run_id: str, *, workspace: str | None = None) -> list[dict] | None:
+        """先核对运行归属，再按完成顺序返回可展示的调用轨迹。"""
+        self.initialize()
+        scope, params = self._run_scope(workspace)
+        with self._connect() as connection:
+            owner = connection.execute(
+                f"SELECT 1 FROM agent_runs WHERE run_id = ? AND {scope}",
+                (run_id, *params),
+            ).fetchone()
+            if owner is None:
+                return None
+            rows = connection.execute(
+                "SELECT call_id, kind, name, status, duration_ms, error_type, "
+                "input_tokens, output_tokens, total_tokens, finished_at "
+                "FROM run_call_records WHERE run_id = ? ORDER BY id", (run_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def finish_run(
         self,
@@ -992,7 +1061,8 @@ class RuntimeStore:
                        status, output, error, started_at, finished_at,
                        duration_ms, message_count, resume_source_run_id,
                        model_calls, model_errors, model_duration_ms, input_tokens,
-                       output_tokens, total_tokens, tool_calls, tool_errors, tool_duration_ms
+                       output_tokens, total_tokens, tool_calls, tool_errors, tool_duration_ms,
+                       model_provider, model_name
                 FROM agent_runs
                 WHERE {scope}
                 ORDER BY started_at DESC, rowid DESC
@@ -1055,7 +1125,8 @@ class RuntimeStore:
                            status, output, error, started_at, finished_at,
                            duration_ms, message_count, resume_source_run_id,
                            model_calls, model_errors, model_duration_ms, input_tokens,
-                           output_tokens, total_tokens, tool_calls, tool_errors, tool_duration_ms
+                           output_tokens, total_tokens, tool_calls, tool_errors, tool_duration_ms,
+                           model_provider, model_name
                     FROM agent_runs WHERE run_id = ? AND {scope}""",
                 (run_id, *params),
             ).fetchone()
@@ -1112,6 +1183,7 @@ class RuntimeStore:
                 (run_id, run_id),
             )
             connection.execute("DELETE FROM approval_decisions WHERE run_id = ?", (run_id,))
+            connection.execute("DELETE FROM run_call_records WHERE run_id = ?", (run_id,))
             connection.execute(
                 "DELETE FROM repair_sessions WHERE repair_run_id = ? OR source_run_id = ?",
                 (run_id, run_id),
@@ -1178,6 +1250,9 @@ class RuntimeStore:
                     f"DELETE FROM approval_decisions WHERE run_id IN ({placeholders})", run_ids,
                 )
                 connection.execute(
+                    f"DELETE FROM run_call_records WHERE run_id IN ({placeholders})", run_ids,
+                )
+                connection.execute(
                     f"DELETE FROM repair_sessions WHERE repair_run_id IN ({placeholders}) OR source_run_id IN ({placeholders})",
                     (*run_ids, *run_ids),
                 )
@@ -1211,6 +1286,9 @@ class RuntimeStore:
                 )
                 connection.execute(
                     f"DELETE FROM approval_decisions WHERE run_id IN ({placeholders})", run_ids,
+                )
+                connection.execute(
+                    f"DELETE FROM run_call_records WHERE run_id IN ({placeholders})", run_ids,
                 )
                 connection.execute(
                     f"DELETE FROM repair_sessions WHERE repair_run_id IN ({placeholders}) OR source_run_id IN ({placeholders})",

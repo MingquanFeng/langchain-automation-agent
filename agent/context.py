@@ -259,6 +259,10 @@ class AgentContext:
     # 不属于会话状态，不能写入 Checkpointer。
     run_id: str = field(default="", repr=False, compare=False)
     metrics: RunMetrics = field(default_factory=RunMetrics, repr=False, compare=False)
+    # 托管入口用此回调即时保存最小调用轨迹；不进入 Checkpointer 或模型上下文。
+    on_call_record: Callable[[dict[str, Any]], None] | None = field(
+        default=None, repr=False, compare=False,
+    )
 
     # 仅由桌面端“修复此检查”入口注入，不进入会话检查点。
     repair_session: RepairSession | None = field(default=None, repr=False, compare=False)

@@ -213,6 +213,14 @@ def test_run_start_echoes_the_run_metadata(client):
     assert recorded["model_calls"] >= 1
     assert recorded["tool_calls"] >= 1
     assert recorded["total_tokens"] is None  # 假模型没有提供用量，不能写 0。
+    calls = client.get(f"/runs/{start['run_id']}/calls").json()
+    assert len([call for call in calls if call["kind"] == "model"]) == recorded["model_calls"]
+    assert len([call for call in calls if call["kind"] == "tool"]) == recorded["tool_calls"]
+    assert all(call["total_tokens"] is None for call in calls if call["kind"] == "model")
+    trace = client.get(f"/runs/{start['run_id']}/trace").json()
+    assert trace["run"]["run_id"] == start["run_id"]
+    assert trace["calls"] == calls
+    assert trace["approvals"] == []
 
 
 def test_artifacts_use_verified_record_and_current_disk_metadata(client, monkeypatch, tmp_path):

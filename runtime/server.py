@@ -442,6 +442,30 @@ def list_run_approvals(run_id: str, scope: HistoryScope = "current") -> list[dic
     return approvals
 
 
+@app.get("/runs/{run_id}/calls")
+def list_run_calls(run_id: str, scope: HistoryScope = "current") -> list[dict]:
+    """读取一次运行中模型和工具的最小调用轨迹。"""
+    calls = app.state.runtime_store.get_run_calls(run_id, workspace=_history_workspace(scope))
+    if calls is None:
+        raise HTTPException(status_code=404, detail="此范围内没有该运行记录")
+    return calls
+
+
+@app.get("/runs/{run_id}/trace")
+def get_run_trace(run_id: str, scope: HistoryScope = "current") -> dict:
+    """按同一工作区导出任务汇总、逐次调用与审批结果。"""
+    workspace = _history_workspace(scope)
+    store = app.state.runtime_store
+    run = store.get_run(run_id, workspace=workspace)
+    if run is None:
+        raise HTTPException(status_code=404, detail="此范围内没有该运行记录")
+    return {
+        "run": run,
+        "calls": store.get_run_calls(run_id, workspace=workspace),
+        "approvals": store.get_run_approvals(run_id, workspace=workspace),
+    }
+
+
 @app.post("/repair/recover")
 def recover_interrupted_repairs(request: Request) -> dict:
     """鉴权并确认工作区后恢复该目录的中断组，向工作台返回逐文件结果。"""
@@ -1154,6 +1178,7 @@ async def _handle_run_start(
         workspace=workspace,
         notify_channel=RUNTIME.notify_channel,
         repair_session=repair_session,
+        on_call_record=app.state.runtime_store.record_run_call,
     )
 
     try:
@@ -1174,6 +1199,8 @@ async def _handle_run_start(
                 instruction=run.instruction,
                 started_at=run.started_at,
                 workspace=workspace,
+                model_provider=MODEL.provider,
+                model_name=MODEL.model,
                 repair_source_run_id=repair_session.source_run_id if repair_session else None,
                 repair_source_call_id=repair_session.source_call_id if repair_session else None,
             ),
@@ -1261,6 +1288,7 @@ async def _handle_run_resume(
     ctx = AgentContext(
         task_name=source["task_name"], trigger="api", allow_write=False,
         workspace=workspace, notify_channel=RUNTIME.notify_channel,
+        on_call_record=store.record_run_call,
     )
     try:
         handle = manager.start(
@@ -1271,6 +1299,7 @@ async def _handle_run_resume(
                 run_id=run.run_id, thread_id=run.thread_id, task_name=run.task_name,
                 trigger=ctx.trigger, instruction=run.instruction, started_at=run.started_at,
                 workspace=workspace, resume_source_run_id=command.source_run_id,
+                model_provider=MODEL.provider, model_name=MODEL.model,
             ),
             on_terminal=lambda event: _record_terminal_event(store, event, ctx),
             on_approval=lambda run_id, call_id, name, outcome, decided_at: (

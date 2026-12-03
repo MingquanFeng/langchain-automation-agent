@@ -54,3 +54,37 @@ def test_missing_runtime_context_does_not_log_fake_zero(capsys):
         {"messages": [AIMessage(content="回复")]}, SimpleNamespace(context=None),
     )
     assert "用量不可用" in capsys.readouterr().out
+
+
+def test_call_trace_records_results_without_inputs_or_outputs():
+    """逐次轨迹保留用量和错误类型，不复制模型正文或工具参数。"""
+    records = []
+    ctx = AgentContext(run_id="run-trace", on_call_record=records.append)
+    middleware = TimingMiddleware()
+    request = SimpleNamespace(runtime=SimpleNamespace(context=ctx))
+    middleware.wrap_model_call(request, lambda _: ModelResponse(result=[AIMessage(
+        content="private model output",
+        usage_metadata={"input_tokens": 8, "output_tokens": 3, "total_tokens": 11},
+    )]))
+    tool_request = SimpleNamespace(
+        runtime=SimpleNamespace(context=ctx),
+        tool_call={"id": "call-one", "name": "read_file", "args": {"secret": "private input"}},
+    )
+    middleware.wrap_tool_call(tool_request, lambda _: ToolMessage(
+        content="private tool output", tool_call_id="call-one", status="error",
+    ))
+    assert [(item["kind"], item["status"]) for item in records] == [
+        ("model", "succeeded"), ("tool", "failed"),
+    ]
+    assert records[0]["total_tokens"] == 11
+    assert records[1]["call_id"] == "call-one"
+    assert records[1]["error_type"] == "ToolMessageError"
+    assert "private" not in str(records)
+    try:
+        middleware.wrap_model_call(request, lambda _: (_ for _ in ()).throw(TimeoutError("private failure")))
+    except TimeoutError:
+        pass
+    assert records[-1]["kind"] == "model"
+    assert records[-1]["status"] == "failed"
+    assert records[-1]["error_type"] == "TimeoutError"
+    assert "private failure" not in str(records)

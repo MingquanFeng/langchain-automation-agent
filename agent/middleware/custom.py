@@ -26,6 +26,7 @@ from typing import Any
 import logging
 import re
 import time
+import uuid
 
 # AgentMiddleware：所有自定义中间件的基类。
 # AgentState：钩子拿到的状态对象，state["messages"] 是消息列表。
@@ -263,13 +264,28 @@ class ContextInjectionMiddleware(AgentMiddleware):
 class TimingMiddleware(AgentMiddleware):
     """在本轮调用边界统计模型与工具，而非重复累计会话旧消息。"""
 
+    @staticmethod
+    def _save_call(ctx: AgentContext, record: dict[str, Any]) -> None:
+        """轨迹故障不改变已完成的模型或工具操作，也不保存输入输出。"""
+        if not ctx.run_id or ctx.on_call_record is None:
+            return
+        try:
+            ctx.on_call_record({"run_id": ctx.run_id, **record})
+        except Exception:
+            logger.exception("无法保存调用轨迹：%s", ctx.run_id)
+
     def wrap_model_call(self, request, handler):
         ctx = _ctx(request.runtime)
         started = time.perf_counter()
+        call_id = f"model-{uuid.uuid4().hex}"
         try:
             response = handler(request)
-        except Exception:
-            ctx.metrics.record_model(None, int((time.perf_counter() - started) * 1000), error=True)
+        except Exception as exc:
+            duration_ms = int((time.perf_counter() - started) * 1000)
+            ctx.metrics.record_model(None, duration_ms, error=True)
+            self._save_call(ctx, {"call_id": call_id, "kind": "model", "name": "",
+                                  "status": "failed", "duration_ms": duration_ms,
+                                  "error_type": type(exc).__name__})
             raise
         usages = [message.usage_metadata for message in response.result if isinstance(message, AIMessage)]
         usage = {
@@ -278,21 +294,38 @@ class TimingMiddleware(AgentMiddleware):
                               and item[key] >= 0 for item in usages) else None
             for key in ("input_tokens", "output_tokens", "total_tokens")
         }
-        ctx.metrics.record_model(usage, int((time.perf_counter() - started) * 1000))
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        ctx.metrics.record_model(usage, duration_ms)
+        self._save_call(ctx, {"call_id": call_id, "kind": "model", "name": "",
+                              "status": "succeeded", "duration_ms": duration_ms,
+                              "input_tokens": usage["input_tokens"],
+                              "output_tokens": usage["output_tokens"],
+                              "total_tokens": usage["total_tokens"]})
         return response
 
     def wrap_tool_call(self, request, handler):
         ctx = _ctx(request.runtime)
         started = time.perf_counter()
+        tool_call = getattr(request, "tool_call", None)
+        tool_call = tool_call if isinstance(tool_call, dict) else {}
+        call_id = str(tool_call.get("id") or f"tool-{uuid.uuid4().hex}")[:256]
+        name = str(tool_call.get("name") or "")[:128]
         try:
             result = handler(request)
-        except Exception:
-            ctx.metrics.record_tool(int((time.perf_counter() - started) * 1000), error=True)
+        except Exception as exc:
+            duration_ms = int((time.perf_counter() - started) * 1000)
+            ctx.metrics.record_tool(duration_ms, error=True)
+            self._save_call(ctx, {"call_id": call_id, "kind": "tool", "name": name,
+                                  "status": "failed", "duration_ms": duration_ms,
+                                  "error_type": type(exc).__name__})
             raise
-        ctx.metrics.record_tool(
-            int((time.perf_counter() - started) * 1000),
-            error=getattr(result, "status", None) == "error",
-        )
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        failed = getattr(result, "status", None) == "error"
+        ctx.metrics.record_tool(duration_ms, error=failed)
+        self._save_call(ctx, {"call_id": call_id, "kind": "tool", "name": name,
+                              "status": "failed" if failed else "succeeded",
+                              "duration_ms": duration_ms,
+                              "error_type": "ToolMessageError" if failed else None})
         return result
 
     def after_agent(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:

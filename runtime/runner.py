@@ -31,7 +31,7 @@ from typing import Any
 from langchain_core.messages import HumanMessage
 
 # RUNTIME：应用运行配置，这里主要取通知渠道。
-from agent.config import RUNTIME
+from agent.config import MODEL, RUNTIME
 
 # AgentContext：单次调用的运行时上下文结构。
 # Trigger：触发来源的字面量类型（schedule/api/cli/lab）。
@@ -180,8 +180,11 @@ def _execute_task(instruction, ctx, config, run_id, resolved_thread_id) -> dict[
             trigger=ctx.trigger,
             instruction=instruction,
             started_at=started_at,
+            model_provider=MODEL.provider,
+            model_name=MODEL.model,
         )
         recorded = True
+        ctx.on_call_record = store.record_run_call
     except Exception:
         # 本地历史库异常不应阻止 Agent 正常执行；服务端会记录诊断日志。
         logger.exception("无法登记 Agent 运行记录：%s", run_id)

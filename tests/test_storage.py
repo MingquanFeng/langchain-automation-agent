@@ -412,6 +412,38 @@ def test_run_metrics_migrate_and_aggregate_by_workspace_thread_and_time(tmp_path
     assert store.get_run("failed-timing", workspace=first)["duration_ms"] == 250
 
 
+def test_run_call_history_is_scoped_and_cleared_with_run(tmp_path):
+    """旧库兼容新增轨迹；只有所属目录可读，删除运行时清理调用。"""
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    workspace = str(tmp_path / "project")
+    store.start_run(run_id="trace", thread_id="trace-thread", task_name="核对",
+                    trigger="api", instruction="核对", workspace=workspace,
+                    model_provider="minimax", model_name="MiniMax-M3")
+    store.record_run_call({"run_id": "trace", "call_id": "model-one", "kind": "model",
+                           "name": "", "status": "failed", "duration_ms": 40,
+                           "error_type": "TimeoutError"})
+    assert store.get_run("trace", workspace=workspace)["model_name"] == "MiniMax-M3"
+    calls = RuntimeStore(store.path).get_run_calls("trace", workspace=workspace)
+    assert calls[0]["error_type"] == "TimeoutError"
+    assert calls[0]["total_tokens"] is None
+    assert "instruction" not in calls[0]
+    assert store.get_run_calls("trace", workspace=str(tmp_path / "elsewhere")) is None
+    store.finish_run("trace", status="failed")
+    assert store.delete_run("trace", workspace=workspace)
+    with store._connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM run_call_records").fetchone()[0] == 0
+    for run_id, thread_id in (("second", "second-thread"), ("third", "third-thread")):
+        store.start_run(run_id=run_id, thread_id=thread_id, task_name="核对",
+                        trigger="api", instruction="核对", workspace=workspace)
+        store.record_run_call({"run_id": run_id, "call_id": "model-one", "kind": "model",
+                               "name": "", "status": "succeeded", "duration_ms": 1})
+        store.finish_run(run_id, status="succeeded")
+    assert store.delete_runs_for_thread("second-thread") == 1
+    assert store.clear_runs(workspace=workspace) == 1
+    with store._connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM run_call_records").fetchone()[0] == 0
+
+
 def test_service_restart_marks_only_running_records_interrupted(tmp_path):
     """服务启动恢复只关闭未完成 run，不覆盖已成功的历史记录。"""
     store = RuntimeStore(tmp_path / "runtime.sqlite3")

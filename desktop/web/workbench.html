@@ -1787,6 +1787,29 @@
       instruction.textContent = run.instruction || "（没有任务指令）";
 
       item.append(header, instruction);
+      const metrics = document.createElement("details");
+      metrics.className = "history-output";
+      const metricsSummary = document.createElement("summary");
+      metricsSummary.textContent = `运行指标 · ${run.model_provider && run.model_name ? `${run.model_provider}/${run.model_name}` : "模型未知"}`;
+      const metricsBody = document.createElement("pre");
+      const known = (value, suffix = "") => value == null ? "未知" : `${value}${suffix}`;
+      metricsBody.textContent = [
+        `运行 ID：${run.run_id}`,
+        `模型调用：${known(run.model_calls)} 次；失败：${known(run.model_errors)} 次；耗时：${known(run.model_duration_ms, " 毫秒")}`,
+        `工具调用：${known(run.tool_calls)} 次；失败：${known(run.tool_errors)} 次；耗时：${known(run.tool_duration_ms, " 毫秒")}`,
+        `输入 Token：${known(run.input_tokens)}；输出 Token：${known(run.output_tokens)}；合计：${known(run.total_tokens)}`,
+        `估算费用：${run.estimated_cost == null ? "未知（没有已核实价格）" : run.estimated_cost}`,
+      ].join("\n");
+      const calls = document.createElement("div");
+      calls.textContent = "正在读取调用记录…";
+      metrics.append(metricsSummary, metricsBody, calls);
+      metrics.addEventListener("toggle", () => {
+        if (metrics.open && !metrics.dataset.loaded) {
+          metrics.dataset.loaded = "true";
+          void loadCallsForRun(run, calls, historyScope.value);
+        }
+      });
+      item.append(metrics);
       const checks = document.createElement("div");
       checks.className = "history-checks";
       checks.textContent = "正在读取检查记录…";
@@ -1975,6 +1998,28 @@
           ].join("\n");
           details.append(summary, body);
           container.append(details);
+        }
+      } catch (error) {
+        container.textContent = error.message;
+      }
+    }
+
+    async function loadCallsForRun(run, container, scope = "current") {
+      try {
+        const response = await serviceFetch(historyPath(`/runs/${encodeURIComponent(run.run_id)}/calls`, scope));
+        if (!response.ok) throw await apiError(response, "读取调用记录失败");
+        const calls = await response.json();
+        container.replaceChildren();
+        if (!calls.length) {
+          container.textContent = "没有逐次调用记录；旧运行可能未记录。";
+          return;
+        }
+        for (const call of calls) {
+          const line = document.createElement("div");
+          const tokens = call.kind === "model"
+            ? ` · Token ${call.total_tokens == null ? "未知" : call.total_tokens}` : "";
+          line.textContent = `${formatRunDate(call.finished_at * 1000)} · ${call.kind === "model" ? "模型" : call.name || "工具"} · ${call.status === "succeeded" ? "成功" : "失败"} · ${call.duration_ms} 毫秒${tokens}${call.error_type ? ` · ${call.error_type}` : ""}`;
+          container.append(line);
         }
       } catch (error) {
         container.textContent = error.message;
