@@ -58,14 +58,15 @@ def test_command_tool_requires_approval_even_with_legacy_write_permission():
     assert decide_tool_permission("run_command", allow_write=True) == "require_approval"
 
 
-@pytest.mark.parametrize("tool_name", ["write_file", "notify", "unregistered_tool"])
+@pytest.mark.parametrize("tool_name", ["write_file", "notify"])
 def test_legacy_write_permission_remains_an_explicit_override(tool_name):
     assert decide_tool_permission(tool_name, allow_write=True) == "allow"
 
 
 @pytest.mark.parametrize("tool_name", ["unregistered_tool", None])
-def test_unregistered_tools_are_denied_without_legacy_override(tool_name):
-    assert decide_tool_permission(tool_name, allow_write=False) == "deny"
+@pytest.mark.parametrize("allow_write", [False, True])
+def test_unregistered_tools_are_denied_even_with_legacy_override(tool_name, allow_write):
+    assert decide_tool_permission(tool_name, allow_write=allow_write) == "deny"
 
 
 @dataclass

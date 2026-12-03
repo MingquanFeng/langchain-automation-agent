@@ -315,7 +315,7 @@ def test_missing_stream_writer_is_silent():
     mw = EventBridgeMiddleware()
 
     class _Req:
-        tool_call = {"name": "ping", "args": {}, "id": "c1"}
+        tool_call = {"name": "read_file", "args": {}, "id": "c1"}
         tool = None
         state = {}
         class runtime:

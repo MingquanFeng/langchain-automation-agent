@@ -1,5 +1,9 @@
 # Skills 技能系统
 
+当前实现（P2-5 首个场景）：内置 `agent/skills/csv_analysis/SKILL.md` 用于 CSV 数据分析。只有本轮用户指令同时提出 CSV 与分析、统计、汇总或报告时，`ContextInjectionMiddleware` 才读取完整说明并加入本次模型系统上下文；普通任务不加载。说明不会写入会话历史。CSV 单元格和工具结果不能触发加载，也不能替代系统规则。使用现有 `read_csv`，保存报告仍经 `write_file` 的逐次审批。打包 sidecar 包含该内置说明。
+
+目前没有外部 Skill 安装、工作区 Skill 自动发现、脚本执行或管理 UI。下面是后续目标，不代表已实现。
+
 ## 10. Skills 技能系统
 
 ### 10.1 建设目标

@@ -99,12 +99,15 @@ def decide_tool_permission(
     `allow_write` 是旧入口使用的整轮授权开关。为了兼容 Python API、
     定时任务和旧版 WebSocket 客户端，显式设为 True 时仍放行工具；
     当前桌面工作台不发送这个开关，而是通过 `approval_handler` 对有副作用的
-    工具逐次确认。未分类工具在没有整轮显式授权时始终拒绝。
+    工具逐次确认。未分类工具即使有旧入口的整轮授权也始终拒绝。
     """
     name = tool_name or ""
     risk_level = TOOL_RISK_LEVELS.get(name)
     if risk_level is None:
         risk_level = INTERNAL_TOOL_RISK_LEVELS.get(name)
+    # 未登记工具没有经过风险审查；旧入口的整轮写权限也不能代替登记。
+    if risk_level is None:
+        return "deny"
     # 命令执行不能被旧的整轮 allow_write 绕过：它只在工作台获得本次授权
     # 后才会执行；没有 approval_handler 的入口默认拒绝。
     if risk_level == "workspace_command":
@@ -112,8 +115,6 @@ def decide_tool_permission(
     # 旧入口显式授权整轮写操作时，保持既有文件/通知兼容语义。
     if allow_write:
         return "allow"
-    if risk_level is None:
-        return "deny"
     if risk_level in {"read_only", "internal_state"}:
         return "allow"
     return "require_approval"

@@ -44,6 +44,7 @@ from langgraph.runtime import Runtime
 from ..context import AgentContext
 from ..memory import relevant_memory_context
 from ..tools.risk import decide_tool_permission
+from ..skills import skill_context_for
 from ..workspace import workspace_scope
 
 logger = logging.getLogger(__name__)
@@ -215,6 +216,10 @@ class ContextInjectionMiddleware(AgentMiddleware):
         )
         latest = next((message for message in reversed(request.messages)
                        if isinstance(message, HumanMessage) and isinstance(message.content, str)), None)
+        # 只按本轮用户指令选择内置 Skill。CSV 工具结果与单元格内容
+        # 都不能决定加载什么系统级说明，也不会写入会话历史。
+        if latest is not None:
+            extra += skill_context_for(latest.content)
         if request.runtime.store is not None and latest is not None:
             try:
                 with workspace_scope(ctx.workspace):

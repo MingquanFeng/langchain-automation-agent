@@ -90,6 +90,9 @@ def main() -> None:
         "automation-agent-runtime",
         "--paths",
         str(PROJECT_ROOT),
+        # 内置 Skill 是按需读取的文本资源；PyInstaller 不会仅凭 Python import 收集。
+        "--add-data",
+        f"{PROJECT_ROOT / 'agent' / 'skills'}:agent/skills",
         "--hidden-import",
         "langchain_deepseek",
         "--hidden-import",
