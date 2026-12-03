@@ -58,6 +58,13 @@ def test_command_tool_requires_approval_even_with_legacy_write_permission():
     assert decide_tool_permission("run_command", allow_write=True) == "require_approval"
 
 
+@pytest.mark.parametrize("tool_name", ["deepwiki_structure", "deepwiki_question"])
+@pytest.mark.parametrize("allow_write", [False, True])
+def test_external_mcp_calls_always_require_one_time_approval(tool_name, allow_write):
+    """旧整轮写权限也不能批准向第三方发送仓库名或问题。"""
+    assert decide_tool_permission(tool_name, allow_write=allow_write) == "require_approval"
+
+
 @pytest.mark.parametrize("tool_name", ["write_file", "notify"])
 def test_legacy_write_permission_remains_an_explicit_override(tool_name):
     assert decide_tool_permission(tool_name, allow_write=True) == "allow"

@@ -161,6 +161,18 @@ def test_tool_is_callable(tool, tmp_path, monkeypatch):
             timeout_seconds=10,
             runtime=SimpleNamespace(context=AgentContext(), tool_call_id="probe-command"),
         )
+    elif tool.name in {"deepwiki_structure", "deepwiki_question"}:
+        # 全工具枚举只验证调用契约；联网与返回格式另由 MCP 专项测试覆盖。
+        from agent.tools import deepwiki as deepwiki_mod
+
+        async def fake_query(*_args):
+            return "公开仓库文档"
+
+        monkeypatch.setattr(deepwiki_mod, "_call_deepwiki", fake_query)
+        call_args = {"repo_name": "modelcontextprotocol/python-sdk"}
+        if tool.name == "deepwiki_question":
+            call_args["question"] = "工具如何注册？"
+        result = tool.invoke(call_args)
     elif tool.name in {"edit_file", "edit_files", "restore_file_backup"}:
         if tool.name == "edit_files":
             args["edits"] = [{"path": "probe.txt", "old_text": "hello", "new_text": "world"}]
@@ -270,6 +282,40 @@ def test_read_csv_runs_in_read_only_agent_without_approval(tmp_path):
     assert parsed["columns"] == ["item", "amount"]
     assert parsed["rows"] == [["甲", "12"], ["乙", "8"]]
     assert approvals == []
+
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_deepwiki_mcp_requires_approval_before_network(monkeypatch, approved):
+    """正式 Agent 链路中，旧整轮写权限不能让 MCP 跳过本次审批。"""
+    from agent.tools import deepwiki as deepwiki_mod
+
+    sent = []
+    approvals = []
+
+    async def fake_query(name, repo_name, question=None):
+        sent.append((name, repo_name, question))
+        return "公开文档目录"
+
+    monkeypatch.setattr(deepwiki_mod, "_call_deepwiki", fake_query)
+    agent = build_agent(
+        model=make_model(
+            tool_call("deepwiki_structure", {"repo_name": "modelcontextprotocol/python-sdk"}, "mcp-call"),
+            AIMessage(content="查询结束。"),
+        ),
+        checkpointer=InMemorySaver(),
+    )
+    agent.invoke(
+        {"messages": [HumanMessage(content="查看公开仓库目录")]},
+        {"configurable": {"thread_id": f"deepwiki-{approved}"}},
+        context=AgentContext(
+            task_name="mcp", allow_write=True,
+            approval_handler=lambda name, call_id, args: approvals.append((name, call_id, args)) or approved,
+        ),
+    )
+    assert len(approvals) == 1
+    assert approvals[0][0:2] == ("deepwiki_structure", "mcp-call")
+    assert approvals[0][2]["repo_name"] == "modelcontextprotocol/python-sdk"
+    assert sent == ([("read_wiki_structure", "modelcontextprotocol/python-sdk", None)] if approved else [])
 
 
 @pytest.mark.parametrize("approved", [True, False], ids=["approved", "rejected"])

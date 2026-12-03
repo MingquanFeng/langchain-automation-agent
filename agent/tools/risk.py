@@ -20,6 +20,7 @@ ToolRiskLevel = Literal[
     "workspace_write",
     "workspace_command",
     "external_effect",
+    "external_read",
 ]
 PermissionDecision = Literal["allow", "require_approval", "deny"]
 
@@ -32,6 +33,7 @@ RISK_LEVELS: frozenset[str] = frozenset({
     "workspace_write",
     "workspace_command",
     "external_effect",
+    "external_read",
 })
 
 # 工具名到风险等级的映射，是权限策略读取风险信息的唯一来源。
@@ -41,6 +43,7 @@ RISK_LEVELS: frozenset[str] = frozenset({
 # persistent_state_write：修改应用自己的持久数据，例如长期记忆。
 # workspace_write：会在 Agent 工作目录内创建或修改文件。
 # external_effect：会向项目外部发送通知等信息，产生外部副作用。
+# external_read：把指定的公开仓库名或问题发送到外部服务读取资料。
 #
 # 新增工具时，在工具清单中注册后也要在这里登记；不要再另建一份
 # WRITE_TOOLS 名单，否则两份名单可能逐渐不一致。
@@ -75,6 +78,8 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     # 通知工具：可能向 webhook 接收方投递消息。
     "notify": "external_effect",
     "notify_summary": "external_effect",
+    "deepwiki_structure": "external_read",
+    "deepwiki_question": "external_read",
 }
 
 # 中间件提供的内部状态工具不属于 Agent 的业务工具清单，单独登记，
@@ -110,7 +115,7 @@ def decide_tool_permission(
         return "deny"
     # 命令执行不能被旧的整轮 allow_write 绕过：它只在工作台获得本次授权
     # 后才会执行；没有 approval_handler 的入口默认拒绝。
-    if risk_level == "workspace_command":
+    if risk_level in {"workspace_command", "external_read"}:
         return "require_approval"
     # 旧入口显式授权整轮写操作时，保持既有文件/通知兼容语义。
     if allow_write:
