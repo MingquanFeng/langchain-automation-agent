@@ -161,6 +161,9 @@ def test_tool_is_callable(tool, tmp_path, monkeypatch):
             timeout_seconds=10,
             runtime=SimpleNamespace(context=AgentContext(), tool_call_id="probe-command"),
         )
+    elif tool.name == "github_source":
+        # 全工具枚举只验证调用契约；专项测试验证实际请求与返回边界。
+        result = tool.invoke({"repo_name": "invalid", "ref": "v1", "path": "a.py"})
     elif tool.name in {"deepwiki_structure", "deepwiki_question"}:
         # 全工具枚举只验证调用契约；联网与返回格式另由 MCP 专项测试覆盖。
         from agent.tools import deepwiki as deepwiki_mod
@@ -316,6 +319,43 @@ def test_deepwiki_mcp_requires_approval_before_network(monkeypatch, approved):
     assert approvals[0][0:2] == ("deepwiki_structure", "mcp-call")
     assert approvals[0][2]["repo_name"] == "modelcontextprotocol/python-sdk"
     assert sent == ([("read_wiki_structure", "modelcontextprotocol/python-sdk", None)] if approved else [])
+
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_github_source_requires_approval_before_network(monkeypatch, approved):
+    """公开源码虽只读，仍须批准向外部发送仓库、版本与路径。"""
+    import httpx
+    from agent.tools import github_source as source_mod
+
+    sent = []
+    approvals = []
+    real_client = httpx.Client
+
+    def handle(request):
+        sent.append(str(request.url))
+        return httpx.Response(200, text="class ClientSession:\n    pass\n")
+
+    monkeypatch.setattr(source_mod.httpx, "Client", lambda **kwargs: real_client(
+        transport=httpx.MockTransport(handle), **kwargs,
+    ))
+    args = {"repo_name": "modelcontextprotocol/python-sdk", "ref": "v1.30.0", "path": "src/mcp/client/session.py"}
+    agent = build_agent(
+        model=make_model(tool_call("github_source", args, "source-call"), AIMessage(content="已核对。")),
+        checkpointer=InMemorySaver(),
+    )
+    agent.invoke(
+        {"messages": [HumanMessage(content="核对 v1.30.0 源码")]},
+        {"configurable": {"thread_id": f"github-source-{approved}"}},
+        context=AgentContext(
+            task_name="source", allow_write=True,
+            approval_handler=lambda name, call_id, display: approvals.append((name, call_id, display)) or approved,
+        ),
+    )
+    assert len(approvals) == 1
+    assert approvals[0][0:2] == ("github_source", "source-call")
+    assert approvals[0][2]["ref"] == "v1.30.0"
+    assert approvals[0][2]["path"] == "src/mcp/client/session.py"
+    assert sent == (["https://raw.githubusercontent.com/modelcontextprotocol/python-sdk/v1.30.0/src/mcp/client/session.py"] if approved else [])
 
 
 @pytest.mark.parametrize("approved", [True, False], ids=["approved", "rejected"])

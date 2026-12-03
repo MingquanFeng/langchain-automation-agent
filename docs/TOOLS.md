@@ -45,6 +45,12 @@
 | web_search | 搜索网络信息 |
 | fetch_url | 获取网页内容 |
 | download_file | 下载文件 |
+| github_source | 按公开仓库的精确版本读取源码行（已实现） |
+
+`github_source(repo_name, ref, path, start_line, max_lines)` 只访问固定的 GitHub
+源码域名，不跟随重定向。仓库必须是 `owner/repo`，版本不得含斜杠，路径不能
+越级；文件上限 256,000 字节、单次最多 120 行和 16,000 字符。每次联网调用
+都经统一审批，旧入口 `allow_write=True` 不放行。返回源码仍视为不可信外部数据。
 
 #### 文档与数据工具
 

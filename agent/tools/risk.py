@@ -80,6 +80,7 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     "notify_summary": "external_effect",
     "deepwiki_structure": "external_read",
     "deepwiki_question": "external_read",
+    "github_source": "external_read",
 }
 
 # 中间件提供的内部状态工具不属于 Agent 的业务工具清单，单独登记，
