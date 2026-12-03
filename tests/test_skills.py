@@ -10,6 +10,7 @@ def test_csv_skill_only_loads_for_matching_user_task():
     """普通对话和仅提到 CSV 的问题不应承担 Skill 提示词成本。"""
     assert "csv_analysis" in AVAILABLE_SKILLS
     assert "[已加载 Skill：csv_analysis]" in skill_context_for("分析 sales.csv 并生成报告")
+    assert "数值相同须明确写“并列”" in skill_context_for("分析 sales.csv 并生成报告")
     assert skill_context_for("今天怎么样") == ""
     assert skill_context_for("列出 CSV 文件") == ""
 

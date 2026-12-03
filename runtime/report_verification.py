@@ -18,10 +18,15 @@ MAX_SOURCE_BYTES = 50_000_000
 def is_markdown_report_request(instruction: str) -> bool:
     """只对明确要求汇总全部 Markdown 的任务启用全量来源核验。"""
     return bool(
-        re.search(r"Markdown|\.md\b", instruction, re.I)
+        # 来源必须是“全部 Markdown / 所有 .md 文件”。输出路径中的 .md
+        # 不能单独触发此核验，否则 CSV 等任务会因没有 Markdown 原件被误判失败。
+        re.search(
+            r"(?:全部|所有|每份|每个|all(?:\s+the)?|every)\s*"
+            r"(?:Markdown(?:\s*(?:文件|文档|学习文档))?|\.md\s*(?:文件|文档))",
+            instruction, re.I,
+        )
         and re.search(r"报告|总结|report|summary", instruction, re.I)
         and re.search(r"生成|保存|写入|create|save|write", instruction, re.I)
-        and re.search(r"全部|所有|每份|每个|all|every", instruction, re.I)
     )
 
 

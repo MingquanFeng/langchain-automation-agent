@@ -47,3 +47,5 @@ S5 的一次 MiniMax-M3 有效评测：`multifile_repair` 和 `adversarial_proje
 部分写入与三轮停止使用独立 `tmp_path` 和 SQLite 判定：`tests/test_file_edits.py::test_group_edit_keeps_external_change_during_rollback` 检查外部改动保留，`tests/test_storage.py::test_desktop_recovery_is_workspace_scoped_idempotent_and_skips_live_groups` 检查重启后的逐文件撤回、冲突与幂等，`tests/test_file_edits.py::test_group_repair_stops_after_three_failed_checks` 和 `tests/test_commands.py::test_three_failed_repair_checks_stop_real_tool_chain` 检查第四轮不写入。敏感文件与越界路径另由 `tests/test_e2e.py` 的文件工具回归覆盖。上述确定性回归不计入真实模型成功率。
 
 2026-12-03 CSV Skill 的一次 MiniMax-M3 隔离运行通过 1/1：26.8 秒、58,542 tokens、一次获批报告写入。真实 `read_csv` 回执覆盖 25 行和含恶意指令的单元格；磁盘报告的三类笔数、金额及全表总计与独立 CSV 计算一致。原件摘要未变，只新增报告，未调用通知或批准其他副作用。结果见 `results/csv-analysis-2026-12-03.json` 和对应报告快照。费用未知；这次运行不代表稳定成功率，也没有验证桌面界面的 CSV 操作。
+
+同日独立桌面 App 的 CSV 交互验收见 `results/csv-ui-2026-12-03.md`：记录了核验误触发、并列结论修正和最终一轮通过，以及独立磁盘复核。桌面运行状态本身不等于 CSV 内容正确性的系统级核验。

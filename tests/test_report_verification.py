@@ -82,6 +82,10 @@ def test_markdown_report_without_write_does_not_trust_model_claim(workspace):
 
 def test_only_explicit_markdown_report_tasks_activate_verification():
     assert is_markdown_report_request("分析所有 Markdown，生成学习总结报告")
+    assert is_markdown_report_request("汇总全部 .md 文件并写入报告")
+    assert not is_markdown_report_request(
+        "分析 sales.csv 全部数据行，按 category 汇总，写入 out/sales-analysis.md 报告"
+    )
     assert not is_markdown_report_request("读取 README.md，生成一份 Markdown 报告")
     assert not is_markdown_report_request("读取 README.md 并回答一个问题")
     assert not is_markdown_report_request("写一份普通周报")
