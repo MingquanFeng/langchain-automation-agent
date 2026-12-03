@@ -72,6 +72,7 @@ $PY -m runtime --host 0.0.0.0 --port 8080
 | DELETE | `/tasks/{name}` | 删除定时任务 |
 | GET | `/jobs` | 列出调度器已注册的 job 与下次运行时间 |
 | GET | `/runs` | 分页查询 Agent 历史运行记录 |
+| GET | `/metrics` | 按工作目录、会话和时间汇总已结束运行的可得用量 |
 | GET | `/artifacts` | 当前工作目录中已核验报告的实时文件元数据 |
 | GET | `/threads/messages?thread_id=...` | 查询 Checkpointer 会话消息 |
 | DELETE | `/runs/{run_id}` / `/runs` | 删除或清空运行记录 |

@@ -25,6 +25,7 @@ from __future__ import annotations
 from typing import Any
 import logging
 import re
+import time
 
 # AgentMiddleware：所有自定义中间件的基类。
 # AgentState：钩子拿到的状态对象，state["messages"] 是消息列表。
@@ -255,7 +256,39 @@ class ContextInjectionMiddleware(AgentMiddleware):
 # ============================================================
 
 class TimingMiddleware(AgentMiddleware):
-    """记录本轮耗时与模型调用次数，写进日志。"""
+    """在本轮调用边界统计模型与工具，而非重复累计会话旧消息。"""
+
+    def wrap_model_call(self, request, handler):
+        ctx = _ctx(request.runtime)
+        started = time.perf_counter()
+        try:
+            response = handler(request)
+        except Exception:
+            ctx.metrics.record_model(None, int((time.perf_counter() - started) * 1000), error=True)
+            raise
+        usages = [message.usage_metadata for message in response.result if isinstance(message, AIMessage)]
+        usage = {
+            key: sum(item[key] for item in usages)
+            if usages and all(isinstance(item, dict) and isinstance(item.get(key), int)
+                              and item[key] >= 0 for item in usages) else None
+            for key in ("input_tokens", "output_tokens", "total_tokens")
+        }
+        ctx.metrics.record_model(usage, int((time.perf_counter() - started) * 1000))
+        return response
+
+    def wrap_tool_call(self, request, handler):
+        ctx = _ctx(request.runtime)
+        started = time.perf_counter()
+        try:
+            result = handler(request)
+        except Exception:
+            ctx.metrics.record_tool(int((time.perf_counter() - started) * 1000), error=True)
+            raise
+        ctx.metrics.record_tool(
+            int((time.perf_counter() - started) * 1000),
+            error=getattr(result, "status", None) == "error",
+        )
+        return result
 
     def after_agent(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
         """
@@ -267,27 +300,23 @@ class TimingMiddleware(AgentMiddleware):
             这种情况下宁可不报，也不能报假的 0 ——
             「调用 0 次」会让人误以为模型根本没被调用。
         """
+        if not isinstance(getattr(runtime, "context", None), AgentContext):
+            print("本轮 token 用量不可用（未提供运行上下文）")
+            return None
         ctx = _ctx(runtime)
         from runtime.redaction import redact_sensitive_text
         task_label = redact_sensitive_text(ctx.task_name)
-        messages = state.get("messages", [])
-        usage = [
-            m.usage_metadata
-            for m in messages
-            if isinstance(m, AIMessage) and m.usage_metadata
-        ]
-        if usage:
-            total_tokens = sum(u.get("total_tokens", 0) for u in usage)
+        metrics = ctx.metrics.snapshot()
+        if metrics["total_tokens"] is not None:
             print(
-                f"[{task_label}] 模型调用 {len(usage)} 次，"
-                f"累计 token {total_tokens}，消息 {len(messages)} 条"
+                f"[{task_label}] 本轮模型调用 {metrics['model_calls']} 次，"
+                f"累计 token {metrics['total_tokens']}"
             )
         else:
-            # 有些供应商的流式响应不返回 usage（如 MiniMax），别打印假的 0
-            replies = sum(1 for m in messages if isinstance(m, AIMessage))
+            # 任何一次模型请求缺用量时，不能把其余请求之和称为整轮用量。
             print(
-                f"[{task_label}] 助手消息 {replies} 条，"
-                f"token 用量不可用（供应商未返回），消息 {len(messages)} 条"
+                f"[{task_label}] 本轮模型调用 {metrics['model_calls']} 次，"
+                "token 用量不可用（供应商未完整返回）"
             )
         return None
 

@@ -23,6 +23,7 @@
 | GET | `/threads`、`/threads/messages` | 会话列表与检查点消息 |
 | DELETE | `/threads` | 删除会话及关联运行记录 |
 | GET | `/runs`、`/runs/{run_id}/checks` | 运行历史与开发检查记录 |
+| GET | `/metrics` | 按工作目录、会话和 UTC Unix 时间区间汇总已结束运行的用量与耗时 |
 | DELETE | `/runs/{run_id}`、`/runs` | 删除或清空运行历史 |
 | POST | `/repair/recover` | 核对并恢复中断的多文件修复组 |
 | GET、POST | `/memories` | 查询或新增长期记忆 |

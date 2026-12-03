@@ -362,6 +362,56 @@ def test_existing_run_database_adds_verified_report_column(tmp_path):
     assert store.list_verified_reports(workspace=workspace)[0]["verified_report_path"] == f"{workspace}/summary.md"
 
 
+def test_run_metrics_migrate_and_aggregate_by_workspace_thread_and_time(tmp_path):
+    """旧库可升级；单次记录和会话、时间汇总均不跨工作区。"""
+    database = tmp_path / "runtime.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TABLE agent_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, "
+            "task_name TEXT NOT NULL, trigger_source TEXT NOT NULL, instruction TEXT NOT NULL, "
+            "status TEXT NOT NULL, output TEXT NOT NULL DEFAULT '', error TEXT, "
+            "started_at REAL NOT NULL, finished_at REAL, duration_ms INTEGER, "
+            "message_count INTEGER, resume_source_run_id TEXT)"
+        )
+    store = RuntimeStore(database)
+    first = str(tmp_path / "first")
+    other = str(tmp_path / "other")
+    for run_id, thread, workspace, started in (
+        ("one", "same", first, 100.0),
+        ("two", "same", first, 200.0),
+        ("outside", "different", other, 150.0),
+    ):
+        store.start_run(run_id=run_id, thread_id=thread, task_name="metric",
+                        trigger="api", instruction="check", workspace=workspace, started_at=started)
+        store.finish_run(run_id, status="succeeded", duration_ms=10,
+                         metrics={"model_calls": 1, "model_errors": 0, "model_duration_ms": 7,
+                                  "input_tokens": 2, "output_tokens": 3, "total_tokens": 5,
+                                  "tool_calls": 1, "tool_errors": 0, "tool_duration_ms": 2})
+    assert store.get_run("one", workspace=first)["total_tokens"] == 5
+    summary = store.summarize_runs(workspace=first, thread_id="same")
+    assert summary["runs"] == 2
+    assert summary["total_tokens"] == 10
+    assert summary["tool_calls"] == 2
+    assert summary["estimated_cost"] is None
+    assert store.get_run("one", workspace=first)["estimated_cost"] is None
+    assert store.summarize_runs(workspace=first, started_after=150, started_before=250)["runs"] == 1
+    assert store.summarize_runs(workspace=other)["runs"] == 1
+
+    store.start_run(run_id="unknown", thread_id="same", task_name="old",
+                    trigger="api", instruction="check", workspace=first, started_at=300)
+    store.finish_run("unknown", status="failed", duration_ms=5)
+    mixed = store.summarize_runs(workspace=first, thread_id="same")
+    assert mixed["runs"] == 3 and mixed["failed"] == 1
+    assert mixed["duration_ms"] == 25
+    assert mixed["total_tokens"] is None
+    assert mixed["model_calls"] is None
+
+    store.start_run(run_id="failed-timing", thread_id="timing", task_name="失败耗时",
+                    trigger="api", instruction="check", workspace=first, started_at=400)
+    store.finish_run("failed-timing", status="failed", finished_at=400.25)
+    assert store.get_run("failed-timing", workspace=first)["duration_ms"] == 250
+
+
 def test_service_restart_marks_only_running_records_interrupted(tmp_path):
     """服务启动恢复只关闭未完成 run，不覆盖已成功的历史记录。"""
     store = RuntimeStore(tmp_path / "runtime.sqlite3")

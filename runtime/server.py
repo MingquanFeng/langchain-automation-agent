@@ -355,6 +355,24 @@ def list_agent_runs(
     return app.state.runtime_store.list_runs(limit=limit, offset=offset, workspace=_history_workspace(scope))
 
 
+@app.get("/metrics")
+def run_metrics(
+    thread_id: str | None = Query(default=None, min_length=1, max_length=256),
+    started_after: float | None = Query(default=None, ge=0),
+    started_before: float | None = Query(default=None, ge=0),
+    scope: HistoryScope = "current",
+) -> dict:
+    """按当前工作区、会话和 UTC Unix 时间区间汇总已结束运行。"""
+    if started_after is not None and started_before is not None and started_after >= started_before:
+        raise HTTPException(status_code=422, detail="开始时间必须早于结束时间")
+    if thread_id is not None:
+        _check_thread_scope(thread_id, scope)
+    return app.state.runtime_store.summarize_runs(
+        workspace=_history_workspace(scope), thread_id=thread_id,
+        started_after=started_after, started_before=started_before,
+    )
+
+
 @app.get("/runs/{run_id}")
 def get_agent_run(run_id: str, scope: HistoryScope = "current") -> dict:
     """断线后按 ID 查询真实落库状态，不依据断线时的客户端推测。"""
@@ -1148,7 +1166,7 @@ async def _handle_run_start(
                 repair_source_call_id=repair_session.source_call_id if repair_session else None,
             ),
             on_terminal=lambda event: _record_terminal_event(
-                app.state.runtime_store, event
+                app.state.runtime_store, event, ctx
             ),
         )
     except (RunBusyError, ThreadWorkspaceConflict) as exc:
@@ -1236,7 +1254,7 @@ async def _handle_run_resume(
                 trigger=ctx.trigger, instruction=run.instruction, started_at=run.started_at,
                 workspace=workspace, resume_source_run_id=command.source_run_id,
             ),
-            on_terminal=lambda event: _record_terminal_event(store, event),
+            on_terminal=lambda event: _record_terminal_event(store, event, ctx),
         )
     except (RunBusyError, ThreadWorkspaceConflict) as exc:
         await queue.put(RunError(run_id="", message=str(exc)))
@@ -1251,7 +1269,7 @@ async def _handle_run_resume(
     ))
 
 
-def _record_terminal_event(store, event: BaseEvent) -> None:
+def _record_terminal_event(store, event: BaseEvent, ctx: AgentContext | None = None) -> None:
     """把 WebSocket run 的最终事件同步到本地运行记录。"""
     verification = None
     if event.type == "run.end":
@@ -1280,6 +1298,7 @@ def _record_terminal_event(store, event: BaseEvent) -> None:
             message_count=getattr(event, "messages", None),
             verified_report_path=(verification.path if verification is not None
                                   and verification.status == "passed" else None),
+            metrics=ctx.metrics.snapshot() if ctx is not None else None,
         )
     except Exception:
         # 运行记录写入失败不能中断事件推送或改变 Agent 的实际结果。

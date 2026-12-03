@@ -209,6 +209,10 @@ def test_run_start_echoes_the_run_metadata(client):
     assert start["task_name"] == "列文件"
     assert start["thread_id"] == "my-chat"
     assert start["instruction"] == "列出数据目录下的文件"
+    recorded = server_mod.app.state.runtime_store.get_run(start["run_id"])
+    assert recorded["model_calls"] >= 1
+    assert recorded["tool_calls"] >= 1
+    assert recorded["total_tokens"] is None  # 假模型没有提供用量，不能写 0。
 
 
 def test_artifacts_use_verified_record_and_current_disk_metadata(client, monkeypatch, tmp_path):
@@ -700,6 +704,7 @@ def test_desktop_http_requires_token_but_allows_health_and_preflight(client, des
     }
     for method, path in (
         ("GET", "/runs"),
+        ("GET", "/metrics"),
         ("GET", "/artifacts"),
         ("GET", "/runs/nonexistent"),
         ("GET", "/threads"),
@@ -726,6 +731,30 @@ def test_desktop_http_requires_token_but_allows_health_and_preflight(client, des
     assert response.headers["cache-control"] == "no-store"
     assert client.get("/runs", headers={**headers, "X-Agent-Workspace": str(Path(__file__).parent)}).status_code == 400
     assert client.delete("/tasks/example", headers=headers).status_code == 403
+
+
+def test_metrics_endpoint_uses_current_workspace_and_time_filter(client, desktop_access):
+    """汇总接口复用桌面认证与工作区边界。"""
+    from agent.tools.files import SANDBOX
+
+    store = server_mod.app.state.runtime_store
+    workspace = str(SANDBOX.resolve())
+    run_id = f"metric-{uuid.uuid4().hex}"
+    store.start_run(run_id=run_id, thread_id=f"metric-thread-{run_id}", task_name="指标",
+                    trigger="api", instruction="只读", workspace=workspace, started_at=100)
+    store.finish_run(run_id, status="succeeded", duration_ms=50,
+                     metrics={"model_calls": 1, "model_errors": 0, "model_duration_ms": 40,
+                              "input_tokens": None, "output_tokens": None, "total_tokens": None,
+                              "tool_calls": 1, "tool_errors": 0, "tool_duration_ms": 5})
+    headers = {"Authorization": f"Bearer {desktop_access.token}"}
+    result = client.get("/metrics", params={"thread_id": f"metric-thread-{run_id}",
+                                            "started_after": 50, "started_before": 150},
+                        headers=headers)
+    assert result.status_code == 200
+    assert result.json()["runs"] == 1
+    assert result.json()["total_tokens"] is None
+    assert client.get("/metrics", params={"started_after": 150, "started_before": 50},
+                      headers=headers).status_code == 422
 
 
 def test_run_status_lookup_is_exact_and_workspace_scoped(client, desktop_access):

@@ -78,6 +78,56 @@ class RepairSession:
             self.terminal_status = status
             self.terminal_message = message
 
+
+@dataclass
+class RunMetrics:
+    """只保存本次运行的计数；工具并行执行时由锁保护累计值。"""
+
+    model_calls: int = 0
+    model_errors: int = 0
+    model_duration_ms: int = 0
+    input_tokens: int | None = 0
+    output_tokens: int | None = 0
+    total_tokens: int | None = 0
+    tool_calls: int = 0
+    tool_errors: int = 0
+    tool_duration_ms: int = 0
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+
+    def record_model(self, usage: dict | None, duration_ms: int, *, error: bool = False) -> None:
+        """一次模型请求只记一次；缺失的用量不能被后续已知请求补成假总数。"""
+        with self._lock:
+            self.model_calls += 1
+            self.model_errors += int(error)
+            self.model_duration_ms += duration_ms
+            for key in ("input_tokens", "output_tokens", "total_tokens"):
+                current = getattr(self, key)
+                value = usage.get(key) if isinstance(usage, dict) else None
+                setattr(self, key, current + value if current is not None
+                        and isinstance(value, int) and value >= 0 else None)
+
+    def record_tool(self, duration_ms: int, *, error: bool = False) -> None:
+        """统计进入实际工具执行阶段的调用；审批拒绝不算工具执行。"""
+        with self._lock:
+            self.tool_calls += 1
+            self.tool_errors += int(error)
+            self.tool_duration_ms += duration_ms
+
+    def snapshot(self) -> dict[str, int | None]:
+        """取一次一致快照，供运行终态持久化。"""
+        with self._lock:
+            return {
+                "model_calls": self.model_calls,
+                "model_errors": self.model_errors,
+                "model_duration_ms": self.model_duration_ms,
+                "input_tokens": self.input_tokens,
+                "output_tokens": self.output_tokens,
+                "total_tokens": self.total_tokens,
+                "tool_calls": self.tool_calls,
+                "tool_errors": self.tool_errors,
+                "tool_duration_ms": self.tool_duration_ms,
+            }
+
 # 各取值的含义：
 #
 # schedule：定时调度器触发（runtime/scheduler.py）。
@@ -208,6 +258,7 @@ class AgentContext:
     # 本次执行的短生命周期标识。命令工具用它把审计记录关联到运行历史；
     # 不属于会话状态，不能写入 Checkpointer。
     run_id: str = field(default="", repr=False, compare=False)
+    metrics: RunMetrics = field(default_factory=RunMetrics, repr=False, compare=False)
 
     # 仅由桌面端“修复此检查”入口注入，不进入会话检查点。
     repair_session: RepairSession | None = field(default=None, repr=False, compare=False)

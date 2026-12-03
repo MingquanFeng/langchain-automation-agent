@@ -223,6 +223,7 @@ def _execute_task(instruction, ctx, config, run_id, resolved_thread_id) -> dict[
                     status="cancelled" if cancelled else "failed",
                     error="用户取消" if cancelled else f"{type(exc).__name__}: {exc}",
                     duration_ms=int((time.time() - started_at) * 1000),
+                    metrics=ctx.metrics.snapshot(),
                 )
             except Exception:
                 logger.exception("无法保存 Agent 运行错误：%s", run_id)
@@ -242,6 +243,7 @@ def _execute_task(instruction, ctx, config, run_id, resolved_thread_id) -> dict[
                 output=output if isinstance(output, str) else str(output),
                 duration_ms=int((time.time() - started_at) * 1000),
                 message_count=message_count,
+                metrics=ctx.metrics.snapshot(),
             )
         except Exception:
             logger.exception("无法保存 Agent 运行结果：%s", run_id)

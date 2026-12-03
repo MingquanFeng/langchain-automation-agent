@@ -156,7 +156,16 @@ class RuntimeStore:
                         duration_ms INTEGER,
                         message_count INTEGER,
                         resume_source_run_id TEXT,
-                        verified_report_path TEXT
+                        verified_report_path TEXT,
+                        model_calls INTEGER,
+                        model_errors INTEGER,
+                        model_duration_ms INTEGER,
+                        input_tokens INTEGER,
+                        output_tokens INTEGER,
+                        total_tokens INTEGER,
+                        tool_calls INTEGER,
+                        tool_errors INTEGER,
+                        tool_duration_ms INTEGER
                     )
                     """
                 )
@@ -172,6 +181,12 @@ class RuntimeStore:
                     connection.execute("ALTER TABLE agent_runs ADD COLUMN resume_source_run_id TEXT")
                 if "verified_report_path" not in run_columns:
                     connection.execute("ALTER TABLE agent_runs ADD COLUMN verified_report_path TEXT")
+                for name in (
+                    "model_calls", "model_errors", "model_duration_ms", "input_tokens",
+                    "output_tokens", "total_tokens", "tool_calls", "tool_errors", "tool_duration_ms",
+                ):
+                    if name not in run_columns:
+                        connection.execute(f"ALTER TABLE agent_runs ADD COLUMN {name} INTEGER")
                 connection.execute(
                     "CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_runs_resume_source "
                     "ON agent_runs(resume_source_run_id) WHERE resume_source_run_id IS NOT NULL"
@@ -452,6 +467,7 @@ class RuntimeStore:
         message_count: int | None = None,
         finished_at: float | None = None,
         verified_report_path: str | None = None,
+        metrics: dict[str, int | None] | None = None,
     ) -> bool:
         """更新运行终态与结果。
 
@@ -467,21 +483,31 @@ class RuntimeStore:
             记录不存在或已经是终态。终态一经写入不能被迟到的错误覆盖。
         """
         self.initialize()
+        metrics = metrics or {}
+        completed_at = finished_at if finished_at is not None else time.time()
         with self._connect() as connection:
             cursor = connection.execute(
                 """
                 UPDATE agent_runs
-                SET status = ?, output = ?, error = ?, duration_ms = ?,
-                    message_count = ?, finished_at = ?, verified_report_path = ?
+                SET status = ?, output = ?, error = ?,
+                    duration_ms = COALESCE(?, MAX(0, CAST((? - started_at) * 1000 AS INTEGER))),
+                    message_count = ?, finished_at = ?, verified_report_path = ?,
+                    model_calls = ?, model_errors = ?, model_duration_ms = ?,
+                    input_tokens = ?, output_tokens = ?, total_tokens = ?,
+                    tool_calls = ?, tool_errors = ?, tool_duration_ms = ?
                 WHERE run_id = ?
                   AND status = 'running'
                 """,
                 (
                     status, redact_sensitive_text(output),
                     redact_sensitive_text(error) if error is not None else None,
-                    duration_ms, message_count,
-                    finished_at if finished_at is not None else time.time(),
-                    verified_report_path if status == "succeeded" else None, run_id,
+                    duration_ms, completed_at, message_count, completed_at,
+                    verified_report_path if status == "succeeded" else None,
+                    *(metrics.get(key) for key in (
+                        "model_calls", "model_errors", "model_duration_ms", "input_tokens",
+                        "output_tokens", "total_tokens", "tool_calls", "tool_errors", "tool_duration_ms",
+                    )),
+                    run_id,
                 ),
             )
             return cursor.rowcount > 0
@@ -876,7 +902,9 @@ class RuntimeStore:
                 f"""
                 SELECT run_id, thread_id, task_name, trigger_source, instruction,
                        status, output, error, started_at, finished_at,
-                       duration_ms, message_count, resume_source_run_id
+                       duration_ms, message_count, resume_source_run_id,
+                       model_calls, model_errors, model_duration_ms, input_tokens,
+                       output_tokens, total_tokens, tool_calls, tool_errors, tool_duration_ms
                 FROM agent_runs
                 WHERE {scope}
                 ORDER BY started_at DESC, rowid DESC
@@ -886,6 +914,49 @@ class RuntimeStore:
             ).fetchall()
         return [self._serialize_run(row) for row in rows]
 
+    def summarize_runs(
+        self, *, workspace: str | None = None, thread_id: str | None = None,
+        started_after: float | None = None, started_before: float | None = None,
+    ) -> dict[str, int | None]:
+        """对同一批已结束记录按工作区、会话及开始时间复算指标。"""
+        self.initialize()
+        scope, params = self._run_scope(workspace)
+        conditions = [scope, "status != 'running'"]
+        values: list = list(params)
+        if thread_id is not None:
+            conditions.append("thread_id = ?")
+            values.append(thread_id)
+        if started_after is not None:
+            conditions.append("started_at >= ?")
+            values.append(started_after)
+        if started_before is not None:
+            conditions.append("started_at < ?")
+            values.append(started_before)
+        fields = (
+            "duration_ms", "model_calls", "model_errors", "model_duration_ms",
+            "input_tokens", "output_tokens", "total_tokens", "tool_calls",
+            "tool_errors", "tool_duration_ms",
+        )
+        sums = ", ".join(f"SUM({field}) AS {field}, COUNT({field}) AS {field}_known"
+                          for field in fields)
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) AS runs, "
+                "SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) AS succeeded, "
+                "SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed, "
+                f"{sums} FROM agent_runs WHERE {' AND '.join(conditions)}",
+                values,
+            ).fetchone()
+        count = row["runs"]
+        result: dict[str, int | None] = {
+            "runs": count, "succeeded": row["succeeded"] or 0,
+            "failed": row["failed"] or 0, "estimated_cost": None,
+        }
+        for field in fields:
+            # 老记录或供应商缺用量时整组显示未知，不把部分已知值当作总数。
+            result[field] = row[field] if count and row[f"{field}_known"] == count else None
+        return result
+
     def get_run(self, run_id: str, *, workspace: str | None = None) -> dict | None:
         """按精确 run_id 查询终态；沿用历史列表的工作区隔离与脱敏序列化。"""
         self.initialize()
@@ -894,7 +965,9 @@ class RuntimeStore:
             row = connection.execute(
                 f"""SELECT run_id, thread_id, task_name, trigger_source, instruction,
                            status, output, error, started_at, finished_at,
-                           duration_ms, message_count, resume_source_run_id
+                           duration_ms, message_count, resume_source_run_id,
+                           model_calls, model_errors, model_duration_ms, input_tokens,
+                           output_tokens, total_tokens, tool_calls, tool_errors, tool_duration_ms
                     FROM agent_runs WHERE run_id = ? AND {scope}""",
                 (run_id, *params),
             ).fetchone()
@@ -1055,6 +1128,7 @@ class RuntimeStore:
     def _serialize_run(row: sqlite3.Row) -> dict:
         """把 SQLite 行转成 API 可直接返回的字典。"""
         result = dict(row)
+        result["estimated_cost"] = None  # 没有经核实的价格表，不推测费用。
 
         # 避免 API 字段名暴露数据库内部命名。
         result["trigger"] = result.pop("trigger_source")
