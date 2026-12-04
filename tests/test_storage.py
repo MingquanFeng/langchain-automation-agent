@@ -444,6 +444,43 @@ def test_run_call_history_is_scoped_and_cleared_with_run(tmp_path):
         assert connection.execute("SELECT COUNT(*) FROM run_call_records").fetchone()[0] == 0
 
 
+def test_legacy_call_trace_migration_preserves_rows_and_accepts_retry(tmp_path):
+    """旧唯一键移除后，原记录与同 call_id 的新尝试都可追溯。"""
+    database = tmp_path / "runtime.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            """CREATE TABLE run_call_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL, call_id TEXT NOT NULL, kind TEXT NOT NULL,
+                name TEXT NOT NULL, status TEXT NOT NULL, duration_ms INTEGER NOT NULL,
+                error_type TEXT, input_tokens INTEGER, output_tokens INTEGER,
+                total_tokens INTEGER, finished_at REAL NOT NULL,
+                UNIQUE (run_id, kind, call_id)
+            )"""
+        )
+        connection.execute(
+            "INSERT INTO run_call_records "
+            "(id, run_id, call_id, kind, name, status, duration_ms, finished_at) "
+            "VALUES (9, 'legacy', 'read-1', 'tool', 'list_files', 'failed', 3, 100)"
+        )
+    store = RuntimeStore(database)
+    store.initialize()
+    store.start_run(run_id="legacy", thread_id="legacy", task_name="旧任务",
+                    trigger="lab", instruction="列文件", workspace=str(tmp_path))
+    store.record_run_call({"run_id": "legacy", "call_id": "read-1", "kind": "tool",
+                           "name": "list_files", "status": "succeeded", "duration_ms": 4})
+    RuntimeStore(database).initialize()  # 重启后迁移不能再次重建或丢记录。
+    calls = store.get_run_calls("legacy", workspace=str(tmp_path))
+    assert [(call["call_id"], call["status"]) for call in calls] == [
+        ("read-1", "failed"), ("read-1", "succeeded"),
+    ]
+    with store._connect() as connection:
+        ids = [row[0] for row in connection.execute(
+            "SELECT id FROM run_call_records WHERE run_id = 'legacy' ORDER BY id"
+        )]
+    assert ids[0] == 9 and ids[1] > 9
+
+
 def test_service_restart_marks_only_running_records_interrupted(tmp_path):
     """服务启动恢复只关闭未完成 run，不覆盖已成功的历史记录。"""
     store = RuntimeStore(tmp_path / "runtime.sqlite3")

@@ -256,10 +256,35 @@ class RuntimeStore:
                         input_tokens INTEGER,
                         output_tokens INTEGER,
                         total_tokens INTEGER,
-                        finished_at REAL NOT NULL,
-                        UNIQUE (run_id, kind, call_id)
+                        finished_at REAL NOT NULL
                     )"""
                 )
+                # 旧库把工具 call_id 当作逐次轨迹的唯一键；只读工具重试会沿用
+                # 同一个 call_id。保留自增 id 作为每次尝试的身份，并在事务内
+                # 原样搬迁旧记录，避免第二次尝试丢失。
+                unique_call_id = any(
+                    row["unique"] and [column["name"] for column in connection.execute(
+                        f"PRAGMA index_info({row['name']})"
+                    )] == ["run_id", "kind", "call_id"]
+                    for row in connection.execute("PRAGMA index_list(run_call_records)")
+                )
+                if unique_call_id:
+                    connection.execute(
+                        """CREATE TABLE run_call_records_new (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            run_id TEXT NOT NULL, call_id TEXT NOT NULL,
+                            kind TEXT NOT NULL, name TEXT NOT NULL,
+                            status TEXT NOT NULL, duration_ms INTEGER NOT NULL,
+                            error_type TEXT, input_tokens INTEGER,
+                            output_tokens INTEGER, total_tokens INTEGER,
+                            finished_at REAL NOT NULL
+                        )"""
+                    )
+                    connection.execute(
+                        "INSERT INTO run_call_records_new SELECT * FROM run_call_records"
+                    )
+                    connection.execute("DROP TABLE run_call_records")
+                    connection.execute("ALTER TABLE run_call_records_new RENAME TO run_call_records")
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS idx_run_call_records_run_id "
                     "ON run_call_records(run_id, id)"

@@ -6,6 +6,8 @@
 
 当前采用三份本地 SQLite 数据库：LangGraph Checkpointer 保存会话状态，SQLite Store 保存长期记忆，`runtime.sqlite3` 保存运行记录和调度数据。运行库现有 `scheduled_tasks`、`agent_runs`、`thread_workspaces`、`command_executions`、`approval_decisions`、`run_call_records`、`repair_sessions`、`repair_change_groups`、`repair_change_files` 等表。`approval_decisions` 以 `run_id` 和 `call_id` 关联审批与执行结果，仅保存工具名、风险级别、决定、执行状态、耗时及适用时的备份 ID；`run_call_records` 保存模型和工具的逐次调用状态、耗时、错误类型及可得 Token，不保存输入输出。旧记录不回填推测结果。删除运行、会话或历史时同步清理。
 
+`run_call_records.id` 唯一区分每次执行尝试；只读工具重试沿用同一 `call_id`，两次尝试都保留原 ID 以关联工具调用。旧版轨迹表曾以 `(run_id, kind, call_id)` 限制唯一，启动时在同一 SQLite 事务内迁移并保留原记录与顺序；后续重试不会丢失第二条轨迹。
+
 下表是目标数据模型，列出的表不代表当前已经建成。新增实体应优先沿用现有数据库和兼容迁移机制；LangGraph 管理的表继续由对应持久化组件维护。
 
 | 数据表 | 用途 |

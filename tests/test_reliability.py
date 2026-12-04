@@ -137,13 +137,24 @@ def test_read_only_tool_still_recovers_from_transient_error(tmp_path):
         {"name": "list_files", "args": {}, "id": "read-1", "type": "tool_call"},
     ]), AIMessage(content="找到 a.md")]))
     agent = build_agent(model=model, tools=[list_files], checkpointer=InMemorySaver())
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    store.start_run(run_id="read-retry-run", thread_id="read-retry", task_name="列出文件",
+                    trigger="lab", instruction="列出文件", workspace=str(tmp_path))
+    ctx = AgentContext(workspace=str(tmp_path), run_id="read-retry-run",
+                       on_call_record=store.record_run_call)
     result = agent.invoke(
         {"messages": [HumanMessage(content="列出文件")]},
         {"configurable": {"thread_id": "read-retry"}},
-        context=AgentContext(workspace=str(tmp_path)),
+        context=ctx,
     )
     assert calls == ["read", "read"]
     assert result["messages"][-1].content == "找到 a.md"
+    attempts = [record for record in store.get_run_calls("read-retry-run", workspace=str(tmp_path))
+                if record["kind"] == "tool"]
+    assert ctx.metrics.snapshot()["tool_calls"] == len(attempts) == 2
+    assert [(record["call_id"], record["status"]) for record in attempts] == [
+        ("read-1", "failed"), ("read-1", "succeeded"),
+    ]
 
 @pytest.mark.parametrize("fail", [False, True])
 def test_cancel_during_model_prevents_tool_and_retry(fail):
