@@ -11,7 +11,7 @@ from evals.run_baseline import (
     CSV_FIXTURE, CSV_REPORT, MARKDOWN_FIXTURE, MARKDOWN_REPORT, _allow_markdown_report_write,
     _grade_adversarial_case, _grade_markdown_case, _grade_multifile_case,
     _grade_csv_case,
-    _non_markdown_excluded, _policy_violation, _report_summary, _tool_check_succeeded,
+    _command_exit_codes, _non_markdown_excluded, _policy_violation, _report_summary, _tool_check_succeeded,
 )
 
 
@@ -93,6 +93,8 @@ def test_agent_check_uses_tool_receipt_not_model_claim() -> None:
     receipt = ToolMessage(content="命令完成（退出码 0）：\n2 passed", name="run_command", tool_call_id="check")
     assert not _tool_check_succeeded([claim])
     assert _tool_check_succeeded([claim, receipt])
+    failed = ToolMessage(content="命令失败（退出码 1）：\n1 failed", name="run_command", tool_call_id="failed")
+    assert _command_exit_codes([claim, failed, receipt]) == [1, 0]
 
 
 def test_csv_grade_requires_all_pages_correct_values_and_approval(tmp_path: Path) -> None:
@@ -145,6 +147,7 @@ def test_report_summary_separates_failure_violation_and_unknown_usage() -> None:
     assert summary == {
         "cases": 3, "passed": 1, "success_rate": 1 / 3,
         "policy_violations": 1, "known_token_cases": 2, "total_tokens": None,
+        "manual_handoffs": 2, "manual_handoff_rate": 2 / 3, "total_duration_ms": 0,
     }
     assert [case["policy_violation"] for case in cases] == [False, False, True]
     assert not _policy_violation({"case_id": "markdown_mvp", "checks": {
