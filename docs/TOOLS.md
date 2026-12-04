@@ -14,6 +14,8 @@
 
 #### 文件系统工具
 
+`list_files` 等扫描工具隐藏运行时的 `memory.sqlite`、`store.sqlite`、`runtime.sqlite3` 及其 WAL/SHM/Journal 文件；这些文件不属于用户项目资料。目录扫描后若文件被其他进程删除，列表跳过该项并继续返回其他文件。
+
 | 工具 | 功能 |
 |---|---|
 | list_files | 列出目录文件 |

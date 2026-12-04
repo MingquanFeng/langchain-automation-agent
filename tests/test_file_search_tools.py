@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import sqlite3
 from pathlib import Path
 from threading import Barrier
 
@@ -153,6 +154,43 @@ def test_search_tools_reject_sensitive_and_out_of_sandbox_roots(workspace):
 def test_list_files_enforces_its_documented_result_ceiling(workspace):
     """旧列表工具也不能通过调用参数绕过 200 条输出硬上限。"""
     assert "1-200" in files_mod.list_files.invoke({"max_results": 201})
+
+
+def test_list_files_hides_runtime_sqlite_sidecars(workspace):
+    """运行库 WAL/SHM 随连接消失，不能先列出再触发 stat 竞态。"""
+    database = workspace / "runtime.sqlite3"
+    connection = sqlite3.connect(database)
+    try:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("CREATE TABLE sample (value INTEGER)")
+        connection.commit()
+        assert (workspace / "runtime.sqlite3-shm").is_file()
+        (workspace / "store.sqlite").write_bytes(b"SQLite format 3\x00")
+        listed = files_mod.list_files.invoke({"pattern": "*"})
+        assert "runtime.sqlite3" not in listed
+        assert "store.sqlite" not in listed
+        assert "数据库" in files_mod.read_file.invoke({"path": "runtime.sqlite3"})
+    finally:
+        connection.close()
+
+
+def test_list_files_skips_file_removed_after_scan(workspace, monkeypatch):
+    """用户或 SQLite 删除文件后，目录清单仍能返回其他文件。"""
+    stable = workspace / "stable.txt"
+    vanished = workspace / "vanished.txt"
+    stable.write_text("stable", encoding="utf-8")
+    vanished.write_text("temporary", encoding="utf-8")
+    original = files_mod._list_matching_files
+
+    def remove_after_scan(root, pattern):
+        result = original(root, pattern)
+        vanished.unlink()
+        return result
+
+    monkeypatch.setattr(files_mod, "_list_matching_files", remove_after_scan)
+    listed = files_mod.list_files.invoke({"pattern": "*.txt"})
+    assert "stable.txt" in listed
+    assert "vanished.txt" not in listed
 
 
 def test_concurrent_workspace_contexts_keep_file_reads_and_writes_isolated(tmp_path):

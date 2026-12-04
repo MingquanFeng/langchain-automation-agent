@@ -138,10 +138,14 @@ LIST_IGNORED_DIR_NAMES = frozenset({
 
 # BLOCKED_NAMES：禁止读取的文件名。
 #
-# 这些是运行时自己的产物（SQLite 记忆库及其 WAL/SHM 附属文件）。
+# 这些是运行时自己的 SQLite 产物及临时附属文件。
 # 读了既没意义 —— Agent 看不懂二进制，
 # 又会触发上面那个撑爆上下文的坑。
-BLOCKED_NAMES = {"memory.sqlite", "memory.sqlite-wal", "memory.sqlite-shm"}
+BLOCKED_NAMES = {
+    name + suffix
+    for name in ("memory.sqlite", "store.sqlite", "runtime.sqlite3")
+    for suffix in ("", "-wal", "-shm", "-journal")
+}
 
 # 常见凭据文件名和私钥扩展名。读取和列举均会隐藏这些路径。
 SENSITIVE_FILE_NAMES = frozenset({
@@ -244,7 +248,7 @@ def _is_hidden(target: Path) -> bool:
     判断这个文件要不要对模型隐藏。
 
     隐藏两类：
-    1. 记忆库（memory.sqlite 及其 WAL/SHM）—— 读了没意义，还撑上下文。
+    1. 运行时 SQLite 数据库及其附属文件——读了没意义，还撑上下文。
     2. 原子写的临时文件（xxx.md.tmp）—— 写了一半的中间态，
        让模型看到只会困惑（内容是残缺的）。
     """
@@ -766,7 +770,15 @@ def list_files(pattern: str = "*", max_results: int = MAX_LIST_ROWS) -> str:
     if not shown:
         return f"没有匹配 {pattern} 的文件。{filter_note}"
 
-    lines = [_describe(p) for p in shown]
+    lines = []
+    for path in shown:
+        try:
+            lines.append(_describe(path))
+        except FileNotFoundError:
+            # 扫描后文件可能被其他进程删除，目录清单应继续返回其余文件。
+            continue
+    if not lines:
+        return f"没有匹配 {pattern} 的文件。{filter_note}"
     out = "\n".join(lines)
 
     if total > len(shown):
@@ -801,7 +813,7 @@ def read_file(path: str, offset: int = 0, limit: int = DEFAULT_READ_LINES) -> st
     if target.is_dir():
         return f"{path} 是目录，不是文件。用 list_files 看里面有什么。"
     if target.name in BLOCKED_NAMES:
-        return f"{path} 是运行时自己的记忆库，不能读取。"
+        return f"{path} 是运行时自己的数据库（含记忆库），不能读取。"
     return _read_lines(target, offset, limit)
 
 
@@ -892,7 +904,7 @@ def read_json(path: str) -> str:
     if not target.exists():
         return f"文件不存在：{path}"
     if target.name in BLOCKED_NAMES:
-        return f"{path} 是运行时自己的记忆库，不能读取。"
+        return f"{path} 是运行时自己的数据库（含记忆库），不能读取。"
 
     raw = _read_text(target)
     try:
