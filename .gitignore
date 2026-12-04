@@ -9,5 +9,7 @@ desktop/build/
 desktop/src-tauri/binaries/automation-agent-runtime-*
 
 # PyCharm 的本地配置，不进版本库。
-# .run/ 是 JetBrains 的共享运行配置目录，要提交。
+# 两份阿序运行配置由本机 IDE 管理；pytest 运行配置继续共享。
 .idea/
+.run/AutomationAgent.run.xml
+.run/AutomationAgentHttp.run.xml
