@@ -1,6 +1,6 @@
 # 需求与实现差距
 
-状态复核日期：2026-12-03。原始 2026-12-01 审计快照保留在 [PROJECT_AUDIT.md](PROJECT_AUDIT.md)，后续实施与实测以 [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) 和 `evals/results/` 为准。“已完成”只表示本行明确的范围有代码和验收证据；“部分完成”表示已有可用子集，不能把后续目标算作交付。优先级按单 Agent 业务闭环排序，不等于必须立即开发。
+状态复核日期：2026-12-04。原始 2026-12-01 审计快照保留在 [PROJECT_AUDIT.md](PROJECT_AUDIT.md)，后续实施与实测以 [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) 和 `evals/results/` 为准。“已完成”只表示本行明确的范围有代码和验收证据；“部分完成”表示已有可用子集，不能把后续目标算作交付。优先级按单 Agent 业务闭环排序，不等于必须立即开发。
 
 ## 1. MVP 必选项逐项对照
 
@@ -14,7 +14,7 @@
 | 基础文件工具 | 部分完成 | `agent/tools/files.py` 有列举、搜索、读写、JSON；`docs/TOOLS.md` 的移动、复制、删除、file_info 等未做 | P1/P2 |
 | 实时事件流、工具状态展示 | 已完成 | `runtime/events.py`、`consumer.py`、`server.py:/ws`、工作台工具卡 | — |
 | 基础任务规划 | 已完成（结构化清单） | `ObservableTodoListMiddleware` 与工作台支持稳定 ID、依赖、预期/实际结果、失败与跳过原因；用户动态修改计划仍未实现 | P2 |
-| 权限控制、危险操作审批 | 部分完成 | 风险登记、默认拒绝未知工具、逐次审批和命令脚本预览已实现；会话级授权、参数修改、审批持久历史未做，命令仍无 OS 沙箱 | P1 |
+| 权限控制、危险操作审批 | 部分完成 | 风险登记、默认拒绝未知工具、逐次审批、命令脚本预览及审批持久历史已实现；历史可关联执行结果与适用时的备份 ID，并在打包 App 中验收批准成功。会话级授权、审批时修改参数未做，命令仍无 OS 沙箱 | P1 |
 | 任务取消、异常处理 | 部分完成 | `runtime/runs.py`、`consumer.py`、`commands.py`；同步模型/文件调用不能硬中断，当前行为是等待完成后停止 | P0 |
 | SQLite 持久化 | 已完成 | Checkpointer、Store、`runtime/storage.py` 三库；目标实体表未全覆盖 | — |
 | 基础结果校验 | 部分完成 | 修复路径复跑原开发检查；指定“汇总全部 Markdown”的任务有运行时磁盘核验和历史状态。CSV 报告及一般成果尚无系统级内容核验 | P1 |
@@ -39,14 +39,14 @@
 | `SKILLS.md` | 部分完成 | 内置 CSV `SKILL.md` 已按本轮用户任务加载并经真实模型、桌面验收；外部 Skill 安装、工作区发现、脚本执行和管理 UI 未做。 |
 | `SECURITY.md` | 部分完成 | 路径与敏感文件边界、逐次审批、loopback 鉴权、脱敏、恶意项目样本已做；命令仍执行工作区代码，无 OS 沙箱；Keychain 和更广 Prompt Injection 覆盖待做。 |
 | `EVENTS.md` 事件 | 部分完成 | 运行、工具和审批事件可实时展示，断线交互任务会协作式取消并可查终态；尚无 `sequence`、事件持久化及重连补发，后台任务需求出现后再评估。 |
-| `EVENTS.md` 可观测 | 部分完成 | `agent_runs` 保存模型/工具调用计数、耗时、错误与可得 Token，`/metrics` 可按工作区/会话/时间汇总；逐调用关联、审批持久记录、价格/成本和日志查询导出未做。 |
+| `EVENTS.md` 可观测 | 部分完成 | `agent_runs` 保存模型配置及模型/工具调用汇总，`run_call_records` 保存逐次状态、耗时、错误类型与可得 Token，`approval_decisions` 保存审批决定；历史页与 `/runs/{run_id}/trace` 可按运行核对和导出，`/metrics` 可按工作区/会话/时间汇总。经核实的价格与费用计算、通用日志查询导出仍未做；缺失用量保持未知。 |
 | `EVALUATION.md` | 部分完成 | 已有 Markdown、CSV、多文件修复、恶意项目及公开源码隔离样本，报告含成功率、权限违规和用量；EVAL-001～018 未全覆盖。源码固定样本重复 5/5，不代表其他任务成功率。 |
 | `UI.md` | 部分完成 | 对话、表格 Markdown、工具卡、结构化 Todo、历史、记忆、浅/深主题、模型设置和已核验 Markdown 成果卡已做；上传/拖拽、代码高亮、公式、消息编辑/导出、通用成果预览未做。 |
-| `API.md` | 部分完成 | 已有运行状态查询、`/metrics`、`/artifacts` 及 WebSocket 的受限 `run.resume`；统一 HTTP 业务错误码、暂停、工具/Skills/MCP 查询接口仍未做。 |
-| `DATABASE.md` | 部分完成 | 三库、在线备份、运行/调度/命令/修复表与运行级用量字段已做；目标 `task_items`、逐调用 `model_calls`、`approvals`、`artifacts`、`events` 等独立表尚未建。 |
+| `API.md` | 部分完成 | 已有运行状态、审批、逐次调用及单次运行 JSON 追踪查询，以及 `/metrics`、`/artifacts` 和 WebSocket 的受限 `run.resume`；统一 HTTP 业务错误码、暂停、工具/Skills/MCP 查询接口仍未做。 |
+| `DATABASE.md` | 部分完成 | 三库、在线备份、运行/调度/命令/修复表、运行级用量、`run_call_records` 及 `approval_decisions` 已做；目标 `task_items`、独立 `artifacts`、持久 `events` 等表尚未建。当前逐次模型/工具调用和审批由上述两张表承载，不再列为缺失。 |
 | `ROADMAP.md` 阶段一/二 | 部分完成 | macOS 单 Agent Markdown MVP 固定样本与桌面主链已验收；跨平台、通用成果及高级设置仍未覆盖。 |
 | `ROADMAP.md` 阶段三/四 | 部分完成 | 结构化 Todo、只读安全续跑、相关记忆注入与旧工具结果清理已做；计划修改、暂停/接管、通用恢复和历史摘要未做。 |
-| `ROADMAP.md` 阶段五/六 | 部分完成 | 独立服务调度、受控检查、首个 MCP/Skill、运行级指标和多种真实评测已做；桌面后台、通用工具、逐调用审计及成本仍缺。 |
+| `ROADMAP.md` 阶段五/六 | 部分完成 | 独立服务调度、受控检查、首个 MCP/Skill、运行级指标、逐次调用与审批追溯、多种真实评测已做；桌面后台、通用工具、经核实价格的成本计算和更完整评测仍缺。 |
 | `ROADMAP.md` 阶段七 | 未完成 | 子 Agent、多 Agent、浏览器/桌面自动化、智能路由等未见实现；按路线留到单 Agent 稳定后。 |
 
 ## 3. 仍需处理的边界
