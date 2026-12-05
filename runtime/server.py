@@ -652,7 +652,9 @@ def _serialize_checkpoint_message_list(raw_messages: list) -> list[dict]:
             continue
         if role == "assistant":
             text = THINK_RE.sub("", text)
-            if not text.strip() and tool_calls:
+            # 工具调用前的模型正文只是行动叙述；实时事件已不展示它。
+            # 历史回放同样只展示工具名，避免重新露出旧的英文进度。
+            if tool_calls:
                 calls = []
                 for call in tool_calls:
                     if isinstance(call, dict):

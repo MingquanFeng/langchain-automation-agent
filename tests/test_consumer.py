@@ -207,6 +207,32 @@ def test_normal_run_emits_events_in_order():
     assert types[-1] == "run.end"
 
 
+def test_tool_call_commentary_stays_out_of_visible_answer():
+    """模型调用工具时夹带的英文说明不应进入聊天或运行结果。"""
+    async def scenario():
+        queue = asyncio.Queue(maxsize=64)
+        tool_call = AIMessage(
+            content="I'll inspect the files.",
+            tool_calls=[{"name": "list_files", "args": {}, "id": "c1", "type": "tool_call"}],
+        )
+        agent = build_agent(
+            model=FakeModel(messages=iter([tool_call, AIMessage(content="找到文件。")])),
+            checkpointer=InMemorySaver(),
+        )
+        thread = _run_consumer(agent, queue, asyncio.get_running_loop())
+        events = await _collect(queue)
+        thread.join(timeout=5)
+        return events
+
+    events = asyncio.run(scenario())
+    visible_text = "".join(event.text for event in events if event.type == "model.text")
+    assert visible_text == "找到文件。"
+    assert isinstance(events[-1], RunEnd)
+    assert events[-1].output == "找到文件。"
+    assert "tool.start" in [event.type for event in events]
+    assert "tool.end" in [event.type for event in events]
+
+
 def test_run_end_carries_final_answer_and_counts():
     """run.end 要带最终答案与消息条数。"""
     async def scenario():

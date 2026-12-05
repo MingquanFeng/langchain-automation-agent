@@ -42,6 +42,24 @@ from fakes import FakeModel
 from runtime.storage import RuntimeStore, ThreadWorkspaceConflict
 
 
+def test_checkpoint_history_replaces_tool_call_commentary():
+    """重开会话时，工具调用前的模型叙述不应重新显示。"""
+    from runtime.server import _serialize_checkpoint_message_list
+
+    messages = _serialize_checkpoint_message_list([
+        HumanMessage(content="查找折扣函数"),
+        AIMessage(content="I'll inspect the files.", tool_calls=[{
+            "name": "read_file", "args": {"path": "app/pricing.py"}, "id": "c1",
+        }]),
+        AIMessage(content="函数在 app/pricing.py。"),
+    ])
+    assert [item["content"] for item in messages] == [
+        "查找折扣函数",
+        "调用工具：read_file({'path': 'app/pricing.py'})",
+        "函数在 app/pricing.py。",
+    ]
+
+
 def test_repair_change_group_survives_restart_and_partial_progress(tmp_path):
     """写前整组记录、备份 ID 和逐文件进度在重建存储对象后仍可读取。"""
     database = tmp_path / "runtime.sqlite3"

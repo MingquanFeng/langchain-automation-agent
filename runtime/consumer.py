@@ -54,7 +54,7 @@ from contextlib import closing
 from typing import Any, Callable
 
 # AIMessage / HumanMessage：agent 循环的消息类型。
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 
 # BaseEvent / ModelText / RunCancelled / RunEnd / RunError：事件模型。
 from runtime.events import (
@@ -195,6 +195,9 @@ class StreamConsumer:
         # 又脏又长，模型只输出了思考时甚至是空的。
         # model.text 是归一化层滤过思考块的正文，那才是用户该看到的。
         text_parts: list[str] = []
+        # 一轮模型输出是否同时包含工具调用，要到 values 中的完整 AIMessage 才能确认。
+        # 先暂存正文；工具调用前的叙述只留在模型轨迹，不进入用户答案。
+        pending_model_text: list[ModelText] = []
         verifier = None
 
         try:
@@ -220,6 +223,13 @@ class StreamConsumer:
                         check_cancelled(ctx)
                     if mode == "values":
                         final_state = payload
+                        last = payload.get("messages", [])[-1:] if isinstance(payload, dict) else []
+                        if pending_model_text and last and isinstance(last[0], AIMessage):
+                            if not last[0].tool_calls:
+                                for text_event in pending_model_text:
+                                    text_parts.append(text_event.text)
+                                    self._emit(text_event)
+                            pending_model_text.clear()
                         if self.cancel_event.is_set() and self._pending_approval_result_committed(ctx, payload):
                             ctx.pending_approval_tool_call = None
                             raise TaskCancelledError("审批取消结果已写入检查点")
@@ -227,12 +237,24 @@ class StreamConsumer:
 
                     for event in self.normalizer.normalize(mode, payload):
                         if isinstance(event, ModelText):
+                            chunk = payload[0] if mode == "messages" and isinstance(payload, tuple) else None
+                            if isinstance(chunk, AIMessageChunk):
+                                pending_model_text.append(event)
+                                continue
+                            if isinstance(chunk, AIMessage) and chunk.tool_calls:
+                                continue
                             text_parts.append(event.text)
                         if verifier is not None and isinstance(event, (ToolStart, ToolEnd)):
                             verifier.observe(event)
                         self._emit(event)
             # 无增量输出或正常返回恰逢取消时，也不能误报成功。
             check_cancelled(ctx)
+            # 部分图只在结束时给完整状态；仍按最后一条消息判定正文归属。
+            last = final_state.get("messages", [])[-1:]
+            if pending_model_text and last and isinstance(last[0], AIMessage) and not last[0].tool_calls:
+                for text_event in pending_model_text:
+                    text_parts.append(text_event.text)
+                    self._emit(text_event)
 
         except Exception as exc:
             if isinstance(exc, TaskCancelledError) or self.cancel_event.is_set():

@@ -236,6 +236,13 @@ class ContextInjectionMiddleware(AgentMiddleware):
             except Exception:
                 # Store 暂时不可读时继续当前任务；不退回其他工作目录的记忆。
                 logger.exception("读取相关长期记忆失败，本轮跳过注入")
+        # 部分兼容模型在工具调用前仍会用英文叙述行动。每次模型调用都把语言规则
+        # 放在动态上下文末尾，覆盖长会话里旧消息或工具输出的语言惯性。
+        extra += (
+            "\n\n[本轮输出语言]\n除非用户明确要求其他语言，所有可见的进度说明、"
+            "Markdown 标题和最终答复都用简体中文；不要先用英文叙述行动。"
+            "源码、命令、路径、技术标识符及引用的日志或工具输出保持原文。"
+        )
 
         # system_prompt 只是只读 property，直接赋值已废弃；改用 override 造新 request
         base = request.system_message
