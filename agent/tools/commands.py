@@ -465,6 +465,7 @@ def install_python_dependency(
     """经单次审批，将 PyPI 指定版本的 wheel 安装到当前项目 .venv。
 
     不接受 Shell、requirements 文件、自定义源、源码包或安装选项。
+    调用本工具就会先向用户展示实际解释器、安装命令和版本；无需用 run_command 探测。
 
     Args:
         package: PyPI 包名，例如 pytest。

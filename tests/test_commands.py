@@ -431,6 +431,85 @@ def test_install_requires_approval_and_records_exact_command(command_workspace, 
             assert records[1][1]["status"] == "succeeded"
 
 
+def test_single_install_hides_probe_and_blocks_extra_calls(command_workspace, monkeypatch):
+    """只调用一次安装时，不向模型提供命令工具；越权调用仍在审批前拦下。"""
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from agent.graph import build_agent
+    from fakes import FakeModel
+    import runtime.storage as storage_mod
+
+    venv = command_workspace / ".venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = test\n", encoding="utf-8")
+    (venv / "bin" / "python3").symlink_to(Path(sys.executable).resolve())
+    original_which = commands_mod.shutil.which
+    monkeypatch.setattr(
+        commands_mod.shutil, "which",
+        lambda name, path=None: sys.executable if name == "python3" else original_which(name, path=path),
+    )
+    processes, approvals, bindings = [], [], []
+    monkeypatch.setattr(
+        commands_mod, "_run_process",
+        lambda argv, *_args: (processes.append(argv) or ("succeeded", 0, "installed")),
+    )
+
+    class AuditStore:
+        def start_command_execution(self, **_kwargs):
+            return 1
+
+        def finish_command_execution(self, *_args, **_kwargs):
+            return None
+
+    monkeypatch.setattr(storage_mod, "get_runtime_store", lambda: AuditStore())
+
+    class RecordingModel(FakeModel):
+        def bind_tools(self, tools, **kwargs):
+            bindings.append({tool.name for tool in tools})
+            return self
+
+    responses = [
+        AIMessage(content="", tool_calls=[{
+            "name": "run_command", "args": {"argv": ["python3", "--version"]},
+            "id": "probe", "type": "tool_call",
+        }]),
+        AIMessage(content="", tool_calls=[{
+            "name": "install_python_dependency", "args": {"package": "pytest", "version": "9.2.0"},
+            "id": "install", "type": "tool_call",
+        }]),
+        AIMessage(content="", tool_calls=[{
+            "name": "read_file", "args": {"path": "pyproject.toml"},
+            "id": "extra", "type": "tool_call",
+        }]),
+        AIMessage(content="安装完成。"),
+        AIMessage(content="下一轮正常。"),
+    ]
+    agent = build_agent(model=RecordingModel(messages=iter(responses)), checkpointer=InMemorySaver())
+    ctx = AgentContext(
+        workspace=str(command_workspace), allow_write=False,
+        approval_handler=lambda name, _call_id, preview: approvals.append((name, preview)) or True,
+    )
+    result = agent.invoke(
+        {"messages": [HumanMessage(content="只调用一次 install_python_dependency 安装 pytest 9.2.0。")]},
+        {"configurable": {"thread_id": "single-install"}}, context=ctx,
+    )
+    replies = {message.tool_call_id: message for message in result["messages"] if isinstance(message, ToolMessage)}
+    assert "仅允许一次 install_python_dependency" in replies["probe"].content
+    assert "安装完成（退出码 0）" in replies["install"].content
+    assert "仅允许一次 install_python_dependency" in replies["extra"].content
+    assert len(processes) == len(approvals) == 1
+    assert processes[0] == approvals[0][1]["argv"]
+    assert len(bindings) == 2  # 安装尝试后 tools=[]，模型不再调用 bind_tools。
+    assert all("run_command" not in offered for offered in bindings)
+
+    agent.invoke(
+        {"messages": [HumanMessage(content="下一轮普通问答。")]},
+        {"configurable": {"thread_id": "single-install"}}, context=ctx,
+    )
+    assert "run_command" in bindings[-1]
+    assert ctx.single_install is False
+
+
 def test_run_command_records_audited_success(command_workspace, monkeypatch):
     """真实 pytest --version 是安全的白名单命令，审计保存开始与终态。"""
     records = []

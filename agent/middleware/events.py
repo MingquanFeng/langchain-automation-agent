@@ -259,6 +259,18 @@ class EventBridgeMiddleware(AgentMiddleware):
                 message = "本轮单次命令已尝试，禁止继续调用工具或更换解释器重试；请直接报告首次尝试结果。"
                 self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": message})
                 return ToolMessage(content=message, name=name, tool_call_id=call_id, status="error")
+        if getattr(ctx, "single_install", False):
+            # 模型可能仍输出未提供的工具，或在同一响应中并行调用多个工具。
+            # 在审批和进程启动前拦下；首次安装即消耗名额，拒绝后也不能重试。
+            with ctx.command_attempt_lock:
+                attempted = ctx.command_attempted
+                allowed = name == "install_python_dependency" or decide_tool_permission(name, allow_write=False) == "allow"
+                if name == "install_python_dependency" and not attempted:
+                    ctx.command_attempted = True
+            if attempted or not allowed:
+                message = "本轮仅允许一次 install_python_dependency；其他有副作用工具或后续工具调用未执行。"
+                self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": message})
+                return ToolMessage(content=message, name=name, tool_call_id=call_id, status="error")
         decision = decide_tool_permission(
             name,
             allow_write=bool(getattr(ctx, "allow_write", False)),

@@ -170,12 +170,15 @@ class ContextInjectionMiddleware(AgentMiddleware):
     """
 
     def before_agent(self, state: AgentState, runtime: Runtime) -> None:
-        """从本轮用户指令启用单次命令约束，不继承上轮已消耗的次数。"""
+        """从本轮用户指令启用单次命令或安装约束，不继承上轮已消耗的次数。"""
         ctx = _ctx(runtime)
         latest = next((m for m in reversed(state["messages"]) if isinstance(m, HumanMessage)), None)
         instruction = latest.content if latest is not None and isinstance(latest.content, str) else ""
         ctx.single_command = ctx.repair_session is None and bool(re.search(
             r"(?:只|仅)(?:运行|执行)(?:一|1)次", instruction,
+        ))
+        ctx.single_install = ctx.repair_session is None and bool(re.search(
+            r"(?:只|仅)调用(?:一|1)次\s*install_python_dependency", instruction,
         ))
         ctx.command_attempted = False
 
@@ -221,6 +224,11 @@ class ContextInjectionMiddleware(AgentMiddleware):
         # 都不能决定加载什么系统级说明，也不会写入会话历史。
         if latest is not None:
             extra += skill_context_for(latest.content)
+        if ctx.single_install:
+            extra += (
+                "\n本轮只调用一次 install_python_dependency。该工具会先展示实际解释器、"
+                "安装命令和版本供审批；不要用 run_command 探测解释器或复查安装。"
+            )
         if request.runtime.store is not None and latest is not None:
             try:
                 with workspace_scope(ctx.workspace):
@@ -238,11 +246,22 @@ class ContextInjectionMiddleware(AgentMiddleware):
         # 所以必须把原提示词的内容拼回去，
         # 否则原提示词会被冲掉 ——
         # 模型就不知道自己该怎么扮演了。
+        available_tools = request.tools
+        if ctx.single_install:
+            # 安装任务仍可读取项目文件，但不向模型提供 run_command 等其他副作用工具。
+            available_tools = [
+                tool for tool in available_tools if (
+                    tool.name == "install_python_dependency"
+                    or decide_tool_permission(tool.name, allow_write=False) == "allow"
+                )
+            ]
+        if (ctx.single_command or ctx.single_install) and ctx.command_attempted:
+            available_tools = []
         new_request = request.override(
             system_message=SystemMessage(content=(content or "") + extra),
             # 首次尝试结束后不再给模型工具，要求它直接汇报。
             # 执行层仍会拦截忽略此工具清单的模型或并行调用。
-            tools=[] if ctx.single_command and ctx.command_attempted else request.tools,
+            tools=available_tools,
             # 旧会话仍有内部提示；仅过滤本次模型请求，不改持久化历史。
             # 保留带 tool_calls 的消息，避免破坏调用与结果的协议配对。
             messages=[
