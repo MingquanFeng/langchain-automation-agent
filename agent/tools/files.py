@@ -865,12 +865,13 @@ def append_file(path: str, content: str) -> str:
 
 
 @tool(parse_docstring=True)
-def save_json(path: str, data: dict | list) -> str:
-    """把数据保存成 JSON 文件（覆盖原有内容）。
+def save_json(path: str, data_json: str) -> str:
+    """解析 JSON 原文并保存成文件（覆盖原有内容）。
 
     Args:
         path: 目标路径，相对于工作目录。父目录会自动创建。
-        data: 要保存的数据。顶层可以是对象（字典），也可以是数组（列表）。
+        data_json: 完整的 JSON 对象或数组原文，例如 {"passed":true,"count":3}。
+            保留用户给出的字段类型和引号；只有用户明确要求字符串时才给字段值加引号。
 
     Returns:
         保存位置的相对路径。
@@ -878,6 +879,12 @@ def save_json(path: str, data: dict | list) -> str:
     target, err = _resolve_safe(path)
     if target is None:
         return err
+    try:
+        data = json.loads(data_json)
+    except json.JSONDecodeError as exc:
+        return f"JSON 格式错误：{exc.msg}（第 {exc.lineno} 行第 {exc.colno} 列），文件未写入。"
+    if not isinstance(data, (dict, list)):
+        return "JSON 顶层必须是对象或数组，文件未写入。"
     target.parent.mkdir(parents=True, exist_ok=True)
     # ensure_ascii=False：保留中文原样，不要转成 \uXXXX。
     # indent=2：缩进两格，方便人和模型都能读。

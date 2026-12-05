@@ -19,7 +19,8 @@ FakeListChatModel 不支持 tool_calls（bind_tools 未实现），
 
 from __future__ import annotations
 
-# 标准库：sys / pathlib 处理导入路径。
+# 标准库：json 核对文件值类型；sys / pathlib 处理导入路径。
+import json
 import sys
 import shutil
 from pathlib import Path
@@ -113,6 +114,7 @@ def test_tool_is_callable(tool, tmp_path, monkeypatch):
         "path": "probe.txt",
         "content": "hello",
         "data": {"a": 1},
+        "data_json": '{"a":1}',
         "pattern": "*",
         "query": "probe",
         "old_text": "hello",
@@ -1072,12 +1074,43 @@ def test_save_json_accepts_array():
     """
     from agent.tools.files import read_json, save_json
 
-    out = save_json.invoke({"path": "arr_for_test.json", "data": [1, 2, 3]})
+    out = save_json.invoke({"path": "arr_for_test.json", "data_json": "[1, 2, 3]"})
     assert "已保存 JSON" in out
     try:
         assert read_json.invoke({"path": "arr_for_test.json"}).strip() == "[\n  1,\n  2,\n  3\n]"
     finally:
         (SANDBOX / "arr_for_test.json").unlink(missing_ok=True)
+
+
+def test_save_json_preserves_scalar_types_and_explains_them_to_model():
+    """模型传 JSON 原文，工具解析后保留布尔、数值及合法字符串。"""
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+
+    from agent.tools.files import read_json, save_json
+
+    schema = convert_to_openai_tool(save_json)["function"]["parameters"]
+    assert schema["properties"]["data_json"]["type"] == "string"
+    assert '"passed":true,"count":3' in schema["properties"]["data_json"]["description"]
+
+    data_json = '{"passed":true,"count":3,"text_true":"true","text_three":"3"}'
+    data = json.loads(data_json)
+    target = SANDBOX / "scalar_types_for_test.json"
+    try:
+        assert "已保存 JSON" in save_json.invoke({"path": target.name, "data_json": data_json})
+        assert json.loads(read_json.invoke({"path": target.name})) == data
+        assert json.loads(target.read_text(encoding="utf-8")) == data
+    finally:
+        target.unlink(missing_ok=True)
+
+
+def test_save_json_rejects_invalid_content_without_creating_file():
+    """无效 JSON 或标量顶层必须在建目录与写文件前拒绝。"""
+    from agent.tools.files import save_json
+
+    target = SANDBOX / "invalid_json_for_test" / "result.json"
+    assert "文件未写入" in save_json.invoke({"path": "invalid_json_for_test/result.json", "data_json": "{bad}"})
+    assert "文件未写入" in save_json.invoke({"path": "invalid_json_for_test/result.json", "data_json": "3"})
+    assert not target.parent.exists()
 
 
 def test_read_json_reports_parse_error():

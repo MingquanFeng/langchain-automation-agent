@@ -57,7 +57,7 @@
 |---|---|---|
 | `agent/tools/files.py:307` `@tool(parse_docstring=True)` | 装饰器把函数变成工具。**docstring 就是给模型看的工具说明**；开了 `parse_docstring` 后 `Args:` 段会进 schema 的参数说明 | 05 章 2.2「工具描述的各部分」/ 3.1 |
 | `agent/tools/files.py:105` `_resolve()` / `:126` `_resolve_safe()` | 沙箱。越界时工具层返回中文说明（不抛异常，避免被重试 3 次） | 05 章 1.3「工具调用的整体流程」 |
-| `agent/tools/files.py:418` `save_json` | 参数标了 `dict | list`，langchain 自动转成 JSON schema | 05 章 2.2.4「参数类型」 |
+| `agent/tools/files.py` `save_json` | `data_json: str` 转成字符串参数；工具解析 JSON 原文，保留字段类型 | 05 章 2.2.4「参数类型」 |
 | `agent/tools/notify.py:99` `_deliver()` | 通知有 webhook 和终端两条路，未配置时降级 | — |
 
 **关键认知**：模型**不执行你的 Python 函数**。它只输出一段结构化的 `tool_calls`（名字 + JSON 参数 + id），
@@ -586,7 +586,10 @@ rprint(convert_to_openai_tool(get_weather))
 `'data': {'additionalProperties': true, 'type': 'object'}` —— 模型只知道是个对象，不知道该放什么键。
 更糟的是**只收对象**：模型想存一个 JSON 数组（极常见的数据形状）会触发 Pydantic 校验失败，
 旧策略会对它重试两次同样的参数后彻底失败；现在写入工具不自动重试，参数校验异常会直接使运行失败。
-现在改成 `data: dict | list`，schema 变成 `anyOf[object, array]`，两种形状都能存。
+曾改成 `data: dict | list`，schema 变成 `anyOf[object, array]`，两种形状都能存。
+但 MiniMax-M3 实测会把用户给出的 `true` 和 `3` 变成字符串，即使参数说明明确要求保留类型。
+现在用 `data_json: str` 接收完整 JSON 原文，工具解析后核对顶层对象或数组，再格式化写入。
+非法 JSON 或标量顶层直接返回错误，不创建目录或文件；审批时可检查原文中的引号。
 
 想进一步收紧（比如枚举、范围限制）有两条标准做法（项目都没用）：
 - Pydantic `args_schema`：`class WeatherInput(BaseModel): unit: Literal["celsius","fahrenheit"] = Field(default="celsius", description="气温单位")` → `@tool(args_schema=WeatherInput)`
