@@ -817,6 +817,20 @@ def read_file(path: str, offset: int = 0, limit: int = DEFAULT_READ_LINES) -> st
     return _read_lines(target, offset, limit)
 
 
+def _resolve_writable(path: str) -> tuple[Path | None, str]:
+    """解析写入目标，拒绝敏感配置、运行时数据库、临时文件与已有目录。"""
+    target, err = _resolve_safe(path)
+    if target is None:
+        return None, err
+    if _is_sensitive_path(path, target):
+        return None, "出于安全原因，不能写入敏感配置或密钥文件。"
+    if _is_hidden(target):
+        return None, f"{path} 是运行时自己的数据库或临时文件，不能写入。"
+    if target.is_dir():
+        return None, f"{path} 是目录，不是文件。"
+    return target, ""
+
+
 @tool(parse_docstring=True)
 def write_file(path: str, content: str) -> str:
     """把文本写入文件（覆盖原有内容）。
@@ -828,7 +842,7 @@ def write_file(path: str, content: str) -> str:
     Returns:
         写入后的相对路径、绝对路径和字符数。
     """
-    target, err = _resolve_safe(path)
+    target, err = _resolve_writable(path)
     if target is None:
         return err
     # parents=True 递归建父目录，exist_ok=True 目录已存在也不报错。
@@ -851,7 +865,7 @@ def append_file(path: str, content: str) -> str:
     Returns:
         追加后的相对路径和追加的字符数。
     """
-    target, err = _resolve_safe(path)
+    target, err = _resolve_writable(path)
     if target is None:
         return err
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -876,7 +890,7 @@ def save_json(path: str, data_json: str) -> str:
     Returns:
         保存位置的相对路径。
     """
-    target, err = _resolve_safe(path)
+    target, err = _resolve_writable(path)
     if target is None:
         return err
     try:

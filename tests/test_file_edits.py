@@ -520,3 +520,62 @@ def test_backup_pruning_keeps_unfinished_repair_backup(edit_workspace, tmp_path,
     with workspace_scope(workspace):
         edits_mod._prune_backups()
     assert all(path.exists() for path in backup_paths)
+
+
+def test_repair_concurrent_edits_only_one_passes_edit_pending_gate(edit_workspace):
+    """同一修复轮次并发发起两个 edit_file 时，仅第一个能进入审批。"""
+    import threading
+    from types import SimpleNamespace
+    from agent.context import AgentContext, RepairSession
+    from agent.middleware.events import EventBridgeMiddleware
+
+    workspace, _ = edit_workspace
+    target_a = workspace / "app" / "a.py"
+    target_b = workspace / "app" / "b.py"
+    target_a.parent.mkdir(parents=True, exist_ok=True)
+    target_a.write_text("x = 1\n", encoding="utf-8")
+    target_b.write_text("y = 1\n", encoding="utf-8")
+
+    entered = threading.Barrier(2)
+    release_first = threading.Event()
+    approved_calls = []
+
+    def approve(name, call_id, _args):
+        approved_calls.append(call_id)
+        release_first.wait(timeout=5)
+        return False
+
+    session = RepairSession(argv=["pytest"], cwd=".", timeout_seconds=60, output_summary="failed")
+    ctx = AgentContext(
+        allow_write=False,
+        workspace=str(workspace),
+        approval_handler=approve,
+        repair_session=session,
+    )
+    mw = EventBridgeMiddleware()
+    results = {}
+
+    def invoke(call_id, path, old_text, new_text):
+        entered.wait(timeout=5)
+        req = SimpleNamespace(
+            tool_call={"id": call_id, "name": "edit_file", "args": {"path": path, "old_text": old_text, "new_text": new_text}},
+            runtime=SimpleNamespace(context=ctx),
+        )
+        results[call_id] = mw.wrap_tool_call(req, lambda _r: None)
+
+    t1 = threading.Thread(target=invoke, args=("c1", "app/a.py", "x = 1", "x = 2"))
+    t2 = threading.Thread(target=invoke, args=("c2", "app/b.py", "y = 1", "y = 2"))
+    t1.start()
+    t2.start()
+    # 等到其中一个进入审批后放行
+    for _ in range(100):
+        if approved_calls:
+            break
+        threading.Event().wait(0.02)
+    release_first.set()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+
+    assert len(approved_calls) == 1
+    rejected_msg = next(msg for cid, msg in results.items() if cid != approved_calls[0])
+    assert "等待上一处编辑" in rejected_msg.content

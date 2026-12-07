@@ -43,6 +43,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import logging
 
 # time：算工具执行的耗时。
@@ -275,29 +276,31 @@ class EventBridgeMiddleware(AgentMiddleware):
             name,
             allow_write=bool(getattr(ctx, "allow_write", False)),
         )
-        repair_error = _repair_error(ctx, name, args)
+        session = getattr(ctx, "repair_session", None)
+        session_lock = getattr(session, "_lock", None)
+        # 并发工具调用可能同时进入同一修复轮次；检查与占位必须处于同一临界区。
+        with (session_lock if session_lock is not None else nullcontext()):
+            repair_error = _repair_error(ctx, name, args)
+            if not repair_error and session is not None and name in {"edit_file", "edit_files"}:
+                session.edit_pending = True
         if repair_error:
-            repair_session = getattr(ctx, "repair_session", None)
             # 模型可能在一条响应里并发发出多个编辑。首个编辑等待审批期间，
             # 其余编辑应单独拒绝；不能因并发请求提前关闭仍待用户批准的会话。
             deferred_repair_call = (
-                repair_session is not None
-                and not repair_session.terminal_status
+                session is not None
+                and not session.terminal_status
                 and (
                     name in {"edit_file", "edit_files"}
-                    and (repair_session.edit_pending or repair_session.edited_since_check)
+                    and (session.edit_pending or session.edited_since_check)
                     or name == "run_command"
-                    and repair_session.edit_pending
-                    and not repair_session.edited_since_check
+                    and session.edit_pending
+                    and not session.edited_since_check
                 )
             )
-            if repair_session is not None and not deferred_repair_call:
-                _close_repair(repair_session, "policy_blocked", f"修复已停止：{repair_error}")
-            self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": repair_error, **_repair_payload(repair_session)})
+            if session is not None and not deferred_repair_call:
+                _close_repair(session, "policy_blocked", f"修复已停止：{repair_error}")
+            self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": repair_error, **_repair_payload(session)})
             return ToolMessage(content=repair_error, name=name, tool_call_id=call_id, status="error")
-        session = getattr(ctx, "repair_session", None)
-        if session is not None and name in {"edit_file", "edit_files"}:
-            session.edit_pending = True
         # 结构化编辑在批准前只计算差异并保存内存快照，不产生文件副作用。
         # 发送给客户端的是安全展示参数，避免把完整 old/new 文本重复塞进事件。
         try:
@@ -472,6 +475,7 @@ class EventBridgeMiddleware(AgentMiddleware):
 
         # 没抛异常，但重试中间件可能把失败包成了一条 error 状态的 ToolMessage。
         # 那种情况要报失败，不能报成功。
+        backup_ids = getattr(ctx, "edit_backup_ids", {}).pop(call_id, None)
         if getattr(result, "status", None) == "error":
             self._emit({
                 "type": "tool.error",
@@ -492,6 +496,7 @@ class EventBridgeMiddleware(AgentMiddleware):
             "duration_ms": duration_ms,
             "result_preview": _redact(_preview(result)),
             "command_result": command_result,
+            "backup_ids": backup_ids,
             **_repair_payload(session),
         })
         return result

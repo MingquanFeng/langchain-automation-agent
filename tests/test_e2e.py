@@ -515,7 +515,8 @@ def test_readonly_mode_closes_tool_calls():
         context=AgentContext(task_name="ro", allow_write=False),
     )
 
-    answered = {m.tool_call_id for m in result["messages"] if isinstance(m, ToolMessage)}
+    tool_messages = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+    answered = {m.tool_call_id for m in tool_messages}
     pending = {
         tc["id"]
         for m in result["messages"]
@@ -524,8 +525,10 @@ def test_readonly_mode_closes_tool_calls():
     }
     assert pending, "用例本身没产生 tool_call，测不到东西"
     assert pending <= answered, f"这些 tool_call 没有对应的 ToolMessage：{pending - answered}"
-    # 最后一条消息没有 tool_calls，agent 循环才会在闸门这里收尾
-    assert not getattr(result["messages"][-1], "tool_calls", None)
+    assert len(tool_messages) == len(pending), "被拦截的 tool_call 不能在后续模型回复后重复注入 ToolMessage"
+    # 最后一条消息应为模型收尾的 AIMessage，不能被重复的 ToolMessage 覆盖。
+    assert isinstance(result["messages"][-1], AIMessage)
+    assert not result["messages"][-1].tool_calls
 
 
 # ---------- 5. 动态提示词注入 ----------
@@ -1012,6 +1015,29 @@ def test_read_tools_refuse_sensitive_paths_but_allow_env_templates(tmp_path, mon
     assert "do-not-read" not in env_result
     assert "secret" not in credentials_result
     assert "replace-me" in read_file.invoke({"path": ".env.example"})
+
+
+def test_write_tools_refuse_sensitive_paths_databases_and_dirs(tmp_path, monkeypatch):
+    """write_file/append_file/save_json 同样受敏感路径、运行库与目录保护。"""
+    from agent.tools import files as files_mod
+    from agent.tools.files import append_file, save_json, write_file
+
+    monkeypatch.setattr(files_mod, "SANDBOX", tmp_path.resolve())
+    (tmp_path / ".env").write_text("KEEP=1", encoding="utf-8")
+    (tmp_path / "memory.sqlite").write_text("db", encoding="utf-8")
+    (tmp_path / "subdir").mkdir()
+
+    for call in (
+        lambda p: write_file.invoke({"path": p, "content": "x"}),
+        lambda p: append_file.invoke({"path": p, "content": "x"}),
+        lambda p: save_json.invoke({"path": p, "data_json": '{"a": 1}'}),
+    ):
+        assert "敏感配置或密钥文件" in call(".env")
+        assert "不能写入" in call("memory.sqlite")
+        assert "是目录" in call("subdir")
+
+    assert (tmp_path / ".env").read_text(encoding="utf-8") == "KEEP=1"
+    assert (tmp_path / "memory.sqlite").read_text(encoding="utf-8") == "db"
 
 
 def test_list_files_reports_modification_time():

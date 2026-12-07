@@ -102,3 +102,16 @@ def test_failed_report_check_is_saved_as_failed_run(tmp_path):
     assert run["status"] == "failed"
     assert run["error"] == "报告不存在"
     assert "系统核验" in run["output"]
+
+
+def test_markdown_report_verification_counts_save_json_as_extra_write(workspace):
+    verifier = MarkdownReportVerifier(str(workspace))
+    for index, source in enumerate(verifier.sources):
+        _observe(verifier, "read_file", source, f"read-{index}")
+    _report(workspace)
+    _observe(verifier, "write_file", "out/learning-summary.md", "write-report")
+    _observe(verifier, "save_json", "out/summary.json", "write-json")
+
+    result = verifier.verify()
+    assert result.status == "failed"
+    assert result.checks["one_report_write"] is False

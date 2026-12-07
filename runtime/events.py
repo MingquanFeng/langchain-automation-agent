@@ -148,6 +148,8 @@ class ToolEnd(BaseEvent):
     # 受控修复由实际工具回执结束时，工作台不必猜测模型文本。
     repair_status: str | None = None
     repair_message: str | None = None
+    # 结构化编辑工具产生的完整备份 ID 列表，避免审计回调从截断预览中反刮丢失。
+    backup_ids: list[str] | None = None
 
 
 class ToolError(BaseEvent):

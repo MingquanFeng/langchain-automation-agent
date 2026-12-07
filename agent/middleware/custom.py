@@ -104,14 +104,10 @@ class TaskGateMiddleware(AgentMiddleware):
         返回字典表示往消息列表里追加内容。
         """
         ctx = _ctx(runtime)
-        # 只看最近 3 条消息：中间件自己注入的提示消息会夹在中间，
-        # 但模型这轮的 tool_calls 一定在最后一条 AIMessage 上。
-        tool_calls = [
-            tc
-            for msg in state.get("messages", [])[-3:]
-            if isinstance(msg, AIMessage)
-            for tc in (msg.tool_calls or [])
-        ]
+        # 只看最后一条消息：本轮模型刚输出的 tool_calls 一定在最后一条 AIMessage 上。
+        messages = state.get("messages", [])
+        last = messages[-1] if messages else None
+        tool_calls = (last.tool_calls or []) if isinstance(last, AIMessage) else []
         blocked = []
         for tc in tool_calls:
             decision = decide_tool_permission(tc.get("name"), allow_write=ctx.allow_write)

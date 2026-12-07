@@ -719,6 +719,7 @@ fn start_runtime(app: &tauri::AppHandle, state: &Arc<RuntimeState>) -> Result<()
         .spawn()
         .map_err(|error| format!("无法启动 Python sidecar：{error}"))?;
 
+    let expected_readiness = readiness.clone();
     {
         let mut info = state.info.lock().expect("runtime info mutex poisoned");
         info.service_url = service_url.clone();
@@ -744,11 +745,18 @@ fn start_runtime(app: &tauri::AppHandle, state: &Arc<RuntimeState>) -> Result<()
                     state_for_events.log(&format!("sidecar 通道错误：{error}"));
                 }
                 CommandEvent::Terminated(payload) => {
-                    state_for_events.exited.store(true, Ordering::Release);
                     let mut info = state_for_events
                         .info
                         .lock()
                         .expect("runtime info mutex poisoned");
+                    if info.readiness != expected_readiness {
+                        state_for_events.log(&format!(
+                            "忽略旧 Python sidecar 退出事件：code={:?}, signal={:?}",
+                            payload.code, payload.signal
+                        ));
+                        continue;
+                    }
+                    state_for_events.exited.store(true, Ordering::Release);
                     if state_for_events.stopping.load(Ordering::Acquire) {
                         info.status = "stopped".into();
                         info.error = None;
@@ -860,6 +868,9 @@ fn stop_runtime(state: &RuntimeState) {
         || health_check(&runtime.service_url, &runtime.readiness)
     {
         state.log("Agent 服务未在 3 秒内退出，正在终止 sidecar 进程组。");
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
         let _ = child.kill();
     }
 }

@@ -1107,3 +1107,41 @@ def test_disconnect_cancels_the_run(client):
         time.sleep(0.05)
 
     assert manager.active() == [], "连接断开后 run 应该被取消并注销"
+
+
+def test_run_start_precheck_failure_is_not_recoverable(client):
+    """run.start 前置校验失败必须发 recoverable=False，避免界面永久锁在忙碌态。"""
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({
+            "type": "run.start",
+            "instruction": "修复检查",
+            "repair_source_run_id": "missing-run",
+        })
+        error = ws.receive_json()
+        assert error["type"] == "run.error"
+        assert error["recoverable"] is False
+
+
+def test_record_approved_tool_event_keeps_full_backup_ids_beyond_preview(tmp_path):
+    """超过预览截断长度的多文件备份 ID 仍应完整写入审批审计。"""
+    from runtime.events import ToolEnd
+    from runtime.storage import RuntimeStore
+
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    store.start_run(run_id="r-many", thread_id="t-many", task_name="repair", trigger="api", instruction="fix")
+    store.record_approval("r-many", "call-many", "edit_files", "workspace_write", "approved", 1.0)
+    backup_ids = [f"20261207T110000Z-{i:012x}" for i in range(20)]
+    server_mod._record_approved_tool_event(
+        store,
+        ToolEnd(
+            run_id="r-many",
+            name="edit_files",
+            call_id="call-many",
+            ok=True,
+            duration_ms=12,
+            result_preview="已编辑整组 20 个文件。" + "x" * 500,
+            backup_ids=backup_ids,
+        ),
+    )
+    approvals = store.get_run_approvals("r-many")
+    assert approvals[0]["backup_ids"] == backup_ids

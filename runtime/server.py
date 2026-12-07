@@ -1116,7 +1116,7 @@ async def _handle_run_start(
     try:
         workspace_path = resolve_workspace(command.workspace, managed=managed)
     except ValueError as exc:
-        await queue.put(RunError(run_id="", message=str(exc), recoverable=True))
+        await queue.put(RunError(run_id="", message=str(exc)))
         return
     workspace = str(workspace_path) if managed else None
     instruction = command.instruction
@@ -1124,7 +1124,7 @@ async def _handle_run_start(
     repair_session = None
     if command.repair_source_run_id or command.repair_source_call_id:
         if not (command.repair_source_run_id and command.repair_source_call_id and command.thread_id):
-            await queue.put(RunError(run_id="", message="修复来源必须包含同一会话中的 run_id、call_id 和 thread_id", recoverable=True))
+            await queue.put(RunError(run_id="", message="修复来源必须包含同一会话中的 run_id、call_id 和 thread_id"))
             return
         source = app.state.runtime_store.get_failed_command_for_thread(
             run_id=command.repair_source_run_id,
@@ -1133,7 +1133,7 @@ async def _handle_run_start(
             workspace=workspace,
         )
         if source is None:
-            await queue.put(RunError(run_id="", message="找不到当前会话中的失败检查记录", recoverable=True))
+            await queue.put(RunError(run_id="", message="找不到当前会话中的失败检查记录"))
             return
         from agent.tools.commands import validate_saved_command
         if workspace is None:
@@ -1142,7 +1142,7 @@ async def _handle_run_start(
             with workspace_scope(workspace_path):
                 _, validation_error = validate_saved_command(source["argv"], source["cwd"], source["timeout_seconds"])
         if validation_error:
-            await queue.put(RunError(run_id="", message="原检查参数无法在当前项目中精确恢复，不能启动修复。", recoverable=True))
+            await queue.put(RunError(run_id="", message="原检查参数无法在当前项目中精确恢复，不能启动修复。"))
             return
         repair_session = RepairSession(
             **source, source_run_id=command.repair_source_run_id,
@@ -1324,11 +1324,8 @@ async def _handle_run_resume(
     ))
 
 
-_BACKUP_ID_PATTERN = re.compile(r"\b\d{8}T\d{6}Z-[0-9a-f]{12}\b")
-
-
 def _record_approved_tool_event(store, event: BaseEvent) -> None:
-    """将工具回执关联到已批准调用；编辑结果只提取备份 ID。"""
+    """将工具回执关联到已批准调用，并记录结构化编辑产生的备份 ID。"""
     if not isinstance(event, (ToolStart, ToolEnd, ToolError)):
         return
     if isinstance(event, ToolStart):
@@ -1340,7 +1337,7 @@ def _record_approved_tool_event(store, event: BaseEvent) -> None:
         duration_ms = event.duration_ms
         backup_ids = None
         if event.name in {"edit_file", "edit_files", "restore_file_backup"}:
-            backup_ids = list(dict.fromkeys(_BACKUP_ID_PATTERN.findall(event.result_preview or "")))
+            backup_ids = list(dict.fromkeys(event.backup_ids or []))
     store.record_approved_tool_result(
         event.run_id, event.call_id, status=status,
         duration_ms=duration_ms, backup_ids=backup_ids,

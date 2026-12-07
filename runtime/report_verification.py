@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 from agent.tools import files as files_mod
+from agent.tools.risk import TOOL_RISK_LEVELS
 from agent.workspace import workspace_scope
 from runtime.events import ReportVerification, ToolEnd, ToolStart
 
@@ -68,7 +69,7 @@ class MarkdownReportVerifier:
         name, path = call
         if name == "read_file" and path.lower().endswith(".md"):
             self.reads.add(self._relative(path))
-        elif name in {"write_file", "append_file", "edit_file", "edit_files", "write_json"}:
+        elif TOOL_RISK_LEVELS.get(name) == "workspace_write":
             self.writes.append(path)
 
     def _relative(self, path: str) -> str:

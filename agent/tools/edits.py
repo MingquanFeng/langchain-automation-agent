@@ -535,7 +535,11 @@ def prepare_approval_preview(
     return ApprovalPreview(args=display)
 
 
-def _execute_prepared(change: _PreparedChange) -> str:
+def _execute_prepared(
+    change: _PreparedChange,
+    context: object | None = None,
+    call_id: str = "",
+) -> str:
     """再次校验摘要，保存原文备份，然后原子覆盖目标文件。"""
     target, current, err = _read_editable(change.path)
     if target is None or current is None:
@@ -552,6 +556,8 @@ def _execute_prepared(change: _PreparedChange) -> str:
         files_mod._atomic_write(target, change.proposed_text)
     except OSError as exc:
         return f"保存失败，原文件未被非原子覆盖：{type(exc).__name__}: {exc}"
+    if context is not None and call_id and hasattr(context, "edit_backup_ids"):
+        context.edit_backup_ids[call_id] = [rollback_id]
     action = "已恢复" if change.operation == "restore" else "已编辑"
     return (
         f"{action} {change.path}（{change.summary}）。"
@@ -559,7 +565,11 @@ def _execute_prepared(change: _PreparedChange) -> str:
     )
 
 
-def _execute_prepared_group(group: _PreparedGroup, context: AgentContext) -> str:
+def _execute_prepared_group(
+    group: _PreparedGroup,
+    context: AgentContext,
+    call_id: str = "",
+) -> str:
     """写前持久化整组，逐文件复核并保存；失败时只撤回仍匹配写后摘要的内容。"""
     session = context.repair_session
     if session is None or not context.run_id:
@@ -599,6 +609,8 @@ def _execute_prepared_group(group: _PreparedGroup, context: AgentContext) -> str
             store.update_repair_change_file(group_id, change.path, status="written")
             backups.append(backup_id)
         store.update_repair_change_group(group_id, status="applied")
+        if call_id and hasattr(context, "edit_backup_ids"):
+            context.edit_backup_ids[call_id] = backups
         return f"已编辑整组 {len(group.changes)} 个文件。备份：{'、'.join(backups)}。"
     except Exception as exc:
         # 已写文件可能尚未更新进度。按实际摘要判断，保留用户随后改过的文件。
@@ -714,17 +726,17 @@ def edit_file(
         })
         if change is None:
             return err
-    result = _execute_prepared(change)
+    result = _execute_prepared(change, context=context, call_id=call_id)
     # LangChain 会将普通字符串包装为成功的 ToolMessage。保存机器可读回执后，
     # 修复状态才能由实际写入结果而不是 ToolMessage 形态驱动。
     if context is not None and call_id:
         if result.startswith("已编辑 "):
             context.edit_results[call_id] = "succeeded"
-            match = re.search(r"备份 (\d{8}T\d{6}Z-[0-9a-f]{12})", result)
-            if match and getattr(context, "run_id", None):
+            backup_ids = getattr(context, "edit_backup_ids", {}).get(call_id)
+            if backup_ids and getattr(context, "run_id", None):
                 try:
                     from runtime.storage import get_runtime_store
-                    get_runtime_store().update_repair_session(context.run_id, backup_id=match.group(1))
+                    get_runtime_store().update_repair_session(context.run_id, backup_id=backup_ids[0])
                 except Exception:
                     logger.exception("无法保存修复备份标识：%s", context.run_id)
         elif "等待批准期间发生了变化" in result:
@@ -752,7 +764,7 @@ def edit_files(
     group = take_prepared_edit_group(context, call_id)
     if context is None or group is None:
         return "缺少已批准的整组差异，本次未写入。"
-    result = _execute_prepared_group(group, context)
+    result = _execute_prepared_group(group, context, call_id=call_id)
     context.edit_results[call_id] = "succeeded" if result.startswith("已编辑整组 ") else (
         "conflicted" if "外部内容已保留" in result or "发生变化" in result else "failed"
     )
@@ -823,7 +835,7 @@ def restore_file_backup(
         change, err = _prepare_restore({"backup_id": backup_id})
         if change is None:
             return err
-    return _execute_prepared(change)
+    return _execute_prepared(change, context=context, call_id=call_id)
 
 
 # 只读列表在前；编辑和恢复会修改工作区，风险表登记为 workspace_write。

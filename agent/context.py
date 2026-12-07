@@ -71,6 +71,7 @@ class RepairSession:
     # 空字符串表示修复仍可继续。终态必须来自真实工具回执，不能由模型文本推断。
     terminal_status: str = ""
     terminal_message: str = ""
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def close(self, status: str, message: str) -> None:
         """写入第一个终态，避免后续模型调用覆盖真实的修复结论。"""
@@ -273,9 +274,10 @@ class AgentContext:
     single_install: bool = field(default=False, repr=False, compare=False)
     command_attempted: bool = field(default=False, repr=False, compare=False)
     command_attempt_lock: Any = field(default_factory=threading.Lock, repr=False, compare=False)
-    # edit_file 返回人类可读文本；这个映射保存实际文件操作终态，防止中间件把
-    # “文件已变化，未写入”误判为一次成功编辑。
+    # edit_file 返回人类可读文本；这两个映射保存实际文件操作终态与备份 ID，
+    # 防止中间件误判写入结果或从截断的预览文本中漏掉批量编辑的备份标识。
     edit_results: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
+    edit_backup_ids: dict[str, list[str]] = field(default_factory=dict, repr=False, compare=False)
     # 审批通道回填批准、拒绝、超时或取消，受控修复据此决定是否关闭。
     approval_results: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
     # 审批等待中的工具调用。取消可在图提交 ToolMessage 前中断流消费器；
