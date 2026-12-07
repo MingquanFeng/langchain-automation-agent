@@ -255,7 +255,10 @@ def _serialize_checkpoint_message_list(raw_messages: list) -> list[dict]:
                     else:
                         call_name = getattr(call, "name", "工具")
                         arguments = getattr(call, "args", {})
-                    calls.append(f"{call_name}({arguments})")
+                    # 工作台按 Markdown 渲染消息；整段代码格式保留工具名和参数中的下划线。
+                    # 参数中的反引号用转义表示，避免提前结束内联代码片段。
+                    call_text = f"{call_name}({arguments})".replace("`", r"\u0060")
+                    calls.append(f"`{call_text}`")
                 text = "调用工具：" + "、".join(calls)
         if not text:
             continue

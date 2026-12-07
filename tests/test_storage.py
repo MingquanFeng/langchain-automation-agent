@@ -49,13 +49,15 @@ def test_checkpoint_history_replaces_tool_call_commentary():
     messages = _serialize_checkpoint_message_list([
         HumanMessage(content="查找折扣函数"),
         AIMessage(content="I'll inspect the files.", tool_calls=[{
-            "name": "read_file", "args": {"path": "app/pricing.py"}, "id": "c1",
+            "name": "read_file", "args": {"path": "app/pricing.py", "max_depth": 2}, "id": "c1",
+        }, {
+            "name": "list_files", "args": {"pattern": "*.py"}, "id": "c2",
         }]),
         AIMessage(content="函数在 app/pricing.py。"),
     ])
     assert [item["content"] for item in messages] == [
         "查找折扣函数",
-        "调用工具：read_file({'path': 'app/pricing.py'})",
+        "调用工具：`read_file({'path': 'app/pricing.py', 'max_depth': 2})`、`list_files({'pattern': '*.py'})`",
         "函数在 app/pricing.py。",
     ]
 
