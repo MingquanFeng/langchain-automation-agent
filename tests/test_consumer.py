@@ -159,6 +159,7 @@ const input = { disabled: true, focus() {} };
 const sendButton = { disabled: true, textContent: "运行中…" };
 const newChatButton = {}, workingDirectoryButton = {}, sidebarChooseDirectory = {};
 const cancelButton = { classList: { toggle() {} } };
+const pauseButton = { classList: { toggle() {} } };
 const document = { querySelectorAll() { return []; } };
 function addNotice() {}
 function closePendingApprovals() { approvalsClosed = true; }

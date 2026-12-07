@@ -391,3 +391,70 @@ def test_result_preview_is_truncated():
     from agent.middleware.events import _preview
 
     assert len(_preview(ToolMessage(content=long_text, tool_call_id="c1"))) == 500
+
+
+def test_versioned_plan_state_and_user_adjustments():
+    """计划修改带版本号；已完成步骤受保护，用户跳过/终止后模型不能恢复执行。"""
+    from agent.context import PlanState
+
+    state = PlanState()
+    v1, err = state.apply_model_todos([
+        {"id": "step-1", "content": "读取配置", "status": "completed"},
+        {"id": "step-2", "content": "修改文件", "status": "pending"},
+        {"id": "step-3", "content": "发送通知", "status": "pending"},
+    ])
+    assert v1 == 1 and err is None
+
+    # 版本号不匹配时拒绝修改。
+    stale, stale_err = state.apply_user_adjustment(base_version=0, action="skip_step", step_id="step-2")
+    assert stale is None and "v1" in stale_err
+
+    # 已完成步骤不能被跳过或调整。
+    done_res, done_err = state.apply_user_adjustment(base_version=1, action="skip_step", step_id="step-1")
+    assert done_res is None and done_err is not None
+
+    # 跳过 step-2 推进到 v2。
+    adj, adj_err = state.apply_user_adjustment(base_version=1, action="skip_step", step_id="step-2", reason="暂不改文件")
+    assert adj_err is None and adj["plan_version"] == 2
+    assert adj["todos"][1]["status"] == "skipped"
+
+    # 模型在下一次调用边界消费计划指引后，用户修订记录 adopted_version。
+    guidance = state.consume_prompt_guidance()
+    assert "[当前执行计划 v2]" in guidance
+    assert state.revisions[-1]["adopted_version"] == 2
+
+    # 模型尝试把用户跳过的 step-2 恢复为 pending 时被运行层拦截。
+    _, conflict = state.apply_model_todos([
+        {"id": "step-1", "content": "读取配置", "status": "completed"},
+        {"id": "step-2", "content": "修改文件", "status": "pending"},
+        {"id": "step-3", "content": "发送通知", "status": "pending"},
+    ])
+    assert conflict is not None and "step-2" in conflict
+
+    # 终止剩余步骤后，模型不能再更新计划。
+    term, term_err = state.apply_user_adjustment(base_version=2, action="terminate_remaining")
+    assert term_err is None and term["plan_version"] == 3
+    assert term["todos"][2]["status"] == "skipped"
+    assert state.terminated_by_user is True
+    _, after_term_err = state.apply_model_todos(term["todos"])
+    assert after_term_err is not None
+
+
+def test_write_todos_emits_plan_updated_event():
+    """模型成功调用 write_todos 时应发出版本化 plan.updated 事件。"""
+    from runtime.events import PlanUpdated
+
+    todos = [
+        {"id": "s1", "content": "检查测试", "status": "in_progress", "expected_result": "获取失败列表"},
+        {"id": "s2", "content": "修复源码", "status": "pending", "depends_on": ["s1"]},
+    ]
+    call = AIMessage(content="", tool_calls=[{
+        "name": "write_todos", "args": {"todos": todos}, "id": "todo-plan-1", "type": "tool_call",
+    }])
+    events = _run_agent(FakeModel(messages=iter([call, AIMessage(content="已建立计划")])), thread_id="evt-plan-v1")
+
+    plan_events = [event for event in events if isinstance(event, PlanUpdated)]
+    assert len(plan_events) == 1
+    assert plan_events[0].plan_version == 1
+    assert plan_events[0].actor == "model"
+    assert [t["id"] for t in plan_events[0].todos] == ["s1", "s2"]

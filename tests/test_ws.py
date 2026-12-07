@@ -1145,3 +1145,69 @@ def test_record_approved_tool_event_keeps_full_backup_ids_beyond_preview(tmp_pat
     )
     approvals = store.get_run_approvals("r-many")
     assert approvals[0]["backup_ids"] == backup_ids
+
+
+def test_ws_plan_adjust_updates_version_and_preserves_approval_gate(client, monkeypatch):
+    """WebSocket 发送 plan.adjust 应在版本校验后推进计划版本并推送 plan.updated，且不绕过审批。"""
+    from agent.graph import build_agent
+    from agent.tools.files import SANDBOX
+    from fakes import FakeModel
+    from langchain_core.messages import AIMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.store.memory import InMemoryStore
+
+    relative = f"plan-adjust-{uuid.uuid4().hex[:8]}.txt"
+    target = SANDBOX / relative
+    target.unlink(missing_ok=True)
+    responses = iter([
+        AIMessage(content="", tool_calls=[{
+            "name": "write_todos",
+            "args": {"todos": [
+                {"id": "s1", "content": "写入目标文件", "status": "in_progress"},
+                {"id": "s2", "content": "补充校验", "status": "pending"},
+            ]},
+            "id": "todo-ws-1",
+            "type": "tool_call",
+        }]),
+        AIMessage(content="", tool_calls=[{
+            "name": "write_file",
+            "args": {"path": relative, "content": "ok"},
+            "id": "write-ws-1",
+            "type": "tool_call",
+        }]),
+        AIMessage(content="已按调整后计划收尾"),
+    ])
+    fake_agent = build_agent(model=FakeModel(messages=responses), checkpointer=InMemorySaver(), store=InMemoryStore())
+    monkeypatch.setattr(server_mod, "get_agent", lambda: fake_agent)
+
+    try:
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({"type": "run.start", "instruction": "执行两步计划"})
+            before_approval = _drain_until(ws, {"approval.request", "run.end", "run.error"})
+            assert before_approval[-1]["type"] == "approval.request", before_approval
+            plan_v1 = next(e for e in before_approval if e["type"] == "plan.updated")
+            assert plan_v1["plan_version"] == 1
+            approval = before_approval[-1]
+
+            # 在等待审批时调整第二步内容，推进到 v2；旧批准不会自动放行，仍需响应 approval.respond。
+            ws.send_json({
+                "type": "plan.adjust",
+                "run_id": approval["run_id"],
+                "base_version": 1,
+                "action": "edit_step",
+                "step_id": "s2",
+                "content": "改为只做只读复核",
+            })
+            after_adjust = _drain_until(ws, {"plan.updated", "run.error"})
+            assert after_adjust[-1]["type"] == "plan.updated", after_adjust
+            plan_v2 = after_adjust[-1]
+            assert plan_v2["plan_version"] == 2
+            assert plan_v2["actor"] == "user"
+            assert plan_v2["todos"][1]["content"] == "改为只做只读复核"
+            assert not target.exists()
+
+            ws.send_json({"type": "approval.respond", "run_id": approval["run_id"], "call_id": approval["call_id"], "approved": True})
+            _drain_until(ws, {"run.end", "run.error"})
+        assert target.read_text() == "ok"
+    finally:
+        target.unlink(missing_ok=True)

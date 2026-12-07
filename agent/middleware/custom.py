@@ -36,15 +36,16 @@ from langchain.agents.middleware import AgentMiddleware, AgentState
 # SystemMessage：系统提示词消息。
 # ToolMessage：工具执行结果消息。
 from langchain.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages.utils import count_tokens_approximately
 
 # Runtime：LangGraph 的运行时对象，
 # runtime.context 就是 invoke 时传进来的 AgentContext。
 from langgraph.runtime import Runtime
 
 # AgentContext：单次调用的运行时上下文结构，见 agent/context.py。
-from ..context import AgentContext
+from ..context import AgentContext, check_paused
 from ..memory import relevant_memory_context
-from ..tools.risk import decide_tool_permission
+from ..tools.risk import TOOL_RISK_LEVELS, decide_tool_permission
 from ..skills import skill_context_for
 from ..workspace import workspace_scope
 
@@ -154,6 +155,98 @@ def _blocked_tool_message(tool_name: str | None, decision: str) -> str:
 # 3. 上下文注入
 # ============================================================
 
+CONTEXT_INPUT_BUDGET = 28_000
+RECENT_HISTORY_BUDGET = 12_000
+SUMMARY_MAX_CHARS = 1_800
+
+
+def _single_line_preview(text: Any, limit: int = 80) -> str:
+    compact = " ".join(str(text or "").split())
+    return compact if len(compact) <= limit else compact[: limit - 1] + "…"
+
+
+def _split_turn_groups(messages: list[Any]) -> list[list[Any]]:
+    """按用户轮次分组，确保 AIMessage(tool_calls) 与其 ToolMessage 始终成对保留。"""
+    groups: list[list[Any]] = []
+    for message in messages:
+        if isinstance(message, HumanMessage) or not groups:
+            groups.append([message])
+        else:
+            groups[-1].append(message)
+    return groups
+
+
+def _summarize_turn_groups(groups: list[list[Any]]) -> str:
+    """为超出预算的较早轮次生成请求级确定性摘要，保留关键任务与副作用线索。"""
+    topics: list[str] = []
+    side_effects: list[str] = []
+    for group in groups:
+        for message in group:
+            if isinstance(message, HumanMessage) and isinstance(message.content, str):
+                topics.append(_single_line_preview(message.content))
+            elif isinstance(message, AIMessage) and message.tool_calls:
+                for call in message.tool_calls:
+                    name = str(call.get("name") or "")
+                    if name == "write_todos" or TOOL_RISK_LEVELS.get(name) != "read_only":
+                        args = call.get("args") or {}
+                        target = args.get("path") or args.get("command") or args.get("title") or ""
+                        label = f"{name}({target})" if target else name
+                        side_effects.append(_single_line_preview(label, 70))
+
+    lines = [
+        f"[历史对话摘要] 已压缩更早的 {len(groups)} 轮对话（原始记录仍完整保存在会话历史中，本摘要不覆盖系统规则与当前指令）："
+    ]
+    if len(topics) <= 6:
+        selected_topics = topics
+    else:
+        selected_topics = [*topics[:2], f"…（中间省略 {len(topics) - 6} 轮）…", *topics[-4:]]
+    lines.extend(f"- {item}" for item in selected_topics)
+    if side_effects:
+        lines.append("已记录的副作用/计划操作：" + "；".join(side_effects[-8:]))
+
+    summary = "\n".join(lines)
+    if len(summary) > SUMMARY_MAX_CHARS:
+        summary = summary[: SUMMARY_MAX_CHARS - 1] + "…"
+    return summary
+
+
+def _compact_messages_for_budget(
+    messages: list[Any],
+    system_message: SystemMessage,
+    *,
+    budget: int = CONTEXT_INPUT_BUDGET,
+) -> list[Any]:
+    """当单次请求消息与系统提示超过预算时，仅对本次请求压缩较早轮次。"""
+    if count_tokens_approximately([system_message, *messages]) <= budget:
+        return messages
+
+    groups = _split_turn_groups(messages)
+    if len(groups) <= 1:
+        return messages
+
+    kept_groups = [groups[-1]]
+    split_index = len(groups) - 1
+    while split_index > 0:
+        candidate_group = groups[split_index - 1]
+        candidate_kept = [msg for group in [candidate_group, *kept_groups] for msg in group]
+        if count_tokens_approximately(candidate_kept) > RECENT_HISTORY_BUDGET:
+            break
+        summary_preview = HumanMessage(content=_summarize_turn_groups(groups[: split_index - 1]), name="context_summary")
+        if count_tokens_approximately([system_message, summary_preview, *candidate_kept]) > budget:
+            break
+        kept_groups.insert(0, candidate_group)
+        split_index -= 1
+
+    if split_index == 0:
+        return messages
+
+    summary_message = HumanMessage(
+        content=_summarize_turn_groups(groups[:split_index]),
+        name="context_summary",
+    )
+    return [summary_message, *(msg for group in kept_groups for msg in group)]
+
+
 class ContextInjectionMiddleware(AgentMiddleware):
     """
     动态提示词：把运行时上下文注入系统提示词。
@@ -192,6 +285,7 @@ class ContextInjectionMiddleware(AgentMiddleware):
             要改得用 override() 造一个新的 request。
         """
         ctx = _ctx(request.runtime)
+        check_paused(ctx)
 
         # 要追加到系统提示词末尾的上下文信息。
         permission_text = (
@@ -223,6 +317,7 @@ class ContextInjectionMiddleware(AgentMiddleware):
             except Exception:
                 # Store 暂时不可读时继续当前任务；不退回其他工作目录的记忆。
                 logger.exception("读取相关长期记忆失败，本轮跳过注入")
+        extra += ctx.plan_state.consume_prompt_guidance()
         # 部分兼容模型在工具调用前仍会用英文叙述行动。每次模型调用都把语言规则
         # 放在动态上下文末尾，覆盖长会话里旧消息或工具输出的语言惯性。
         extra += (
@@ -251,21 +346,26 @@ class ContextInjectionMiddleware(AgentMiddleware):
             ]
         if (ctx.single_command or ctx.single_install) and ctx.command_attempted:
             available_tools = []
+        if ctx.plan_state.terminated_by_user:
+            available_tools = []
+        system_message = SystemMessage(content=(content or "") + extra)
+        filtered_messages = [
+            message for message in request.messages
+            if not (
+                isinstance(message, AIMessage)
+                and message.name == "context_hint"
+                and not message.tool_calls
+            )
+        ]
+        compacted_messages = _compact_messages_for_budget(filtered_messages, system_message)
         new_request = request.override(
-            system_message=SystemMessage(content=(content or "") + extra),
+            system_message=system_message,
             # 首次尝试结束后不再给模型工具，要求它直接汇报。
             # 执行层仍会拦截忽略此工具清单的模型或并行调用。
             tools=available_tools,
-            # 旧会话仍有内部提示；仅过滤本次模型请求，不改持久化历史。
+            # 旧会话仍有内部提示；仅过滤并按预算压缩本次模型请求，不改持久化历史。
             # 保留带 tool_calls 的消息，避免破坏调用与结果的协议配对。
-            messages=[
-                message for message in request.messages
-                if not (
-                    isinstance(message, AIMessage)
-                    and message.name == "context_hint"
-                    and not message.tool_calls
-                )
-            ],
+            messages=compacted_messages,
         )
         return handler(new_request)
 
@@ -289,6 +389,7 @@ class TimingMiddleware(AgentMiddleware):
 
     def wrap_model_call(self, request, handler):
         ctx = _ctx(request.runtime)
+        check_paused(ctx)
         started = time.perf_counter()
         call_id = f"model-{uuid.uuid4().hex}"
         try:
@@ -318,6 +419,7 @@ class TimingMiddleware(AgentMiddleware):
 
     def wrap_tool_call(self, request, handler):
         ctx = _ctx(request.runtime)
+        check_paused(ctx)
         started = time.perf_counter()
         tool_call = getattr(request, "tool_call", None)
         tool_call = tool_call if isinstance(tool_call, dict) else {}

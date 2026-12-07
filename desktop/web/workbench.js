@@ -13,6 +13,7 @@ const sendButton = $("#sendButton");
 const workingDirectoryButton = $("#workingDirectoryButton");
 const workingDirectoryName = $("#workingDirectoryName");
 const workingDirectoryAnnouncement = $("#workingDirectoryAnnouncement");
+const pauseButton = $("#pauseButton");
 const cancelButton = $("#cancelButton");
 const newChatButton = $("#newChatButton");
 const sidebarSettingsButton = $("#sidebarSettingsButton");
@@ -74,6 +75,10 @@ const executionTodoCard = $("#executionTodoCard");
 const executionTodoSummary = $("#executionTodoSummary");
 const executionTodoEmpty = $("#executionTodoEmpty");
 const executionTodoList = $("#executionTodoList");
+const executionTodoFooter = $("#executionTodoFooter");
+const planTerminateBtn = $("#planTerminateBtn");
+let currentPlanVersion = 0;
+let currentPlanTodos = [];
 const recentTaskList = $("#recentTaskList");
 const artifactList = $("#artifactList");
 const refreshArtifactsButton = $("#refreshArtifactsButton");
@@ -329,8 +334,8 @@ function setConnection(state, label) {
 }
 
 function setTaskState(state, description) {
-  const stateLabels = { idle: "空闲中", connecting: "连接中", running: "执行中", cancelling: "正在取消", done: "本轮结束", cancelled: "已取消", error: "需检查" };
-  const stateIcons = { idle: "✦", connecting: "◌", running: "↗", cancelling: "◌", done: "✓", cancelled: "Ⅱ", error: "!" };
+  const stateLabels = { idle: "空闲中", connecting: "连接中", running: "执行中", pausing: "正在暂停", paused: "已暂停", cancelling: "正在取消", done: "本轮结束", cancelled: "已取消", error: "需检查" };
+  const stateIcons = { idle: "✦", connecting: "◌", running: "↗", pausing: "◌", paused: "Ⅱ", cancelling: "◌", done: "✓", cancelled: "Ⅱ", error: "!" };
   taskStatusCard.dataset.state = state;
   taskStateBadge.textContent = stateLabels[state] || "空闲中";
   taskStateIcon.textContent = stateIcons[state] || "✦";
@@ -338,7 +343,23 @@ function setTaskState(state, description) {
   taskProgressTrack.hidden = state !== "running";
 }
 
-function renderExecutionTodos(todos) {
+function sendPlanAdjust(action, extra = {}) {
+  if (!activeRunId || !ws || ws.readyState !== WebSocket.OPEN) return;
+  ws.send(JSON.stringify({
+    type: "plan.adjust",
+    run_id: activeRunId,
+    base_version: currentPlanVersion,
+    action,
+    ...extra,
+  }));
+}
+
+planTerminateBtn?.addEventListener("click", () => {
+  sendPlanAdjust("terminate_remaining", { reason: "用户终止后续步骤" });
+});
+
+function renderExecutionTodos(todos, planVersion = currentPlanVersion) {
+  currentPlanVersion = Number.isInteger(planVersion) && planVersion > 0 ? planVersion : 0;
   const executionTodos = Array.isArray(todos)
     ? todos.filter((todo) => todo && typeof todo.content === "string").map((todo) => ({
       id: typeof todo.id === "string" ? todo.id : "",
@@ -350,10 +371,13 @@ function renderExecutionTodos(todos) {
       reason: typeof todo.reason === "string" ? todo.reason : "",
     }))
     : [];
+  currentPlanTodos = executionTodos;
   executionTodoCard.removeAttribute("data-state");
   executionTodoList.replaceChildren();
   executionTodoEmpty.hidden = executionTodos.length > 0;
   executionTodoEmpty.textContent = executionTodos.length ? "" : "Agent 暂未安排待办步骤。";
+  const hasPending = executionTodos.some((todo) => todo.status === "pending");
+  if (executionTodoFooter) executionTodoFooter.hidden = !(activeRunId && hasPending);
 
   if (!executionTodos.length) {
     executionTodoSummary.textContent = "空清单";
@@ -364,7 +388,8 @@ function renderExecutionTodos(todos) {
   const inProgress = executionTodos.filter((todo) => todo.status === "in_progress").length;
   const failed = executionTodos.filter((todo) => todo.status === "failed").length;
   const skipped = executionTodos.filter((todo) => todo.status === "skipped").length;
-  executionTodoSummary.textContent = `${completed}/${executionTodos.length} 已完成${inProgress ? ` · ${inProgress} 项进行中` : ""}${failed ? ` · ${failed} 项失败` : ""}${skipped ? ` · ${skipped} 项跳过` : ""}`;
+  const versionPrefix = currentPlanVersion > 0 ? `v${currentPlanVersion} · ` : "";
+  executionTodoSummary.textContent = `${versionPrefix}${completed}/${executionTodos.length} 已完成${inProgress ? ` · ${inProgress} 项进行中` : ""}${failed ? ` · ${failed} 项失败` : ""}${skipped ? ` · ${skipped} 项跳过` : ""}`;
 
   const labels = { pending: "待开始", in_progress: "进行中", completed: "已完成", failed: "失败", skipped: "已跳过" };
   const marks = { pending: "·", in_progress: "↗", completed: "✓", failed: "!", skipped: "–" };
@@ -388,6 +413,29 @@ function renderExecutionTodos(todos) {
       todo.reason ? `原因：${todo.reason}` : "",
     ].filter(Boolean).join(" · ");
     copy.append(content, status);
+    if (activeRunId && todo.status === "pending" && todo.id) {
+      const actions = document.createElement("div");
+      actions.className = "execution-todo-actions";
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "execution-todo-btn";
+      editBtn.textContent = "调整";
+      editBtn.addEventListener("click", () => {
+        const nextText = window.prompt(`调整步骤 ${todo.id} 内容：`, todo.content);
+        if (nextText && nextText.trim() && nextText.trim() !== todo.content) {
+          sendPlanAdjust("edit_step", { step_id: todo.id, content: nextText.trim() });
+        }
+      });
+      const skipBtn = document.createElement("button");
+      skipBtn.type = "button";
+      skipBtn.className = "execution-todo-btn";
+      skipBtn.textContent = "跳过";
+      skipBtn.addEventListener("click", () => {
+        sendPlanAdjust("skip_step", { step_id: todo.id, reason: "用户跳过此步骤" });
+      });
+      actions.append(editBtn, skipBtn);
+      copy.append(actions);
+    }
     item.append(mark, copy);
     executionTodoList.append(item);
   }
@@ -397,6 +445,7 @@ const runStatusLabels = {
   running: "执行中",
   succeeded: "本轮结束",
   failed: "失败",
+  paused: "已暂停",
   cancelled: "已取消",
   interrupted: "已中断",
 };
@@ -820,33 +869,32 @@ function renderHistoryRun(run) {
   if (run.status === "running") restore.title = "任务仍在运行；刷新历史状态后再打开会话";
   restore.addEventListener("click", () => recoverThread(run, historyScope.value));
 
-  if (run.status === "interrupted" && historyScope.value === "current") {
-    const resume = document.createElement("button");
-    resume.type = "button";
-    resume.className = "history-action";
-    resume.textContent = "尝试安全续跑";
-    resume.disabled = Boolean(activeRunId);
-    resume.title = "只允许从待执行的只读工具步骤继续；审批必须重新进行";
-    resume.addEventListener("click", async () => {
+  if ((run.status === "interrupted" || run.status === "paused") && historyScope.value === "current") {
+    const takeoverBtn = document.createElement("button");
+    takeoverBtn.type = "button";
+    takeoverBtn.className = "history-action";
+    takeoverBtn.textContent = "接管与继续";
+    takeoverBtn.disabled = Boolean(activeRunId);
+    takeoverBtn.addEventListener("click", async () => {
       if (!await recoverThread(run, "current")) return;
-      beginRecentTask(`续跑：${run.task_name || run.instruction || "中断任务"}`);
-      setBusy(true);
-      currentAssistantBubble = null;
-      try {
-        const ws = await connect();
-        ws.send(JSON.stringify({
-          type: "run.resume",
-          source_run_id: run.run_id,
-          thread_id: run.thread_id,
-          workspace: currentWorkingDirectory || undefined,
-        }));
-      } catch (error) {
-        setBusy(false);
-        finishCurrentTask("error", "无法连接到 Agent，中断任务未续跑。");
-        addNotice(error.message, true);
-      }
+      await loadTakeoverCard(run.run_id);
+      historyDialog.close();
     });
-    actions.append(resume);
+    actions.append(takeoverBtn);
+
+    if (run.status === "interrupted") {
+      const resume = document.createElement("button");
+      resume.type = "button";
+      resume.className = "history-action";
+      resume.textContent = "尝试安全续跑";
+      resume.disabled = Boolean(activeRunId);
+      resume.title = "只允许从待执行的只读工具步骤继续；审批必须重新进行";
+      resume.addEventListener("click", async () => {
+        if (!await recoverThread(run, "current")) return;
+        await launchTakeoverResume(run);
+      });
+      actions.append(resume);
+    }
   }
 
   const deleteRun = document.createElement("button");
@@ -1073,7 +1121,7 @@ async function recoverThread(run, scope = "current") {
     toolCards.clear();
     toolRecordGroups.clear();
     closePendingApprovals();
-    renderExecutionTodos([]);
+    renderExecutionTodos([], 0);
     executionTodoSummary.textContent = "未创建";
     executionTodoEmpty.textContent = "复杂任务拆解后，步骤会显示在这里。";
     messages.replaceChildren();
@@ -1150,13 +1198,13 @@ function renderRecentTasks() {
     item.dataset.state = task.state;
     const mark = document.createElement("span");
     mark.className = "recent-task-mark";
-    mark.textContent = task.state === "done" ? "✓" : ["running", "cancelling"].includes(task.state) ? "◌" : task.state === "error" ? "!" : "Ⅱ";
+    mark.textContent = task.state === "done" ? "✓" : ["running", "pausing", "cancelling"].includes(task.state) ? "◌" : task.state === "error" ? "!" : "Ⅱ";
     const copy = document.createElement("span");
     copy.className = "recent-task-copy";
     const title = document.createElement("strong");
     title.textContent = task.instruction;
     const meta = document.createElement("small");
-    const labels = { connecting: "正在连接", running: "执行中", cancelling: "正在取消", done: "本轮结束", cancelled: "已取消", error: "未完成" };
+    const labels = { connecting: "正在连接", running: "执行中", pausing: "正在暂停", paused: "已暂停", cancelling: "正在取消", done: "本轮结束", cancelled: "已取消", error: "未完成" };
     meta.textContent = `${labels[task.state] || "任务"} · ${new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit" }).format(task.createdAt)}`;
     copy.append(title, meta);
     item.append(mark, copy);
@@ -1242,14 +1290,163 @@ function setBusy(busy) {
   workingDirectoryButton.disabled = busy;
   sidebarChooseDirectory.disabled = busy;
   document.querySelectorAll(".saved-directory, .directory-menu-trigger, .thread-item").forEach((item) => { item.disabled = busy; });
+  pauseButton.classList.toggle("hidden", !busy);
   cancelButton.classList.toggle("hidden", !busy);
   sendButton.textContent = busy ? "运行中…" : "发送 ↑";
+  pauseButton.disabled = false;
+  pauseButton.textContent = "暂停";
   cancelButton.disabled = false;
   cancelButton.textContent = "取消";
 }
 
 function scrollToBottom() {
   messages.scrollTop = messages.scrollHeight;
+}
+
+async function launchTakeoverResume(run, { instruction = "", planTodos = null, planVersion = null } = {}) {
+  beginRecentTask(`继续：${run.task_name || run.instruction || "暂停任务"}`);
+  setBusy(true);
+  currentAssistantBubble = null;
+  try {
+    const ws = await connect();
+    const payload = {
+      type: "run.resume",
+      source_run_id: run.run_id,
+      thread_id: run.thread_id,
+      workspace: currentWorkingDirectory || undefined,
+    };
+    if (instruction.trim()) payload.instruction = instruction.trim();
+    if (Array.isArray(planTodos) && planTodos.length) {
+      payload.plan_todos = planTodos;
+      if (typeof planVersion === "number") payload.plan_version = planVersion;
+    }
+    ws.send(JSON.stringify(payload));
+  } catch (error) {
+    setBusy(false);
+    finishCurrentTask("error", "无法连接到 Agent，任务未继续。");
+    addNotice(error.message, true);
+  }
+}
+
+async function loadTakeoverCard(runId) {
+  try {
+    const response = await serviceFetch(historyPath(`/runs/${encodeURIComponent(runId)}/takeover`, "current"));
+    if (!response.ok) return;
+    const data = await response.json();
+    const card = document.createElement("article");
+    card.className = "takeover-card";
+
+    const head = document.createElement("div");
+    head.className = "takeover-head";
+    const title = document.createElement("span");
+    title.textContent = `人工接管 · ${runStatusLabels[data.run.status] || data.run.status}`;
+    const badge = document.createElement("span");
+    badge.className = "history-status-badge";
+    badge.dataset.state = data.run.status;
+    badge.textContent = runStatusLabels[data.run.status] || data.run.status;
+    head.append(title, badge);
+    card.append(head);
+
+    const meta = document.createElement("div");
+    meta.className = "takeover-meta";
+    const completedCalls = (data.calls || []).filter((c) => c.kind === "tool" && c.status === "succeeded").length;
+    const failedCalls = (data.calls || []).filter((c) => c.kind === "tool" && c.status === "failed").length;
+    const approvedBackups = (data.approvals || []).flatMap((a) => a.backup_ids || []);
+    const checkSummary = (data.checks || []).map((c) => `${c.category}(退出码 ${c.exit_code ?? "?"})`).join("、") || "无";
+    meta.textContent = `已完成工具 ${completedCalls} 项（失败 ${failedCalls} 项） · 文件备份 ${approvedBackups.length} 份 · 检查结果：${checkSummary}`;
+    card.append(meta);
+
+    if (Array.isArray(data.baseline_warnings) && data.baseline_warnings.length) {
+      const warn = document.createElement("div");
+      warn.className = "takeover-warning";
+      warn.textContent = `基线提示：${data.baseline_warnings.map((w) => `${w.path || w.backup_id}: ${w.reason}`).join("；")}`;
+      card.append(warn);
+    }
+
+    const editableTodos = Array.isArray(data.todos) ? data.todos.map((t) => ({ ...t })) : [];
+    if (editableTodos.length) {
+      const list = document.createElement("div");
+      list.className = "takeover-todos";
+      editableTodos.forEach((todo) => {
+        const row = document.createElement("div");
+        row.className = "takeover-todo-row";
+        const stateTag = document.createElement("span");
+        stateTag.textContent = todo.status === "completed" ? "✓" : todo.status === "skipped" ? "↷" : "○";
+        const text = document.createElement("input");
+        text.type = "text";
+        text.value = todo.content || "";
+        text.disabled = todo.status !== "pending";
+        text.addEventListener("input", () => {
+          todo.content = text.value;
+          todo.adjusted_by = "user";
+        });
+        row.append(stateTag, text);
+        if (todo.status === "pending" || todo.status === "in_progress") {
+          const skipLabel = document.createElement("label");
+          const skipBox = document.createElement("input");
+          skipBox.type = "checkbox";
+          skipBox.addEventListener("change", () => {
+            if (skipBox.checked) {
+              todo.status = "skipped";
+              todo.reason = "用户接管时跳过";
+              todo.adjusted_by = "user";
+            } else {
+              todo.status = "pending";
+              delete todo.reason;
+            }
+          });
+          skipLabel.append(skipBox, " 跳过");
+          row.append(skipLabel);
+        }
+        list.append(row);
+      });
+      card.append(list);
+    }
+
+    const extraInput = document.createElement("textarea");
+    extraInput.className = "takeover-input";
+    extraInput.rows = 2;
+    extraInput.placeholder = data.can_auto_resume
+      ? "可补充信息或调整要求（留空则从安全边界直接续跑只读步骤）…"
+      : "请补充继续指令或说明下一步要求（旧批准不复用，写操作仍需逐次审批）…";
+    card.append(extraInput);
+
+    if (data.resume_block_reason && !data.can_takeover_resume) {
+      const block = document.createElement("div");
+      block.className = "takeover-warning";
+      block.textContent = data.resume_block_reason;
+      card.append(block);
+    }
+
+    const actionRow = document.createElement("div");
+    actionRow.className = "takeover-actions";
+    const resumeBtn = document.createElement("button");
+    resumeBtn.type = "button";
+    resumeBtn.className = "history-action";
+    resumeBtn.textContent = "从安全边界继续";
+    resumeBtn.disabled = !data.can_takeover_resume || Boolean(activeRunId);
+    resumeBtn.addEventListener("click", async () => {
+      const note = extraInput.value.trim();
+      if (!data.can_auto_resume && !note) {
+        addNotice("当前检查点需要补充说明或下一步指令才能从安全边界继续。", true);
+        extraInput.focus();
+        return;
+      }
+      resumeBtn.disabled = true;
+      await launchTakeoverResume(data.run, {
+        instruction: note,
+        planTodos: editableTodos.length ? editableTodos : null,
+        planVersion: typeof currentPlanVersion === "number" ? currentPlanVersion : null,
+      });
+    });
+    actionRow.append(resumeBtn);
+    card.append(actionRow);
+
+    messages.append(card);
+    scrollToBottom();
+  } catch (_) {
+    // 接管卡片加载失败不阻塞用户继续输入新对话
+  }
 }
 
 function setMessageContent(bubble, text, formatted = false) {
@@ -1511,6 +1708,11 @@ function showEvent(event) {
     currentAssistantBubble.dataset.rawText = assistantText;
     setMessageContent(currentAssistantBubble, assistantText, true);
     scrollToBottom();
+  } else if (event.type === "plan.updated") {
+    renderExecutionTodos(event.todos, event.plan_version);
+    if (event.actor === "user" && event.summary) {
+      addNotice(`计划 v${event.plan_version}：${event.summary}`);
+    }
   } else if (event.type === "tool.start") {
     if (event.name === "write_todos") {
       // 工具可能因字段校验失败而不更新状态；先暂存，成功回执后再展示。
@@ -1592,6 +1794,7 @@ function showEvent(event) {
     if (reportCheck?.status === "passed") void loadArtifacts();
     closePendingApprovals();
     activeRunId = null;
+    if (typeof currentPlanTodos !== "undefined" && currentPlanTodos.length) renderExecutionTodos(currentPlanTodos, currentPlanVersion);
     void loadChecksForChat(event.run_id);
     setBusy(false);
     // run.end 仅表示模型结束本轮，任务是否达成要以答复和工具结果为准。
@@ -1600,11 +1803,26 @@ function showEvent(event) {
     currentAssistantBubble = null;
     void loadSidebarThreads();
     input.focus();
+  } else if (event.type === "run.paused") {
+    finishToolRecordGroup(event.run_id, "cancelled");
+    addNotice(event.reason || "已在安全边界暂停；已完成的操作已保留。", "warning");
+    closePendingApprovals();
+    activeRunId = null;
+    if (Array.isArray(event.todos) && event.todos.length && typeof renderExecutionTodos === "function") {
+      renderExecutionTodos(event.todos, event.plan_version || 0);
+    }
+    setBusy(false);
+    finishCurrentTask("paused", "任务已在安全边界暂停，可接管查看结果、补充信息或继续。");
+    currentAssistantBubble = null;
+    void loadSidebarThreads();
+    void loadTakeoverCard(event.run_id);
+    input.focus();
   } else if (event.type === "run.cancelled") {
     finishToolRecordGroup(event.run_id, "cancelled");
     addNotice(event.reason || "本轮已取消；已执行操作不会回滚。");
     closePendingApprovals();
     activeRunId = null;
+    if (typeof currentPlanTodos !== "undefined" && currentPlanTodos.length) renderExecutionTodos(currentPlanTodos, currentPlanVersion);
     setBusy(false);
     finishCurrentTask("cancelled", "任务已取消；请先核对已执行操作，再决定后续指令。");
     currentAssistantBubble = null;
@@ -1621,6 +1839,7 @@ function showEvent(event) {
       finishToolRecordGroup(event.run_id || activeRunId, "error");
       closePendingApprovals();
       activeRunId = null;
+      if (typeof currentPlanTodos !== "undefined" && currentPlanTodos.length) renderExecutionTodos(currentPlanTodos, currentPlanVersion);
       setBusy(false);
       finishCurrentTask("error", "任务未能完成，请查看对话中的错误信息。");
       currentAssistantBubble = null;
@@ -1765,6 +1984,15 @@ form.addEventListener("submit", async (submitEvent) => {
   }
 });
 
+pauseButton.addEventListener("click", () => {
+  if (socket && socket.readyState === WebSocket.OPEN && activeRunId) {
+    socket.send(JSON.stringify({ type: "pause" }));
+    pauseButton.disabled = true;
+    pauseButton.textContent = "正在暂停…";
+    finishCurrentTask("pausing", "已请求暂停，正在等待当前调用完成并在安全边界停下。");
+  }
+});
+
 cancelButton.addEventListener("click", () => {
   if (socket && socket.readyState === WebSocket.OPEN && activeRunId) {
     socket.send(JSON.stringify({ type: "cancel" }));
@@ -1785,7 +2013,7 @@ newChatButton.addEventListener("click", () => {
   currentAssistantBubble = null;
   toolCards.clear();
   toolRecordGroups.clear();
-  renderExecutionTodos([]);
+  renderExecutionTodos([], 0);
   executionTodoSummary.textContent = "未创建";
   executionTodoEmpty.textContent = "复杂任务拆解后，步骤会显示在这里。";
   closePendingApprovals();

@@ -505,8 +505,8 @@ class RuntimeStore:
                     "SELECT 1 FROM agent_runs WHERE thread_id = ? AND rowid > ? LIMIT 1",
                     (thread_id, source["rowid"]),
                 ).fetchone()
-                if source is None or source["status"] != "interrupted" or source["thread_id"] != thread_id or newer:
-                    raise ThreadWorkspaceConflict("中断记录已变化或会话已有后续运行，不能续跑。")
+                if source is None or source["status"] not in {"interrupted", "paused"} or source["thread_id"] != thread_id or newer:
+                    raise ThreadWorkspaceConflict("暂停/中断记录已变化或会话已有后续运行，不能续跑。")
             connection.execute(
                 """
                 INSERT INTO agent_runs(
@@ -1168,6 +1168,77 @@ class RuntimeStore:
             return connection.execute(
                 "SELECT 1 FROM repair_sessions WHERE repair_run_id = ? LIMIT 1", (run_id,),
             ).fetchone() is not None
+
+    def has_pending_repair_group(self, run_id: str) -> bool:
+        """检查该运行是否仍有未恢复/未核验的整组写入记录。"""
+        self.initialize()
+        with self._connect() as connection:
+            return connection.execute(
+                "SELECT 1 FROM repair_change_groups WHERE repair_run_id = ? "
+                "AND status IN ('prepared', 'partial', 'applied', 'pending_check') LIMIT 1",
+                (run_id,),
+            ).fetchone() is not None
+
+    def is_latest_thread_run(self, run_id: str, thread_id: str) -> bool:
+        """判断指定运行是否仍为该会话的最新记录。"""
+        self.initialize()
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT rowid FROM agent_runs WHERE run_id = ? AND thread_id = ?",
+                (run_id, thread_id),
+            ).fetchone()
+            if row is None:
+                return False
+            newer = connection.execute(
+                "SELECT 1 FROM agent_runs WHERE thread_id = ? AND rowid > ? LIMIT 1",
+                (thread_id, row["rowid"]),
+            ).fetchone()
+            return newer is None
+
+    def get_run_baseline_warnings(self, run_id: str, *, workspace: str | None = None) -> list[dict]:
+        """核对来源运行期间修改的文件在磁盘上是否自结束以来发生外部变化。"""
+        approvals = self.get_run_approvals(run_id, workspace=workspace)
+        if not approvals:
+            return []
+        from pathlib import Path
+        from agent.tools.edits import _load_backup
+        from agent.workspace import workspace_scope
+
+        backup_ids: list[str] = []
+        for item in approvals:
+            if item.get("execution_status") == "succeeded":
+                for bid in item.get("backup_ids") or []:
+                    if bid not in backup_ids:
+                        backup_ids.append(bid)
+        if not backup_ids:
+            return []
+
+        warnings: list[dict] = []
+        ctx_mgr = workspace_scope(Path(workspace)) if workspace else None
+        if ctx_mgr is not None:
+            ctx_mgr.__enter__()
+        try:
+            for bid in backup_ids:
+                record, err = _load_backup(bid)
+                if record is None:
+                    warnings.append({"backup_id": bid, "path": "", "reason": err or "无法读取备份基线"})
+                    continue
+                target_path = Path(str(record.get("path") or ""))
+                expected_after = record.get("after")
+                if not target_path.exists():
+                    warnings.append({"backup_id": bid, "path": str(target_path), "reason": "目标文件在暂停/中断后已被删除"})
+                    continue
+                try:
+                    current = target_path.read_text(encoding="utf-8")
+                except OSError:
+                    warnings.append({"backup_id": bid, "path": str(target_path), "reason": "无法读取目标文件以校验基线"})
+                    continue
+                if expected_after is not None and current != expected_after:
+                    warnings.append({"backup_id": bid, "path": str(target_path), "reason": "文件自暂停/中断后已在外部被修改"})
+        finally:
+            if ctx_mgr is not None:
+                ctx_mgr.__exit__(None, None, None)
+        return warnings
 
     @staticmethod
     def _delete_run_children(connection: sqlite3.Connection, run_ids: list[str]) -> None:

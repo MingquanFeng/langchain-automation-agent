@@ -1,0 +1,244 @@
+"""P1-2 暂停、人工接管与中断后继续的隔离回归测试。"""
+
+from __future__ import annotations
+
+import sys
+import threading
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import pytest
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage
+from langgraph.checkpoint.memory import InMemorySaver
+
+import runtime.server as server_mod
+from agent.context import RepairSession
+from agent.graph import build_agent
+from fakes import FakeModel
+from runtime.storage import RuntimeStore
+
+
+@pytest.fixture(autouse=True)
+def _no_scheduler(monkeypatch):
+    monkeypatch.setattr(server_mod, "start_scheduler", lambda *a, **k: None)
+    monkeypatch.setattr(server_mod, "stop_scheduler", lambda *a, **k: None)
+
+
+@pytest.fixture
+def isolated_store(tmp_path, monkeypatch):
+    store = RuntimeStore(tmp_path / "runs.sqlite3")
+    monkeypatch.setattr(server_mod, "get_runtime_store", lambda: store)
+    monkeypatch.setattr(server_mod.app.state, "runtime_store", store, raising=False)
+    monkeypatch.setattr(server_mod, "DATA_DIR", tmp_path)
+    return store
+
+
+def _receive_until(ws, terminal_types: set[str], limit: int = 40) -> list[dict]:
+    events = []
+    for _ in range(limit):
+        event = ws.receive_json()
+        events.append(event)
+        if event["type"] in terminal_types:
+            break
+    return events
+
+
+def test_pause_while_waiting_approval_stops_without_executing_write(
+    isolated_store, monkeypatch, tmp_path
+):
+    """待审批时点击暂停，立即退出等待、不执行写入，且状态落库为 paused（重启不改写为 interrupted）。"""
+    from agent.tools import files as files_mod
+
+    monkeypatch.setattr(files_mod, "SANDBOX", tmp_path)
+    target = tmp_path / "must-not-write.txt"
+
+    write_call = AIMessage(content="", tool_calls=[{
+        "name": "write_file",
+        "args": {"path": target.name, "content": "should not exist"},
+        "id": "call-pause-write",
+        "type": "tool_call",
+    }])
+    agent = build_agent(
+        model=FakeModel(messages=iter([write_call, AIMessage(content="不应到达第二轮")])),
+        checkpointer=InMemorySaver(),
+    )
+    monkeypatch.setattr(server_mod, "get_agent", lambda: agent)
+
+    with TestClient(server_mod.app) as client:
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({
+                "type": "run.start",
+                "instruction": "写入文件",
+                "thread_id": "thread-pause-approval",
+            })
+            events = []
+            for _ in range(20):
+                event = ws.receive_json()
+                events.append(event)
+                if event["type"] == "approval.request":
+                    ws.send_json({"type": "pause"})
+                if event["type"] in {"run.paused", "run.cancelled", "run.end", "run.error"}:
+                    break
+
+    assert events[-1]["type"] == "run.paused"
+    assert not target.exists()
+    run_id = events[0]["run_id"]
+    record = isolated_store.get_run(run_id)
+    assert record["status"] == "paused"
+    # 重启收敛只处理 running -> interrupted，不能误改 paused。
+    assert isolated_store.mark_interrupted_runs() == 0
+    assert isolated_store.get_run(run_id)["status"] == "paused"
+
+
+def test_pause_after_current_tool_and_takeover_resume_with_plan(
+    isolated_store, monkeypatch, tmp_path
+):
+    """运行中请求暂停：完成当前只读工具后在安全边界停下；人工接管可补充信息并调整计划继续，且不重复执行旧工具。"""
+    from agent.tools import files as files_mod
+
+    monkeypatch.setattr(files_mod, "SANDBOX", tmp_path)
+    (tmp_path / "notes.txt").write_text("hello", encoding="utf-8")
+    target = tmp_path / "out.txt"
+
+    read_call = AIMessage(content="", tool_calls=[{
+        "name": "read_file",
+        "args": {"path": "notes.txt"},
+        "id": "call-read-1",
+        "type": "tool_call",
+    }])
+    follow_write = AIMessage(content="", tool_calls=[{
+        "name": "write_file",
+        "args": {"path": target.name, "content": "ok"},
+        "id": "call-write-after-resume",
+        "type": "tool_call",
+    }])
+    agent = build_agent(
+        model=FakeModel(messages=iter([
+            read_call,
+            AIMessage(content="不应在暂停后继续第二轮"),
+        ])),
+        checkpointer=InMemorySaver(),
+    )
+    monkeypatch.setattr(server_mod, "get_agent", lambda: agent)
+
+    with TestClient(server_mod.app) as client:
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({
+                "type": "run.start",
+                "instruction": "先读再写",
+                "thread_id": "thread-pause-takeover",
+            })
+            events = []
+            for _ in range(25):
+                event = ws.receive_json()
+                events.append(event)
+                if event["type"] == "tool.start" and event["name"] == "read_file":
+                    ws.send_json({"type": "pause"})
+                if event["type"] in {"run.paused", "run.end", "run.error"}:
+                    break
+
+        assert any(e["type"] == "tool.end" and e["name"] == "read_file" for e in events)
+        assert events[-1]["type"] == "run.paused"
+        paused_run_id = events[0]["run_id"]
+
+        takeover = client.get(f"/runs/{paused_run_id}/takeover").json()
+        assert takeover["run"]["status"] == "paused"
+        assert takeover["can_takeover_resume"] is True
+        assert any(c["name"] == "read_file" and c["status"] == "succeeded" for c in takeover["calls"])
+
+        # 接管继续：注入新模型回复，验证补充指令与计划调整生效、旧授权不继承、写入仍需审批。
+        agent2 = build_agent(
+            model=FakeModel(messages=iter([follow_write, AIMessage(content="接管继续完成")])),
+            checkpointer=agent.checkpointer,
+        )
+        monkeypatch.setattr(server_mod, "get_agent", lambda: agent2)
+
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({
+                "type": "run.resume",
+                "source_run_id": paused_run_id,
+                "thread_id": "thread-pause-takeover",
+                "instruction": "请写入 out.txt",
+                "plan_todos": [
+                    {"id": "step-1", "content": "读取 notes.txt", "status": "completed"},
+                    {"id": "step-2", "content": "写入 out.txt", "status": "pending", "adjusted_by": "user"},
+                ],
+                "plan_version": 1,
+            })
+            resumed_events = []
+            for _ in range(30):
+                event = ws.receive_json()
+                resumed_events.append(event)
+                if event["type"] == "approval.request":
+                    ws.send_json({
+                        "type": "approval.respond",
+                        "run_id": event["run_id"],
+                        "call_id": event["call_id"],
+                        "approved": True,
+                    })
+                if event["type"] in {"run.end", "run.error"}:
+                    break
+
+        assert resumed_events[-1]["type"] == "run.end"
+        assert target.read_text(encoding="utf-8") == "ok"
+        assert not any(e["type"] == "tool.start" and e["name"] == "read_file" for e in resumed_events)
+
+        # 重复续跑同一个 source_run_id 必须被拒绝
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({
+                "type": "run.resume",
+                "source_run_id": paused_run_id,
+                "thread_id": "thread-pause-takeover",
+                "instruction": "再次续跑",
+            })
+            dup = ws.receive_json()
+            assert dup["type"] == "run.error"
+
+
+def test_baseline_warning_blocks_blind_auto_resume_after_external_edit(
+    isolated_store, monkeypatch, tmp_path
+):
+    """暂停后文件在外部被修改，自动续跑前基线校验必须发现并阻止盲目续跑。"""
+    from agent.tools import edits as edits_mod
+    from agent.tools import files as files_mod
+
+    monkeypatch.setattr(files_mod, "SANDBOX", tmp_path)
+    monkeypatch.setattr(edits_mod, "BACKUP_DIR", tmp_path / ".backups")
+    target = tmp_path / "app.py"
+    target.write_text("value = 1\n", encoding="utf-8")
+
+    backup_id = edits_mod._save_backup(target, "value = 0\n", "value = 1\n", "测试编辑")
+    isolated_store.start_run(
+        run_id="run-paused-edit",
+        thread_id="thread-baseline-check",
+        task_name="修改代码",
+        trigger="api",
+        instruction="修改代码",
+    )
+    isolated_store.record_approval("run-paused-edit", "c1", "edit_file", "medium", "approved", 1.0)
+    isolated_store.record_approved_tool_result("run-paused-edit", "c1", status="succeeded", backup_ids=[backup_id])
+    isolated_store.finish_run("run-paused-edit", status="paused")
+
+    # 外部修改磁盘文件
+    target.write_text("value = 999\n", encoding="utf-8")
+
+    agent = build_agent(model=FakeModel(messages=iter([AIMessage(content="ok")])), checkpointer=InMemorySaver())
+    monkeypatch.setattr(server_mod, "get_agent", lambda: agent)
+
+    with TestClient(server_mod.app) as client:
+        takeover = client.get("/runs/run-paused-edit/takeover").json()
+        assert takeover["baseline_warnings"]
+        assert takeover["can_auto_resume"] is False
+
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({
+                "type": "run.resume",
+                "source_run_id": "run-paused-edit",
+                "thread_id": "thread-baseline-check",
+            })
+            err = ws.receive_json()
+        assert err["type"] == "run.error"
+        assert "外部被修改" in err["message"]

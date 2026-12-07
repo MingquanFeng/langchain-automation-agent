@@ -694,6 +694,53 @@ def test_long_document_context_clears_old_tools_without_changing_history(
     assert [message.content for message in persisted_tools] == [message.content for message in saved_tools]
 
 
+def test_context_budget_summarizes_old_turns_without_mutating_checkpointer():
+    """长会话超出预算时仅压缩本次模型输入，保留系统规则、副作用线索与 Checkpointer 原文。"""
+
+    class Capture(ToolCapableFakeModel):
+        seen: list = []
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            from langchain_core.outputs import ChatGeneration, ChatResult
+
+            self.seen = list(messages)
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="已按预算回答"))])
+
+    history = [
+        HumanMessage(content="先写入 config.json 记录初始配置"),
+        tool_call("write_file", {"path": "config.json", "content": "{}"}, "write-init"),
+        ToolMessage(content="已审批写入 config.json", name="write_file", tool_call_id="write-init"),
+        AIMessage(content="已写入 config.json。"),
+    ]
+    for index in range(70):
+        history.extend([
+            HumanMessage(content=f"背景讨论 {index}：" + "项目历史细节。" * 500),
+            AIMessage(content=f"已记录背景讨论 {index}。"),
+        ])
+    history.append(HumanMessage(content="当前指令：总结本轮要点，不要修改文件。"))
+    assert count_tokens_approximately(history) > 32_000
+
+    model = Capture(messages=iter([AIMessage(content="已按预算回答")]))
+    agent = build_agent(model=model, checkpointer=InMemorySaver(), store=InMemoryStore())
+    result = agent.invoke(
+        {"messages": history},
+        {"configurable": {"thread_id": "long-chat-budget"}},
+        context=AgentContext(task_name="长会话预算", allow_write=False),
+    )
+
+    assert count_tokens_approximately(model.seen) <= 32_000
+    assert "你是阿序（Axu）" in str(model.seen[0].content)
+    assert "写权限：禁止" in str(model.seen[0].content)
+    summary_messages = [m for m in model.seen if getattr(m, "name", None) == "context_summary"]
+    assert len(summary_messages) == 1
+    assert "[历史对话摘要]" in str(summary_messages[0].content)
+    assert "write_file(config.json)" in str(summary_messages[0].content)
+    assert model.seen[-1].content == "当前指令：总结本轮要点，不要修改文件。"
+    assert result["messages"][:len(history)] == history
+    checkpoint = agent.get_state({"configurable": {"thread_id": "long-chat-budget"}})
+    assert checkpoint.values["messages"][:len(history)] == history
+
+
 def test_notification_tool_descriptions_require_explicit_user_request():
     """模型看到的两个通知工具描述都必须声明“明确要求”边界。"""
     descriptions = {

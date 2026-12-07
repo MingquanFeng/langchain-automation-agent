@@ -229,6 +229,7 @@ main.chat-app { width: min(920px, calc(100% - 36px)); height: calc(100vh - 100px
 .composer-controls { display: flex; align-items: center; gap: 11px; }
 .send-button { min-width: 76px; border: 0; border-radius: 7px; background: var(--blue); color: white; padding: 8px 12px; font-size: 11px; font-weight: 650; }
 .send-button:hover:not(:disabled) { background: #244ed0; }
+.pause-inline { border: 1px solid #d5ddf3; border-radius: 7px; background: #f6f8ff; color: #365fd0; padding: 7px 10px; font-size: 10px; }
 .cancel-inline { border: 1px solid #f0d4d2; border-radius: 7px; background: #fff9f8; color: #a44848; padding: 7px 10px; font-size: 10px; }
 .hidden { display: none !important; }
 
@@ -385,6 +386,7 @@ main.chat-app {
 .history-status-badge[data-state="succeeded"] { color: #258568; background: #e8f7ef; }
 .history-status-badge[data-state="failed"], .history-status-badge[data-state="interrupted"] { color: #b14e45; background: #fff0ed; }
 .history-status-badge[data-state="running"] { color: #365fd0; background: #e9efff; }
+.history-status-badge[data-state="paused"] { color: #9a6700; background: #fff8db; }
 .history-instruction { margin: 11px 0 8px; color: #4d5d77; font-size: 11px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
 .history-output { margin-top: 7px; color: #63718a; font-size: 10px; }
 .history-output summary { cursor: pointer; }
@@ -554,6 +556,12 @@ main.chat-app {
 .execution-todo[data-state="in_progress"] .execution-todo-copy small { color: #416be3; }
 .execution-todo-empty { margin: 10px 0 0; color: #929db0; font-size: 10px; line-height: 1.6; }
 .execution-todo-empty[hidden] { display: none; }
+.execution-todo-actions { display: flex; gap: 6px; margin-top: 5px; }
+.execution-todo-footer { margin-top: 8px; display: flex; justify-content: flex-end; }
+.execution-todo-footer[hidden] { display: none; }
+.execution-todo-btn { padding: 2px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); color: var(--ink-soft); font-size: 10px; cursor: pointer; }
+.execution-todo-btn:hover { background: var(--bg); color: var(--ink); }
+.execution-todo-btn.danger { color: #b94747; border-color: #f2c4c4; }
 .artifact-list { display: grid; gap: 7px; max-height: 230px; overflow: auto; margin: 10px 0 0; padding: 0; list-style: none; }
 .artifact-item { min-width: 0; padding: 9px; border: 1px solid var(--line); border-radius: 9px; background: var(--paper); }
 .artifact-item strong { display: block; overflow: hidden; color: var(--ink); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
@@ -685,3 +693,13 @@ html[data-theme="dark"] .history-status-badge[data-state="succeeded"] { color: #
 html[data-theme="dark"] .history-status-badge[data-state="failed"],
 html[data-theme="dark"] .history-status-badge[data-state="interrupted"] { color: #ffaaa1; background: #522f32; }
 html[data-theme="dark"] .history-status-badge[data-state="running"] { color: #b8caff; background: #2c3c60; }
+html[data-theme="dark"] .history-status-badge[data-state="paused"] { color: #f6d57a; background: #4a3d1c; }
+.takeover-card { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); padding: 12px 14px; display: grid; gap: 8px; font-size: 12px; }
+.takeover-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-weight: 650; }
+.takeover-meta { color: var(--muted); font-size: 11px; display: grid; gap: 4px; }
+.takeover-warning { color: #b14e45; background: #fff0ed; border-radius: 8px; padding: 6px 8px; font-size: 11px; }
+.takeover-todos { display: grid; gap: 4px; margin: 2px 0; }
+.takeover-todo-row { display: flex; align-items: center; gap: 6px; font-size: 11px; }
+.takeover-todo-row input[type="text"] { flex: 1; border: 1px solid var(--border); border-radius: 6px; padding: 3px 6px; background: var(--bg); color: var(--text); font-size: 11px; }
+.takeover-input { width: 100%; border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; background: var(--bg); color: var(--text); font-size: 12px; resize: vertical; }
+.takeover-actions { display: flex; justify-content: flex-end; gap: 8px; }

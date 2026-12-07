@@ -69,6 +69,7 @@ class ApprovalBroker:
         run_id: str,
         emit: Callable[[BaseEvent], None],
         cancel_event: threading.Event,
+        pause_event: threading.Event | None = None,
         timeout: float = DEFAULT_APPROVAL_TIMEOUT_SECONDS,
         outcomes: dict[str, str] | None = None,
         on_outcome: Callable[[str, str, str, str, float], None] | None = None,
@@ -81,6 +82,7 @@ class ApprovalBroker:
 
         # cancel_event：与 RunHandle 共用；run 取消时请求不应继续等待用户。
         self.cancel_event = cancel_event
+        self.pause_event = pause_event or threading.Event()
 
         # timeout：本次授权的最长等待秒数，便于测试时传入较短时限。
         self.timeout = timeout
@@ -97,14 +99,17 @@ class ApprovalBroker:
         # dict 保持登记顺序。决定、取消和队首出队都唤醒等待者重新检查自己的状态。
         self._turn = threading.Condition()
 
+    def _interrupted(self) -> bool:
+        return self.cancel_event.is_set() or self.pause_event.is_set()
+
     def request(self, name: str, call_id: str, args: dict[str, Any]) -> bool:
         """发出授权请求并等待用户对该 call_id 作出决定。
 
-        返回 True 只表示用户明确批准；拒绝、超时、取消、重复 call_id
+        返回 True 只表示用户明确批准；拒绝、超时、取消、暂停、重复 call_id
         或事件发送失败都返回 False。
         """
-        # 无 id 就无法与客户端应答配对；已取消的 run 也不能再发起等待。
-        if not call_id or self.cancel_event.is_set():
+        # 无 id 就无法与客户端应答配对；已取消或暂停的 run 也不能再发起等待。
+        if not call_id or self._interrupted():
             if call_id:
                 self.outcomes[call_id] = "cancelled"
             return False
@@ -120,12 +125,12 @@ class ApprovalBroker:
         try:
             with self._turn:
                 while next(iter(self._pending)) != call_id:
-                    if self.cancel_event.is_set() or pending.approved is not None:
-                        self.outcomes[call_id] = "cancelled" if self.cancel_event.is_set() else "rejected"
+                    if self._interrupted() or pending.approved is not None:
+                        self.outcomes[call_id] = "cancelled" if self._interrupted() else "rejected"
                         return False
                     self._turn.wait(0.1)
-                if self.cancel_event.is_set() or pending.approved is not None:
-                    self.outcomes[call_id] = "cancelled" if self.cancel_event.is_set() else "rejected"
+                if self._interrupted() or pending.approved is not None:
+                    self.outcomes[call_id] = "cancelled" if self._interrupted() else "rejected"
                     return False
                 deadline = time.monotonic() + max(0.0, self.timeout)
                 pending.expires_at = deadline
@@ -140,13 +145,13 @@ class ApprovalBroker:
                 risk_level=TOOL_RISK_LEVELS[name],
             ))
             with self._turn:
-                while pending.approved is None and not self.cancel_event.is_set():
+                while pending.approved is None and not self._interrupted():
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
                     self._turn.wait(min(0.1, remaining))
-                if pending.approved is not None or self.cancel_event.is_set():
-                    if self.cancel_event.is_set():
+                if pending.approved is not None or self._interrupted():
+                    if self._interrupted():
                         self.outcomes[call_id] = "cancelled"
                         logger.info(
                             "审批审计：run_id=%s call_id=%s tool=%s outcome=cancelled",
@@ -191,7 +196,7 @@ class ApprovalBroker:
         if type(approved) is not bool:
             return False
         with self._turn:
-            if self.cancel_event.is_set():
+            if self._interrupted():
                 return False
             # 只接受当前仍在等待的请求；过期、未知和重复应答都不改变状态。
             pending = self._pending.get(call_id)
@@ -216,3 +221,7 @@ class ApprovalBroker:
                 if pending.approved is None:
                     pending.approved = False
             self._turn.notify_all()
+
+    def pause_pending(self) -> None:
+        """run 暂停时唤醒等待中的工具请求，使其在执行前安全退出。"""
+        self.cancel_pending()

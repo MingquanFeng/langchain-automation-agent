@@ -178,6 +178,79 @@ def get_run_trace(run_id: str, scope: HistoryScope = "current") -> dict:
     }
 
 
+@router.get("/runs/{run_id}/takeover")
+def get_run_takeover(run_id: str, scope: HistoryScope = "current") -> dict:
+    """组装暂停或中断运行的人工接管摘要与恢复前置校验结果。"""
+    from runtime import server as server_mod
+    from runtime.report_verification import is_markdown_report_request
+    from runtime.ws import _resume_checkpoint_error
+
+    workspace = _history_workspace(scope)
+    store = server_mod.app.state.runtime_store
+    run = store.get_run(run_id, workspace=workspace)
+    if run is None:
+        raise HTTPException(status_code=404, detail="此范围内没有该运行记录")
+
+    approvals = store.get_run_approvals(run_id, workspace=workspace) or []
+    checks = store.get_run_checks(run_id, workspace=workspace) or []
+    calls = store.get_run_calls(run_id, workspace=workspace) or []
+    baseline_warnings = store.get_run_baseline_warnings(run_id, workspace=workspace)
+
+    todos: list[dict] = []
+    checkpoint_auto_error: str | None = None
+    checkpoint_takeover_error: str | None = None
+    try:
+        agent = server_mod.get_agent()
+        snapshot = agent.get_state({"configurable": {"thread_id": run["thread_id"]}})
+        values = getattr(snapshot, "values", None) or {}
+        if isinstance(values.get("todos"), list):
+            todos = [dict(item) for item in values["todos"] if isinstance(item, dict)]
+        checkpoint_auto_error = _resume_checkpoint_error(agent, run["thread_id"], run["finished_at"])
+        checkpoint_takeover_error = _resume_checkpoint_error(
+            agent, run["thread_id"], run["finished_at"], allow_takeover=True,
+        )
+    except Exception:
+        checkpoint_auto_error = "无法读取当前检查点状态。"
+        checkpoint_takeover_error = "无法读取当前检查点状态。"
+
+    latest = store.is_latest_thread_run(run_id, run["thread_id"])
+    has_pending_group = store.has_pending_repair_group(run_id)
+    status_ok = run["status"] in {"paused", "interrupted"} and run["trigger"] == "api"
+
+    block_reason = ""
+    if not status_ok:
+        block_reason = "仅支持对已暂停或已中断的交互任务发起接管继续。"
+    elif not latest:
+        block_reason = "该会话已有更新的运行记录，不能从旧记录继续。"
+    elif has_pending_group:
+        block_reason = "该任务仍有未完成的多文件写入组，请先核对或恢复文件。"
+    elif checkpoint_takeover_error:
+        block_reason = checkpoint_takeover_error
+
+    can_takeover_resume = not block_reason
+    can_auto_resume = (
+        can_takeover_resume
+        and not baseline_warnings
+        and not store.has_repair_session(run_id)
+        and not is_markdown_report_request(run["instruction"])
+        and checkpoint_auto_error is None
+    )
+
+    return {
+        "run": run,
+        "approvals": approvals,
+        "checks": checks,
+        "calls": calls,
+        "todos": todos,
+        "baseline_warnings": baseline_warnings,
+        "can_auto_resume": can_auto_resume,
+        "can_takeover_resume": can_takeover_resume,
+        "resume_block_reason": block_reason or (
+            baseline_warnings[0]["reason"] if baseline_warnings else (checkpoint_auto_error or "")
+        ),
+    }
+
+
 @router.post("/repair/recover")
 def recover_interrupted_repairs(request: Request) -> dict:
     """鉴权并确认工作区后恢复该目录的中断组，向工作台返回逐文件结果。"""

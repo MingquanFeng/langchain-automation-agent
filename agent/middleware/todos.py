@@ -13,6 +13,8 @@ from langgraph.config import get_stream_writer
 from langgraph.types import Command
 from typing_extensions import NotRequired, TypedDict
 
+from ..context import AgentContext
+
 
 class ExecutionTodo(TypedDict):
     """单次运行的有序步骤；仍存入 LangChain 原有的 `todos` 状态。"""
@@ -79,6 +81,49 @@ class ObservableTodoListMiddleware(TodoListMiddleware):
             })
 
         self.tools = [write_todos]
+
+    def wrap_tool_call(self, request: Any, handler: Any) -> Any:
+        """为 write_todos 同步版本化计划状态，并拦截覆盖用户跳过/终止的更新。"""
+        tool_call = getattr(request, "tool_call", None) or {}
+        if tool_call.get("name") != "write_todos":
+            return handler(request)
+
+        args = tool_call.get("args") or {}
+        todos = args.get("todos")
+        call_id = str(tool_call.get("id") or "")
+        runtime = getattr(request, "runtime", None)
+        ctx = getattr(runtime, "context", None) if runtime is not None else None
+        if not isinstance(ctx, AgentContext) or not isinstance(todos, list):
+            return handler(request)
+
+        # 先跑工具自身的静态校验（唯一 id、依赖顺序、reason）；无效时不推进版本号。
+        reason = _invalid_todo_reason(todos)
+        if reason:
+            return handler(request)
+
+        version, conflict = ctx.plan_state.apply_model_todos(todos)
+        if conflict:
+            self._emit_writer({"type": "tool.error", "name": "write_todos", "call_id": call_id, "message": conflict})
+            return ToolMessage(content=conflict, tool_call_id=call_id, status="error")
+
+        result = handler(request)
+        self._emit_writer({
+            "type": "plan.updated",
+            "plan_version": version,
+            "todos": [dict(item) for item in ctx.plan_state.todos],
+            "actor": "model",
+            "action": "write_todos",
+            "summary": f"Agent 更新计划至 v{version}",
+        })
+        return result
+
+    @staticmethod
+    def _emit_writer(payload: dict[str, Any]) -> None:
+        try:
+            writer = get_stream_writer()
+        except RuntimeError:
+            return
+        writer(payload)
 
     def after_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
         """保留内置校验，并转发它生成的错误 ToolMessage。"""

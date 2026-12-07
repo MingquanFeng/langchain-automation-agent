@@ -1,0 +1,49 @@
+{
+  "kind": "deterministic_context_probe",
+  "cases": [
+    {
+      "case_id": "large_tool_output",
+      "passed": true,
+      "checks": {
+        "input_within_24k": true,
+        "old_results_cleared": true,
+        "latest_result_present": true,
+        "current_instruction_present": true,
+        "original_history_preserved": true
+      },
+      "input_tokens_approx": 7241,
+      "original_tokens_approx": 31456,
+      "duration_ms": 10
+    },
+    {
+      "case_id": "long_conversation",
+      "passed": true,
+      "checks": {
+        "input_within_32k": true,
+        "current_instruction_present": true,
+        "original_history_preserved": true
+      },
+      "input_tokens_approx": 12444,
+      "original_tokens_approx": 51048,
+      "duration_ms": 14
+    },
+    {
+      "case_id": "workspace_switch",
+      "passed": true,
+      "checks": {
+        "first_only_cedar": true,
+        "second_only_begonia": true
+      },
+      "input_tokens_approx": [
+        814,
+        814
+      ],
+      "duration_ms": 10
+    }
+  ],
+  "summary": {
+    "passed": 3,
+    "total": 3,
+    "duration_ms": 34
+  }
+}

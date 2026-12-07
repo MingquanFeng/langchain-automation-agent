@@ -71,9 +71,11 @@
 
 清理模型输入，不代表删除历史记录。
 
-当前实现复用 LangChain 的 `ContextEditingMiddleware`：模型消息超过约 24k tokens 时清理较旧的只读工具结果，仅保留最近一份；若这份结果使消息仍超过约 32k，则也清理它。清理后的工具调用和结果仍按 ID 配对，原始内容留在 Checkpointer。`write_todos` 及写入、命令、通知等副作用回执保留，避免丢失未完成步骤或已执行操作的证据。计数由框架近似计算，仅针对消息；系统提示、工具定义和模型输出还需预留空间，不能将这些阈值当成所有模型通用的硬限制。当前未加入摘要。
+当前实现复用 LangChain 的 `ContextEditingMiddleware` 并结合 `ContextInjectionMiddleware` 的请求级历史预算压缩：
+1. `ContextEditingMiddleware`：模型消息超过约 24k tokens 时清理较旧的只读工具结果，仅保留最近一份；若这份结果使消息仍超过约 32k，则也清理它。清理后的工具调用和结果仍按 ID 配对，`write_todos` 及写入、命令、通知等副作用回执保留。
+2. 请求级历史摘要与预算（`agent/middleware/custom.py`）：若经过工具结果清理后，「系统提示词 + 对话消息」仍超过 `28k` 近似 tokens（`CONTEXT_INPUT_BUDGET`），`ContextInjectionMiddleware.wrap_model_call` 会在不修改 Checkpointer 原始历史的前提下，保留最近完整轮次（`RECENT_HISTORY_BUDGET = 12k`）及当前指令，并将更早轮次确定性压缩为带 `name="context_summary"` 的 `[历史对话摘要]` 消息（含轮次主题与 `write_todos`/副作用工具记录）。
 
-隔离上下文探针 `evals/run_context_baseline.py` 的 2026-12-04 结果为 2/3：大工具输出清理与跨工作区记忆隔离通过；80 轮普通对话仍把约 51.8k 近似 tokens 送进模型请求，超过探针的 32k 预警线。原始历史和最新指令未丢失。此探针不调用真实模型，只验证输入与隔离边界；后续摘要方案必须保留原始 Checkpointer 消息及审批、命令回执，并与真实任务基线比较质量和用量。
+隔离上下文探针 `evals/run_context_baseline.py` 2026-12-07 复测结果为 3/3 通过：大工具输出清理（`7241` tokens）、80 轮长对话预算控制（由 `51048` 压缩至 `12444` tokens，`<= 32k`）与跨工作区记忆隔离均通过，原始 Checkpointer 消息完整保留。此探针使用离线假模型，后续仍需在真实模型任务基线上对照摘要后的任务质量与用量。
 
 ### 6.6 上下文调试
 

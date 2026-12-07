@@ -48,11 +48,23 @@ class TaskCancelledError(RuntimeError):
     """协作式取消信号；不得作为普通模型或工具失败重试。"""
 
 
+class TaskPausedError(RuntimeError):
+    """安全边界暂停信号；不回滚已完成操作，等待人工接管或继续。"""
+
+
 def check_cancelled(ctx) -> None:
     """在模型和工具的调用边界检查取消；无上下文的旧调用保持兼容。"""
     event = getattr(ctx, "cancel_event", None)
     if event is not None and event.is_set():
         raise TaskCancelledError("任务已请求取消")
+
+
+def check_paused(ctx) -> None:
+    """在安全边界检查暂停请求；取消优先于暂停。"""
+    check_cancelled(ctx)
+    event = getattr(ctx, "pause_event", None)
+    if event is not None and event.is_set():
+        raise TaskPausedError("任务已在安全边界暂停")
 
 
 @dataclass
@@ -78,6 +90,157 @@ class RepairSession:
         if not self.terminal_status:
             self.terminal_status = status
             self.terminal_message = message
+
+
+@dataclass
+class PlanState:
+    """单次运行的版本化执行计划；记录模型与用户的每次调整。"""
+
+    version: int = 0
+    todos: list[dict[str, Any]] = field(default_factory=list)
+    revisions: list[dict[str, Any]] = field(default_factory=list)
+    pending_user_override: bool = False
+    terminated_by_user: bool = False
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+
+    def apply_model_todos(self, todos: list[dict[str, Any]]) -> tuple[int, str | None]:
+        """校验并记录模型提交的计划清单，防止覆盖用户跳过或终止决定。"""
+        with self._lock:
+            if self.terminated_by_user:
+                return self.version, "用户已终止后续步骤，请直接汇总已完成结果，不再更新或继续执行计划。"
+            user_skipped = {
+                str(item.get("id") or "")
+                for item in self.todos
+                if item.get("status") == "skipped" and item.get("adjusted_by") == "user"
+            }
+            for item in todos:
+                step_id = str(item.get("id") or "")
+                if step_id in user_skipped and item.get("status") in {"pending", "in_progress", "completed"}:
+                    return self.version, f"步骤 {step_id} 已被用户跳过，不能恢复执行或标为已完成。"
+            self.version += 1
+            self.todos = [dict(item) for item in todos]
+            self.revisions.append({
+                "version": self.version,
+                "actor": "model",
+                "action": "write_todos",
+                "adopted_version": self.version,
+                "step_count": len(self.todos),
+            })
+            return self.version, None
+
+    def apply_user_adjustment(
+        self,
+        *,
+        base_version: int,
+        action: Literal["skip_step", "edit_step", "terminate_remaining"],
+        step_id: str | None = None,
+        content: str | None = None,
+        reason: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """在版本一致前提下应用用户的跳过、调整或终止操作。"""
+        with self._lock:
+            if base_version != self.version:
+                return None, f"计划版本已变更为 v{self.version}，请刷新后再操作。"
+            if not self.todos:
+                return None, "当前没有可调整的执行计划。"
+
+            updated = [dict(item) for item in self.todos]
+            summary = ""
+            if action == "skip_step":
+                target = next((item for item in updated if item.get("id") == step_id), None)
+                if target is None:
+                    return None, f"未找到步骤 {step_id}。"
+                if target.get("status") not in {"pending", "in_progress"}:
+                    return None, "仅待执行或进行中的步骤可跳过；已完成结果保留。"
+                target["status"] = "skipped"
+                target["reason"] = reason or "用户跳过此步骤"
+                target["adjusted_by"] = "user"
+                summary = f"用户跳过步骤 {step_id}"
+            elif action == "edit_step":
+                target = next((item for item in updated if item.get("id") == step_id), None)
+                if target is None:
+                    return None, f"未找到步骤 {step_id}。"
+                if target.get("status") != "pending":
+                    return None, "仅待执行的步骤可调整内容。"
+                if not content:
+                    return None, "调整后的步骤内容不能为空。"
+                target["content"] = content
+                target["adjusted_by"] = "user"
+                summary = f"用户调整步骤 {step_id}"
+            elif action == "terminate_remaining":
+                changed = 0
+                for item in updated:
+                    if item.get("status") == "pending":
+                        item["status"] = "skipped"
+                        item["reason"] = reason or "用户终止后续步骤"
+                        item["adjusted_by"] = "user"
+                        changed += 1
+                self.terminated_by_user = True
+                summary = f"用户终止剩余 {changed} 个待执行步骤"
+            else:
+                return None, "不支持的计划调整动作。"
+
+            self.version += 1
+            self.todos = updated
+            self.pending_user_override = True
+            self.revisions.append({
+                "version": self.version,
+                "actor": "user",
+                "action": action,
+                "step_id": step_id,
+                "reason": reason or "",
+                "adopted_version": None,
+            })
+            return {
+                "plan_version": self.version,
+                "todos": [dict(item) for item in self.todos],
+                "actor": "user",
+                "action": action,
+                "summary": summary,
+            }, None
+
+    def snapshot(self) -> dict[str, Any]:
+        """返回当前计划版本与步骤副本，供暂停/接管事件使用。"""
+        with self._lock:
+            return {
+                "plan_version": self.version,
+                "todos": [dict(item) for item in self.todos],
+                "terminated_by_user": self.terminated_by_user,
+            }
+
+    def restore(self, todos: list[dict[str, Any]], *, version: int = 0) -> None:
+        """从检查点或接管调整恢复计划状态。"""
+        with self._lock:
+            self.version = max(version, 0)
+            self.todos = [dict(item) for item in todos]
+            self.pending_user_override = any(
+                item.get("adjusted_by") == "user" for item in self.todos
+            )
+            self.terminated_by_user = False
+
+    def consume_prompt_guidance(self) -> str:
+        """在下一次模型调用边界生成最新计划约束，并标记用户修改已被采用。"""
+        with self._lock:
+            if self.version == 0 or not self.todos:
+                return ""
+            had_override = self.pending_user_override
+            if had_override:
+                for rev in self.revisions:
+                    if rev.get("actor") == "user" and rev.get("adopted_version") is None:
+                        rev["adopted_version"] = self.version
+                self.pending_user_override = False
+            lines = [f"\n\n[当前执行计划 v{self.version}]"]
+            for item in self.todos:
+                step_id = item.get("id", "")
+                status = item.get("status", "pending")
+                text = item.get("content", "")
+                extra = f"（原因：{item['reason']}）" if item.get("reason") else ""
+                lines.append(f"- [{status}] {step_id}: {text}{extra}")
+            if self.terminated_by_user:
+                lines.append("用户已终止后续步骤：不得再调用写操作、命令或外部通知，请立即汇总已完成内容。")
+            elif had_override:
+                lines.append("用户已调整执行计划：请严格按最新版本执行；已完成步骤与副作用保留，已跳过步骤不得执行，新步骤仍需逐次审批。")
+            return "\n".join(lines)
 
 
 @dataclass
@@ -255,6 +418,7 @@ class AgentContext:
 
     # 由执行入口注入，与审批等待、流消费器共用；不写入会话检查点。
     cancel_event: threading.Event | None = field(default=None, repr=False, compare=False)
+    pause_event: threading.Event | None = field(default=None, repr=False, compare=False)
 
     # 本次执行的短生命周期标识。命令工具用它把审计记录关联到运行历史；
     # 不属于会话状态，不能写入 Checkpointer。
@@ -282,6 +446,7 @@ class AgentContext:
     approval_results: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
     # 由运行时入口注入；工具和中间件优先使用它，未注入时由 resolve_runtime_store 兜底。
     runtime_store: Any = field(default=None, repr=False, compare=False)
+    plan_state: PlanState = field(default_factory=PlanState, repr=False, compare=False)
     # 审批等待中的工具调用。取消可在图提交 ToolMessage 前中断流消费器；
     # 此字段让消费器在关闭流后补偿持久化对应结果，避免污染会话协议。
     pending_approval_tool_call: dict[str, str] | None = field(

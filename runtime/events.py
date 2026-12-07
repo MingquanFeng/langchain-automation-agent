@@ -255,6 +255,26 @@ class RunCancelled(BaseEvent):
     reason: str = ""
 
 
+class RunPaused(BaseEvent):
+    """任务在安全边界暂停，等待人工接管、补充信息或继续。"""
+
+    type: Literal["run.paused"] = "run.paused"
+    reason: str = ""
+    plan_version: int | None = None
+    todos: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class PlanUpdated(BaseEvent):
+    """执行计划更新（模型写入或用户调整）。"""
+
+    type: Literal["plan.updated"] = "plan.updated"
+    plan_version: int = 1
+    todos: list[dict[str, Any]] = Field(default_factory=list)
+    actor: Literal["model", "user"] = "model"
+    action: str = ""
+    summary: str = ""
+
+
 class RunError(BaseEvent):
     """任务异常。消费循环抛异常时发（模型调用失败、图崩溃等）。"""
 
@@ -286,7 +306,9 @@ EVENT_CLASSES: dict[str, type[BaseEvent]] = {
     "run.progress": RunProgress,
     "run.end": RunEnd,
     "run.cancelled": RunCancelled,
+    "run.paused": RunPaused,
     "run.error": RunError,
+    "plan.updated": PlanUpdated,
 }
 
 

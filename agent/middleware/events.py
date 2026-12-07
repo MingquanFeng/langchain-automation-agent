@@ -66,7 +66,7 @@ from ..tools.edits import (
     discard_approval_preview,
     prepare_approval_preview,
 )
-from ..context import TaskCancelledError, check_cancelled, resolve_runtime_store
+from ..context import TaskCancelledError, TaskPausedError, check_cancelled, check_paused, resolve_runtime_store
 from ..redaction import redact_sensitive_text
 from ..workspace import workspace_scope
 
@@ -379,11 +379,20 @@ class EventBridgeMiddleware(AgentMiddleware):
             except Exception:
                 approved = False
         try:
-            check_cancelled(ctx)
+            check_paused(ctx)
         except TaskCancelledError:
             if session is not None and name in {"edit_file", "edit_files", "run_command"}:
                 _close_repair(session, "cancelled", "修复已停止：用户取消了审批。")
             message = "任务已取消，工具未执行。"
+            self._emit({
+                "type": "tool.error", "name": name, "call_id": call_id,
+                "message": message, **_repair_payload(session),
+            })
+            return ToolMessage(content=message, name=name, tool_call_id=call_id, status="error")
+        except TaskPausedError:
+            if session is not None and name in {"edit_file", "edit_files", "run_command"}:
+                _close_repair(session, "paused", "修复已暂停：在工具审批前暂停，未执行该操作。")
+            message = "任务在执行此工具前已暂停，工具未执行。"
             self._emit({
                 "type": "tool.error", "name": name, "call_id": call_id,
                 "message": message, **_repair_payload(session),

@@ -111,6 +111,7 @@
             <span class="working-directory-status" id="workingDirectoryAnnouncement" aria-live="polite"></span>
             <textarea id="messageInput" required rows="2" placeholder="输入你的任务…"></textarea>
             <div class="composer-controls">
+              <button class="pause-inline hidden" id="pauseButton" type="button">暂停</button>
               <button class="cancel-inline hidden" id="cancelButton" type="button">取消</button>
               <button class="send-button" id="sendButton" type="submit" aria-label="发送任务"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 3-7.5 18-3.8-7.7L2 9.5 21 3Z"/><path d="M9.7 13.3 21 3"/></svg></button>
             </div>
@@ -139,6 +140,9 @@
         </div>
         <p class="execution-todo-empty" id="executionTodoEmpty">复杂任务拆解后，步骤会显示在这里。</p>
         <ul class="execution-todo-list" id="executionTodoList" aria-live="polite" aria-relevant="additions text"></ul>
+        <div class="execution-todo-footer" id="executionTodoFooter" hidden>
+          <button type="button" class="execution-todo-btn danger" id="planTerminateBtn">终止后续步骤</button>
+        </div>
       </section>
 
       <section class="rail-card recent-card" id="recentTasks">

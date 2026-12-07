@@ -81,12 +81,16 @@ class RunHandle:
     instruction: str
     task_name: str
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    pause_event: threading.Event = field(default_factory=threading.Event)
     disconnect_event: threading.Event = field(default_factory=threading.Event)
     started_at: float = 0.0
     task: asyncio.Task | None = None
     approval_broker: ApprovalBroker | None = None
     consumer: StreamConsumer | None = None
     lease: ThreadLease | None = None
+    ctx: Any = None
+    queue: asyncio.Queue | None = None
+    loop: asyncio.AbstractEventLoop | None = None
     # 只有真实工作线程退出后才允许注销；取消 asyncio 等待器不满足这个条件。
     worker_finished: threading.Event = field(default_factory=threading.Event)
 
@@ -195,6 +199,7 @@ class RunManager:
             queue=queue,
             loop=loop,
             cancel_event=handle.cancel_event,
+            pause_event=handle.pause_event,
             disconnect_event=handle.disconnect_event,
             on_terminal=on_terminal,
             on_tool_event=on_tool_event,
@@ -203,15 +208,20 @@ class RunManager:
             run_id=run_id,
             emit=consumer.emit_event,
             cancel_event=handle.cancel_event,
+            pause_event=handle.pause_event,
             outcomes=ctx.approval_results,
             on_outcome=on_approval,
         )
         handle.approval_broker = broker
         handle.consumer = consumer
+        handle.ctx = ctx
+        handle.queue = queue
+        handle.loop = loop
         with self._lock:
             self._consumers.setdefault(owner, weakref.WeakSet()).add(consumer)
         ctx.approval_handler = broker.request
         ctx.cancel_event = handle.cancel_event
+        ctx.pause_event = handle.pause_event
         ctx.run_id = run_id
 
         # executor 执行同步消费器；仅工作线程的 finally 能释放会话。
@@ -297,12 +307,56 @@ class RunManager:
             handle.approval_broker.cancel_pending()
         return True
 
+    def pause(self, run_id: str) -> bool:
+        """请求在安全边界暂停一次执行：等待当前调用完成，不再发起新调用。"""
+        handle = self.get(run_id)
+        if handle is None:
+            return False
+        handle.pause_event.set()
+        if handle.approval_broker is not None:
+            handle.approval_broker.pause_pending()
+        return True
+
     def respond_approval(self, run_id: str, owner: str, call_id: str, approved: bool) -> bool:
         """仅允许该 run 的所属连接响应仍待处理的授权请求。"""
         handle = self.get(run_id)
         if handle is None or handle.owner != owner or handle.approval_broker is None:
             return False
         return handle.approval_broker.respond(call_id, approved)
+
+    def adjust_plan(
+        self,
+        run_id: str,
+        owner: str,
+        *,
+        base_version: int,
+        action: str,
+        step_id: str | None = None,
+        content: str | None = None,
+        reason: str | None = None,
+    ) -> tuple[bool, str]:
+        """仅允许当前 run 所属连接在版本匹配时调整未执行计划，并通知前端刷新。"""
+        handle = self.get(run_id)
+        if handle is None or handle.owner != owner or handle.worker_finished.is_set():
+            return False, "当前运行不存在、已结束或不属于当前连接"
+        plan_state = getattr(handle.ctx, "plan_state", None)
+        if plan_state is None:
+            return False, "当前运行不支持执行计划调整"
+        payload, error = plan_state.apply_user_adjustment(
+            base_version=base_version,
+            action=action,
+            step_id=step_id,
+            content=content,
+            reason=reason,
+        )
+        if error or payload is None:
+            return False, error or "计划调整失败"
+        if handle.queue is not None and handle.loop is not None:
+            from .events import PlanUpdated
+
+            event = PlanUpdated(run_id=run_id, **payload)
+            handle.loop.call_soon_threadsafe(handle.queue.put_nowait, event)
+        return True, ""
 
     def disconnect(self, owner: str) -> None:
         """关闭连接的所有消费者，包括 run 已结束但事件尚未发完的情况。"""

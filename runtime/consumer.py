@@ -63,6 +63,7 @@ from runtime.events import (
     RunCancelled,
     RunEnd,
     RunError,
+    RunPaused,
     StreamNormalizer,
     ToolEnd,
     ToolError,
@@ -72,7 +73,7 @@ from runtime.redaction import redact_sensitive_text
 from runtime.report_verification import MarkdownReportVerifier, is_markdown_report_request
 
 # AgentContext：运行时上下文。
-from agent.context import AgentContext, TaskCancelledError, check_cancelled
+from agent.context import AgentContext, TaskCancelledError, TaskPausedError, check_cancelled, check_paused
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +129,7 @@ class StreamConsumer:
         queue: "asyncio.Queue[BaseEvent]",
         loop: asyncio.AbstractEventLoop,
         cancel_event: threading.Event | None = None,
+        pause_event: threading.Event | None = None,
         disconnect_event: threading.Event | None = None,
         max_pending: int = DEFAULT_MAX_PENDING,
         on_terminal: Callable[[BaseEvent], None] | None = None,
@@ -145,6 +147,7 @@ class StreamConsumer:
 
         # 取消标志。跨线程置位，消费循环每轮检查。
         self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
+        self.pause_event = pause_event if pause_event is not None else threading.Event()
         self.disconnect_event = disconnect_event if disconnect_event is not None else threading.Event()
         self.on_terminal = on_terminal
         self.on_tool_event = on_tool_event
@@ -186,6 +189,7 @@ class StreamConsumer:
         """
         started = time.perf_counter()
         ctx.cancel_event = self.cancel_event
+        ctx.pause_event = self.pause_event
         # 每步的完整状态，留最后一份。
         final_state: dict = {}
         # 累积模型说出来的正文。
@@ -201,7 +205,7 @@ class StreamConsumer:
         verifier = None
 
         try:
-            check_cancelled(ctx)
+            check_paused(ctx)
             if ctx.workspace and not resume and is_markdown_report_request(instruction):
                 verifier = MarkdownReportVerifier(ctx.workspace)
             stream = self.agent.stream(
@@ -233,6 +237,11 @@ class StreamConsumer:
                         if self.cancel_event.is_set() and self._pending_approval_result_committed(ctx, payload):
                             ctx.pending_approval_tool_call = None
                             raise TaskCancelledError("审批取消结果已写入检查点")
+                        if self.pause_event.is_set() and self._pending_approval_result_committed(ctx, payload):
+                            ctx.pending_approval_tool_call = None
+                            raise TaskPausedError("审批暂停结果已写入检查点")
+                        if ctx.pending_approval_tool_call is None:
+                            check_paused(ctx)
                         continue
 
                     for event in self.normalizer.normalize(mode, payload):
@@ -248,7 +257,7 @@ class StreamConsumer:
                             verifier.observe(event)
                         self._emit(event)
             # 无增量输出或正常返回恰逢取消时，也不能误报成功。
-            check_cancelled(ctx)
+            check_paused(ctx)
             # 部分图只在结束时给完整状态；仍按最后一条消息判定正文归属。
             last = final_state.get("messages", [])[-1:]
             if pending_model_text and last and isinstance(last[0], AIMessage) and not last[0].tool_calls:
@@ -265,6 +274,20 @@ class StreamConsumer:
                     ctx.repair_session.close("cancelled", message)
                 reason = "连接断开或服务退出，交互任务已取消；已完成的操作不会回滚。" if disconnected else "用户取消；已完成的操作不会回滚。"
                 self._emit_terminal(RunCancelled(run_id=self.run_id, reason=reason))
+                return
+            if isinstance(exc, TaskPausedError) or self.pause_event.is_set():
+                self._persist_cancelled_approval_result(
+                    ctx, thread_id, message="任务在执行此工具前已暂停，工具未执行。",
+                )
+                if ctx.repair_session is not None:
+                    ctx.repair_session.close("paused", "修复已暂停，等待人工接管或继续。")
+                plan = ctx.plan_state.snapshot()
+                self._emit_terminal(RunPaused(
+                    run_id=self.run_id,
+                    reason="已在安全边界暂停；已完成的操作已保留，可补充信息、调整计划或继续执行。",
+                    plan_version=plan["plan_version"] if plan["todos"] else None,
+                    todos=plan["todos"],
+                ))
                 return
             # 模型调用失败（API 401、重试耗尽）等异常逃出消费循环。
             # 异常路径必须发出一条结束事件。
@@ -327,8 +350,10 @@ class StreamConsumer:
             for message in state.get("messages", [])
         )
 
-    def _persist_cancelled_approval_result(self, ctx: AgentContext, thread_id: str) -> None:
-        """补齐审批取消时未进入检查点的工具结果。"""
+    def _persist_cancelled_approval_result(
+        self, ctx: AgentContext, thread_id: str, *, message: str = "任务已取消，工具未执行。",
+    ) -> None:
+        """补齐审批取消或暂停时未进入检查点的工具结果。"""
         pending = ctx.pending_approval_tool_call
         if not pending:
             return
@@ -350,7 +375,7 @@ class StreamConsumer:
                 self.agent.update_state(
                     config,
                     {"messages": [ToolMessage(
-                        content="任务已取消，工具未执行。",
+                        content=message,
                         name=name,
                         tool_call_id=call_id,
                         status="error",

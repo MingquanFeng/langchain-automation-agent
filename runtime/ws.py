@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 
 from agent.config import MODEL, RUNTIME
@@ -18,7 +18,7 @@ from agent.context import AgentContext, RepairSession
 from agent.tools.risk import TOOL_RISK_LEVELS
 from agent.workspace import workspace_scope
 
-from .events import BaseEvent, RunError, RunProgress, RunStart, ToolEnd, ToolError, ToolStart
+from .events import BaseEvent, RunError, RunPaused, RunProgress, RunStart, ToolEnd, ToolError, ToolStart
 from .report_verification import is_markdown_report_request
 from .runs import RunBusyError, RunManager
 from .storage import ThreadWorkspaceConflict
@@ -53,13 +53,20 @@ class CancelCommand(WSCommand):
     type: Literal["cancel"]
 
 
+class PauseCommand(WSCommand):
+    type: Literal["pause"]
+
+
 class ResumeCommand(WSCommand):
-    """显式续跑中断记录，不携带旧授权。"""
+    """显式续跑暂停或中断记录，不携带旧授权。"""
 
     type: Literal["run.resume"]
     source_run_id: Annotated[str, StringConstraints(min_length=1, max_length=256)]
     thread_id: Annotated[str, StringConstraints(min_length=1, max_length=256)]
     workspace: Annotated[str, StringConstraints(min_length=1, max_length=4096)] | None = None
+    instruction: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10_000)] | None = None
+    plan_todos: list[dict] | None = None
+    plan_version: int | None = None
 
 
 class ApprovalCommand(WSCommand):
@@ -69,11 +76,23 @@ class ApprovalCommand(WSCommand):
     approved: bool
 
 
+class PlanAdjustCommand(WSCommand):
+    type: Literal["plan.adjust"]
+    run_id: Annotated[str, StringConstraints(min_length=1, max_length=256)]
+    base_version: int
+    action: Literal["skip_step", "edit_step", "terminate_remaining"]
+    step_id: Annotated[str, StringConstraints(min_length=1, max_length=128)] | None = None
+    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)] | None = None
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)] | None = None
+
+
 WS_COMMAND_TYPES = {
     "run.start": StartCommand,
     "run.resume": ResumeCommand,
     "cancel": CancelCommand,
+    "pause": PauseCommand,
     "approval.respond": ApprovalCommand,
+    "plan.adjust": PlanAdjustCommand,
 }
 
 
@@ -181,9 +200,23 @@ async def _handle_ws_command(
         await _handle_run_resume(manager=manager, queue=queue, conn_id=conn_id, command=command, managed=managed)
     elif isinstance(command, CancelCommand):
         await _handle_ws_cancel(manager=manager, queue=queue, conn_id=conn_id)
+    elif isinstance(command, PauseCommand):
+        await _handle_ws_pause(manager=manager, queue=queue, conn_id=conn_id)
     elif isinstance(command, ApprovalCommand):
         if not manager.respond_approval(command.run_id, conn_id, command.call_id, command.approved):
             await queue.put(RunError(run_id=command.run_id, message="授权请求不存在、已处理或不属于当前连接", recoverable=True))
+    elif isinstance(command, PlanAdjustCommand):
+        ok, message = manager.adjust_plan(
+            command.run_id,
+            conn_id,
+            base_version=command.base_version,
+            action=command.action,
+            step_id=command.step_id,
+            content=command.content,
+            reason=command.reason,
+        )
+        if not ok:
+            await queue.put(RunError(run_id=command.run_id, message=message, recoverable=True))
 
 
 async def _launch_ws_run(
@@ -201,6 +234,8 @@ async def _launch_ws_run(
     repair_session: RepairSession | None = None,
     resume_source_run_id: str | None = None,
     resume: bool = False,
+    plan_todos: list[dict] | None = None,
+    plan_version: int | None = None,
 ) -> None:
     """统一组装 WebSocket run 的上下文、审计回调并启动执行。"""
     ctx = AgentContext(
@@ -213,6 +248,8 @@ async def _launch_ws_run(
         on_call_record=store.record_run_call,
         runtime_store=store,
     )
+    if plan_todos:
+        ctx.plan_state.restore(plan_todos, version=plan_version or 0)
     try:
         handle = manager.start(
             owner=conn_id,
@@ -347,8 +384,10 @@ async def _handle_run_start(
     )
 
 
-def _resume_checkpoint_error(agent, thread_id: str, source_finished_at: str | None) -> str | None:
-    """只允许从尚未执行的只读工具节点继续；未知检查点一律拒绝。"""
+def _resume_checkpoint_error(
+    agent, thread_id: str, source_finished_at: str | None, *, allow_takeover: bool = False,
+) -> str | None:
+    """校验检查点时间；自动续跑只允许停在只读工具节点，接管续跑允许闭合检查点。"""
     snapshot = agent.get_state({"configurable": {"thread_id": thread_id}})
     try:
         if (not snapshot.created_at or not source_finished_at
@@ -356,6 +395,8 @@ def _resume_checkpoint_error(agent, thread_id: str, source_finished_at: str | No
             return "检查点晚于中断记录，不能续跑旧任务。"
     except (TypeError, ValueError):
         return "检查点时间无法核对，不能续跑旧任务。"
+    if allow_takeover:
+        return None
     if tuple(snapshot.next) != ("tools",):
         return "检查点没有可安全续跑的只读工具步骤。"
     messages = (snapshot.values or {}).get("messages", [])
@@ -367,11 +408,35 @@ def _resume_checkpoint_error(agent, thread_id: str, source_finished_at: str | No
     return None
 
 
+def _seal_paused_tool_calls(agent, thread_id: str) -> None:
+    """人工接管补充新指令前，为尚未执行的待处理 tool_call 补齐占位结果，避免重放或协议错误。"""
+    config = {"configurable": {"thread_id": thread_id}}
+    snapshot = agent.get_state(config)
+    messages = list((getattr(snapshot, "values", None) or {}).get("messages", []))
+    if not messages or not isinstance(messages[-1], AIMessage) or not messages[-1].tool_calls:
+        return
+    answered = {
+        m.tool_call_id for m in messages if isinstance(m, ToolMessage) and getattr(m, "tool_call_id", None)
+    }
+    missing = [
+        ToolMessage(
+            content="任务在执行此工具前已暂停，未执行该操作。",
+            name=str(tc.get("name") or ""),
+            tool_call_id=tc["id"],
+            status="error",
+        )
+        for tc in messages[-1].tool_calls
+        if tc.get("id") and tc["id"] not in answered
+    ]
+    if missing:
+        agent.update_state(config, {"messages": missing})
+
+
 async def _handle_run_resume(
     *, manager: RunManager, queue: asyncio.Queue, conn_id: str,
     command: ResumeCommand, managed: bool,
 ) -> None:
-    """显式续跑安全检查点；新 run 使用新的上下文和逐次审批。"""
+    """显式续跑安全检查点或人工接管；新 run 使用新的上下文和逐次审批。"""
     from runtime import server as server_mod
 
     try:
@@ -382,20 +447,44 @@ async def _handle_run_resume(
     workspace = str(workspace_path) if managed else None
     store = server_mod.app.state.runtime_store
     source = store.get_run(command.source_run_id, workspace=workspace)
-    if source is None or source["status"] != "interrupted" or source["thread_id"] != command.thread_id or source["trigger"] != "api":
-        await queue.put(RunError(run_id="", message="找不到当前工作目录和会话中的可续跑中断记录。"))
+    if (
+        source is None
+        or source["status"] not in {"interrupted", "paused"}
+        or source["thread_id"] != command.thread_id
+        or source["trigger"] != "api"
+    ):
+        await queue.put(RunError(run_id="", message="找不到当前工作目录和会话中的可续跑暂停或中断记录。"))
         return
-    if store.has_repair_session(command.source_run_id) or is_markdown_report_request(source["instruction"]):
-        await queue.put(RunError(run_id="", message="该任务含修复或成果核验状态，不能从旧检查点续跑；请核对结果后重新发起。"))
+    if store.has_pending_repair_group(command.source_run_id):
+        await queue.put(RunError(run_id="", message="该任务仍有未完成的多文件写入组，请先核对或恢复文件后再继续。"))
         return
+
+    takeover = bool(command.instruction)
+    baseline_warnings = store.get_run_baseline_warnings(command.source_run_id, workspace=workspace)
+    if not takeover:
+        if baseline_warnings:
+            await queue.put(RunError(
+                run_id="",
+                message="工作区文件自暂停或中断后已在外部被修改，请先人工接管核对并补充指令后再继续。",
+            ))
+            return
+        if store.has_repair_session(command.source_run_id) or is_markdown_report_request(source["instruction"]):
+            await queue.put(RunError(run_id="", message="该任务含修复或成果核验状态，不能从旧检查点自动续跑；请核对结果后人工接管或重新发起。"))
+            return
     try:
         agent = await asyncio.to_thread(server_mod.get_agent)
         error = await asyncio.to_thread(
-            _resume_checkpoint_error, agent, command.thread_id, source["finished_at"],
+            _resume_checkpoint_error,
+            agent,
+            command.thread_id,
+            source["finished_at"],
+            allow_takeover=takeover,
         )
+        if not error and takeover:
+            await asyncio.to_thread(_seal_paused_tool_calls, agent, command.thread_id)
     except Exception:
         logger.exception("读取续跑检查点失败：%s", command.source_run_id)
-        await queue.put(RunError(run_id="", message="无法核对中断检查点，任务未续跑。"))
+        await queue.put(RunError(run_id="", message="无法核对检查点，任务未续跑。"))
         return
     if error:
         await queue.put(RunError(run_id="", message=error))
@@ -407,13 +496,15 @@ async def _handle_run_resume(
         conn_id=conn_id,
         agent=agent,
         store=store,
-        instruction=source["instruction"],
+        instruction=command.instruction or source["instruction"],
         task_name=source["task_name"],
         thread_id=command.thread_id,
         workspace=workspace,
         allow_write=False,
         resume_source_run_id=command.source_run_id,
-        resume=True,
+        resume=not takeover,
+        plan_todos=command.plan_todos,
+        plan_version=command.plan_version,
     )
 
 
@@ -447,6 +538,10 @@ def _record_terminal_event(store, event: BaseEvent, ctx: AgentContext | None = N
         error = verification.message if status == "failed" else None
     elif event.type == "run.cancelled":
         status = "cancelled"
+        output = ""
+        error = getattr(event, "reason", "") or None
+    elif event.type == "run.paused":
+        status = "paused"
         output = ""
         error = getattr(event, "reason", "") or None
     else:
@@ -488,3 +583,21 @@ async def _handle_ws_cancel(
         note="已请求取消，正在等待当前调用退出；已完成的操作不会回滚。",
     ))
     manager.cancel(active[0].run_id)
+
+
+async def _handle_ws_pause(
+    *,
+    manager: RunManager,
+    queue: asyncio.Queue,
+    conn_id: str,
+) -> None:
+    """请求在安全边界暂停当前连接上的活跃 run。"""
+    active = manager.active_for(conn_id)
+    if not active:
+        await queue.put(RunError(run_id="", message="没有正在运行的任务"))
+        return
+    await queue.put(RunProgress(
+        run_id=active[0].run_id,
+        note="已请求暂停，正在等待当前调用完成并在安全边界停下。",
+    ))
+    manager.pause(active[0].run_id)
