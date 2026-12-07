@@ -1,0 +1,490 @@
+"""桌面工作台 WebSocket 事件流端点与执行调度。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import uuid
+from datetime import datetime
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from langchain_core.messages import AIMessage
+from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
+
+from agent.config import MODEL, RUNTIME
+from agent.context import AgentContext, RepairSession
+from agent.tools.risk import TOOL_RISK_LEVELS
+from agent.workspace import workspace_scope
+
+from .events import BaseEvent, RunError, RunProgress, RunStart, ToolEnd, ToolError, ToolStart
+from .report_verification import is_markdown_report_request
+from .runs import RunBusyError, RunManager
+from .storage import ThreadWorkspaceConflict
+from .workspaces import resolve_workspace
+
+logger = logging.getLogger(__name__)
+router = APIRouter()
+
+DESKTOP_ORIGINS = ("tauri://localhost", "http://tauri.localhost", "https://tauri.localhost")
+DESKTOP_WS_PROTOCOL = "automation-agent.v1"
+WS_QUEUE_SIZE = 256
+
+
+class WSCommand(BaseModel):
+    """WebSocket 命令使用严格类型，拒绝未声明字段。"""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+
+class StartCommand(WSCommand):
+    type: Literal["run.start"]
+    instruction: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=50_000)]
+    task_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)] | None = None
+    thread_id: Annotated[str, StringConstraints(min_length=1, max_length=256)] | None = None
+    workspace: Annotated[str, StringConstraints(min_length=1, max_length=4096)] | None = None
+    allow_write: bool = False
+    repair_source_run_id: Annotated[str, StringConstraints(min_length=1, max_length=256)] | None = None
+    repair_source_call_id: Annotated[str, StringConstraints(min_length=1, max_length=256)] | None = None
+
+
+class CancelCommand(WSCommand):
+    type: Literal["cancel"]
+
+
+class ResumeCommand(WSCommand):
+    """显式续跑中断记录，不携带旧授权。"""
+
+    type: Literal["run.resume"]
+    source_run_id: Annotated[str, StringConstraints(min_length=1, max_length=256)]
+    thread_id: Annotated[str, StringConstraints(min_length=1, max_length=256)]
+    workspace: Annotated[str, StringConstraints(min_length=1, max_length=4096)] | None = None
+
+
+class ApprovalCommand(WSCommand):
+    type: Literal["approval.respond"]
+    run_id: Annotated[str, StringConstraints(min_length=1, max_length=256)]
+    call_id: Annotated[str, StringConstraints(min_length=1, max_length=256)]
+    approved: bool
+
+
+WS_COMMAND_TYPES = {
+    "run.start": StartCommand,
+    "run.resume": ResumeCommand,
+    "cancel": CancelCommand,
+    "approval.respond": ApprovalCommand,
+}
+
+
+@router.websocket("/ws")
+async def websocket_events(websocket: WebSocket) -> None:
+    """桌面版的事件流端点；使用单一发送队列避免帧交错。"""
+    access = getattr(websocket.app.state, "desktop_access", None)
+    if access is not None:
+        origin = websocket.headers.get("origin")
+        protocols = websocket.scope.get("subprotocols", [])
+        bearer_protocols = [
+            protocol.removeprefix("bearer.")
+            for protocol in protocols
+            if protocol.startswith("bearer.")
+        ]
+        credential = bearer_protocols[0] if len(bearer_protocols) == 1 else ""
+        if (
+            (origin is not None and origin not in DESKTOP_ORIGINS)
+            or DESKTOP_WS_PROTOCOL not in protocols
+            or not access.accepts(credential)
+        ):
+            await websocket.close(code=1008)
+            return
+    await websocket.accept(subprotocol=DESKTOP_WS_PROTOCOL if access is not None else None)
+
+    manager: RunManager = websocket.app.state.run_manager
+    conn_id = uuid.uuid4().hex[:8]
+    queue: asyncio.Queue[BaseEvent] = asyncio.Queue(maxsize=WS_QUEUE_SIZE)
+
+    async def pump() -> None:
+        while True:
+            event = await queue.get()
+            await websocket.send_json(event.model_dump())
+
+    pump_task = asyncio.create_task(pump())
+
+    try:
+        while True:
+            frame = await websocket.receive()
+            if frame["type"] == "websocket.disconnect":
+                raise WebSocketDisconnect(frame["code"])
+            raw = frame.get("text")
+            if raw is None or len(raw) > 262_144:
+                await queue.put(RunError(run_id="", message="命令必须是长度受限的 JSON 文本", recoverable=True))
+                continue
+            try:
+                payload = json.loads(raw)
+            except json.JSONDecodeError:
+                await queue.put(RunError(run_id="", message="消息不是合法 JSON", recoverable=True))
+                continue
+            if not isinstance(payload, dict):
+                await queue.put(RunError(run_id="", message="消息必须是 JSON 对象", recoverable=True))
+                continue
+            await _handle_ws_command(
+                manager=manager,
+                queue=queue,
+                conn_id=conn_id,
+                payload=payload,
+                managed=access is not None,
+            )
+    except WebSocketDisconnect:
+        logger.info("WebSocket 断开：%s", conn_id)
+    finally:
+        manager.disconnect(conn_id)
+        pump_task.cancel()
+
+
+async def _handle_ws_command(
+    *,
+    manager: RunManager,
+    queue: asyncio.Queue,
+    conn_id: str,
+    payload: dict,
+    managed: bool,
+) -> None:
+    """校验并分发单条 WebSocket 客户端命令。"""
+    kind = payload.get("type")
+    if kind in {"run.start", "run.resume"} and manager.active_for(conn_id):
+        await queue.put(RunError(run_id="", message="上一轮还在运行", recoverable=True))
+        return
+    model = WS_COMMAND_TYPES.get(kind) if isinstance(kind, str) else None
+    if model is None:
+        await queue.put(RunError(run_id="", message="未知命令", recoverable=True))
+        return
+    try:
+        command = model.model_validate(payload)
+    except ValidationError as exc:
+        fields = sorted({
+            error["loc"][0] for error in exc.errors(include_input=False)
+            if error["loc"] and error["loc"][0] in model.model_fields
+        })
+        invalid = "、".join(fields) or "存在未知字段"
+        await queue.put(RunError(
+            run_id="", message=f"{kind} 命令无效：{invalid}",
+            recoverable=kind not in {"run.start", "run.resume"},
+        ))
+        return
+
+    if isinstance(command, StartCommand):
+        if managed and command.allow_write:
+            await queue.put(RunError(run_id="", message="桌面模式不支持整轮授权，请逐次审批"))
+            return
+        await _handle_run_start(manager=manager, queue=queue, conn_id=conn_id, command=command, managed=managed)
+    elif isinstance(command, ResumeCommand):
+        await _handle_run_resume(manager=manager, queue=queue, conn_id=conn_id, command=command, managed=managed)
+    elif isinstance(command, CancelCommand):
+        await _handle_ws_cancel(manager=manager, queue=queue, conn_id=conn_id)
+    elif isinstance(command, ApprovalCommand):
+        if not manager.respond_approval(command.run_id, conn_id, command.call_id, command.approved):
+            await queue.put(RunError(run_id=command.run_id, message="授权请求不存在、已处理或不属于当前连接", recoverable=True))
+
+
+async def _launch_ws_run(
+    *,
+    manager: RunManager,
+    queue: asyncio.Queue,
+    conn_id: str,
+    agent,
+    store,
+    instruction: str,
+    task_name: str,
+    thread_id: str | None,
+    workspace: str | None,
+    allow_write: bool,
+    repair_session: RepairSession | None = None,
+    resume_source_run_id: str | None = None,
+    resume: bool = False,
+) -> None:
+    """统一组装 WebSocket run 的上下文、审计回调并启动执行。"""
+    ctx = AgentContext(
+        task_name=task_name,
+        trigger="api",
+        allow_write=allow_write,
+        workspace=workspace,
+        notify_channel=RUNTIME.notify_channel,
+        repair_session=repair_session,
+        on_call_record=store.record_run_call,
+        runtime_store=store,
+    )
+    try:
+        handle = manager.start(
+            owner=conn_id,
+            instruction=instruction,
+            task_name=task_name,
+            thread_id=thread_id,
+            agent=agent,
+            queue=queue,
+            loop=asyncio.get_running_loop(),
+            ctx=ctx,
+            resume=resume,
+            on_started=lambda run: store.start_run(
+                run_id=run.run_id,
+                thread_id=run.thread_id,
+                task_name=run.task_name,
+                trigger=ctx.trigger,
+                instruction=run.instruction,
+                started_at=run.started_at,
+                workspace=workspace,
+                model_provider=MODEL.provider,
+                model_name=MODEL.model,
+                repair_source_run_id=repair_session.source_run_id if repair_session else None,
+                repair_source_call_id=repair_session.source_call_id if repair_session else None,
+                resume_source_run_id=resume_source_run_id,
+            ),
+            on_terminal=lambda event: _record_terminal_event(store, event, ctx),
+            on_approval=lambda run_id, call_id, name, outcome, decided_at: (
+                store.record_approval(
+                    run_id, call_id, name, TOOL_RISK_LEVELS[name], outcome, decided_at,
+                )
+            ),
+            on_tool_event=lambda event: _record_approved_tool_event(store, event),
+        )
+    except (RunBusyError, ThreadWorkspaceConflict) as exc:
+        await queue.put(RunError(run_id="", message=str(exc)))
+        return
+    except Exception:
+        logger.exception("无法登记 Agent 运行记录")
+        await queue.put(RunError(run_id="", message="无法保存运行记录；本次任务未启动。"))
+        return
+
+    await queue.put(RunStart(
+        run_id=handle.run_id,
+        task_name=handle.task_name,
+        thread_id=handle.thread_id,
+        instruction=handle.instruction,
+    ))
+
+
+async def _handle_run_start(
+    *,
+    manager: RunManager,
+    queue: asyncio.Queue,
+    conn_id: str,
+    command: StartCommand,
+    managed: bool,
+) -> None:
+    """启动一次执行。"""
+    from runtime import server as server_mod
+
+    try:
+        workspace_path = resolve_workspace(command.workspace, managed=managed)
+    except ValueError as exc:
+        await queue.put(RunError(run_id="", message=str(exc)))
+        return
+    workspace = str(workspace_path) if managed else None
+    store = server_mod.app.state.runtime_store
+    instruction = command.instruction
+    task_name = command.task_name or instruction[:30]
+    repair_session = None
+    if command.repair_source_run_id or command.repair_source_call_id:
+        if not (command.repair_source_run_id and command.repair_source_call_id and command.thread_id):
+            await queue.put(RunError(run_id="", message="修复来源必须包含同一会话中的 run_id、call_id 和 thread_id"))
+            return
+        source = store.get_failed_command_for_thread(
+            run_id=command.repair_source_run_id,
+            call_id=command.repair_source_call_id,
+            thread_id=command.thread_id,
+            workspace=workspace,
+        )
+        if source is None:
+            await queue.put(RunError(run_id="", message="找不到当前会话中的失败检查记录"))
+            return
+        from agent.tools.commands import validate_saved_command
+
+        if workspace is None:
+            _, validation_error = validate_saved_command(source["argv"], source["cwd"], source["timeout_seconds"])
+        else:
+            with workspace_scope(workspace_path):
+                _, validation_error = validate_saved_command(source["argv"], source["cwd"], source["timeout_seconds"])
+        if validation_error:
+            await queue.put(RunError(run_id="", message="原检查参数无法在当前项目中精确恢复，不能启动修复。"))
+            return
+        repair_session = RepairSession(
+            **source, source_run_id=command.repair_source_run_id,
+            source_call_id=command.repair_source_call_id,
+        )
+        instruction = (
+            "修复以下失败开发检查。先分析诊断，再以最小改动修复与失败直接相关的源码或测试文件；"
+            "不得修改无关源码来绕过失败。若检查脚本主动制造失败或没有可定位的修复目标，停止并说明原因。"
+            "每轮相关文件有多处修改时，只调用一次 edit_files 并合并展示所有差异；"
+            "单处修改可调用 edit_file。编辑与原命令复验分别等待批准，严格串行。"
+            "每轮只复跑一次原命令，最多 3 次复验。"
+            "检查通过后立即汇总；第三次仍失败时停止并说明剩余问题。\n\n"
+            f"原命令：{source['argv']}\ncwd：{source['cwd']}\n超时：{source['timeout_seconds']} 秒\n"
+            f"失败输出：\n{source['output_summary']}"
+        )
+        task_name = "修复失败检查"
+
+    try:
+        agent = await asyncio.to_thread(server_mod.get_agent)
+    except Exception as exc:
+        logger.error("Agent 初始化失败（%s）；请检查模型配置和 API Key。", type(exc).__name__)
+        await queue.put(RunError(
+            run_id="",
+            message="Agent 初始化失败。请检查桌面应用支持目录中的 .env，确认 LLM_API_KEY、模型供应商和模型名称。",
+        ))
+        return
+
+    await _launch_ws_run(
+        manager=manager,
+        queue=queue,
+        conn_id=conn_id,
+        agent=agent,
+        store=store,
+        instruction=instruction,
+        task_name=task_name,
+        thread_id=command.thread_id,
+        workspace=workspace,
+        allow_write=command.allow_write,
+        repair_session=repair_session,
+    )
+
+
+def _resume_checkpoint_error(agent, thread_id: str, source_finished_at: str | None) -> str | None:
+    """只允许从尚未执行的只读工具节点继续；未知检查点一律拒绝。"""
+    snapshot = agent.get_state({"configurable": {"thread_id": thread_id}})
+    try:
+        if (not snapshot.created_at or not source_finished_at
+                or datetime.fromisoformat(snapshot.created_at) > datetime.fromisoformat(source_finished_at)):
+            return "检查点晚于中断记录，不能续跑旧任务。"
+    except (TypeError, ValueError):
+        return "检查点时间无法核对，不能续跑旧任务。"
+    if tuple(snapshot.next) != ("tools",):
+        return "检查点没有可安全续跑的只读工具步骤。"
+    messages = (snapshot.values or {}).get("messages", [])
+    if not messages or not isinstance(messages[-1], AIMessage):
+        return "检查点中的待执行工具调用不完整。"
+    calls = messages[-1].tool_calls
+    if not calls or any(TOOL_RISK_LEVELS.get(call.get("name")) != "read_only" for call in calls):
+        return "待执行步骤包含写入、通知、命令或未知工具，不能自动重放。"
+    return None
+
+
+async def _handle_run_resume(
+    *, manager: RunManager, queue: asyncio.Queue, conn_id: str,
+    command: ResumeCommand, managed: bool,
+) -> None:
+    """显式续跑安全检查点；新 run 使用新的上下文和逐次审批。"""
+    from runtime import server as server_mod
+
+    try:
+        workspace_path = resolve_workspace(command.workspace, managed=managed)
+    except ValueError as exc:
+        await queue.put(RunError(run_id="", message=str(exc)))
+        return
+    workspace = str(workspace_path) if managed else None
+    store = server_mod.app.state.runtime_store
+    source = store.get_run(command.source_run_id, workspace=workspace)
+    if source is None or source["status"] != "interrupted" or source["thread_id"] != command.thread_id or source["trigger"] != "api":
+        await queue.put(RunError(run_id="", message="找不到当前工作目录和会话中的可续跑中断记录。"))
+        return
+    if store.has_repair_session(command.source_run_id) or is_markdown_report_request(source["instruction"]):
+        await queue.put(RunError(run_id="", message="该任务含修复或成果核验状态，不能从旧检查点续跑；请核对结果后重新发起。"))
+        return
+    try:
+        agent = await asyncio.to_thread(server_mod.get_agent)
+        error = await asyncio.to_thread(
+            _resume_checkpoint_error, agent, command.thread_id, source["finished_at"],
+        )
+    except Exception:
+        logger.exception("读取续跑检查点失败：%s", command.source_run_id)
+        await queue.put(RunError(run_id="", message="无法核对中断检查点，任务未续跑。"))
+        return
+    if error:
+        await queue.put(RunError(run_id="", message=error))
+        return
+
+    await _launch_ws_run(
+        manager=manager,
+        queue=queue,
+        conn_id=conn_id,
+        agent=agent,
+        store=store,
+        instruction=source["instruction"],
+        task_name=source["task_name"],
+        thread_id=command.thread_id,
+        workspace=workspace,
+        allow_write=False,
+        resume_source_run_id=command.source_run_id,
+        resume=True,
+    )
+
+
+def _record_approved_tool_event(store, event: BaseEvent) -> None:
+    """将工具回执关联到已批准调用，并记录结构化编辑产生的备份 ID。"""
+    if not isinstance(event, (ToolStart, ToolEnd, ToolError)):
+        return
+    if isinstance(event, ToolStart):
+        status, duration_ms, backup_ids = "running", None, None
+    elif isinstance(event, ToolError):
+        status, duration_ms, backup_ids = "failed", event.duration_ms, None
+    else:
+        status = "succeeded" if event.ok else "failed"
+        duration_ms = event.duration_ms
+        backup_ids = None
+        if event.name in {"edit_file", "edit_files", "restore_file_backup"}:
+            backup_ids = list(dict.fromkeys(event.backup_ids or []))
+    store.record_approved_tool_result(
+        event.run_id, event.call_id, status=status,
+        duration_ms=duration_ms, backup_ids=backup_ids,
+    )
+
+
+def _record_terminal_event(store, event: BaseEvent, ctx: AgentContext | None = None) -> None:
+    """把 WebSocket run 的最终事件同步到本地运行记录。"""
+    verification = None
+    if event.type == "run.end":
+        verification = getattr(event, "report_verification", None)
+        status = "failed" if verification is not None and verification.status == "failed" else "succeeded"
+        output = getattr(event, "output", "")
+        error = verification.message if status == "failed" else None
+    elif event.type == "run.cancelled":
+        status = "cancelled"
+        output = ""
+        error = getattr(event, "reason", "") or None
+    else:
+        status = "failed"
+        output = ""
+        error = getattr(event, "message", "运行失败")
+    try:
+        repair_status = getattr(event, "repair_status", None)
+        if repair_status:
+            store.update_repair_session(event.run_id, status=repair_status)
+        store.finish_run(
+            event.run_id,
+            status=status,
+            output=output,
+            error=error,
+            duration_ms=getattr(event, "duration_ms", None),
+            message_count=getattr(event, "messages", None),
+            verified_report_path=(verification.path if verification is not None
+                                  and verification.status == "passed" else None),
+            metrics=ctx.metrics.snapshot() if ctx is not None else None,
+        )
+    except Exception:
+        logger.exception("无法保存 Agent 运行结果：%s", event.run_id)
+
+
+async def _handle_ws_cancel(
+    *,
+    manager: RunManager,
+    queue: asyncio.Queue,
+    conn_id: str,
+) -> None:
+    """取消当前连接上的活跃 run。"""
+    active = manager.active_for(conn_id)
+    if not active:
+        await queue.put(RunError(run_id="", message="没有正在运行的任务"))
+        return
+    await queue.put(RunProgress(
+        run_id=active[0].run_id,
+        note="已请求取消，正在等待当前调用退出；已完成的操作不会回滚。",
+    ))
+    manager.cancel(active[0].run_id)

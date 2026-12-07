@@ -280,6 +280,8 @@ class AgentContext:
     edit_backup_ids: dict[str, list[str]] = field(default_factory=dict, repr=False, compare=False)
     # 审批通道回填批准、拒绝、超时或取消，受控修复据此决定是否关闭。
     approval_results: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
+    # 由运行时入口注入；工具和中间件优先使用它，未注入时由 resolve_runtime_store 兜底。
+    runtime_store: Any = field(default=None, repr=False, compare=False)
     # 审批等待中的工具调用。取消可在图提交 ToolMessage 前中断流消费器；
     # 此字段让消费器在关闭流后补偿持久化对应结果，避免污染会话协议。
     pending_approval_tool_call: dict[str, str] | None = field(
@@ -287,3 +289,13 @@ class AgentContext:
         repr=False,
         compare=False,
     )
+
+
+def resolve_runtime_store(ctx: object | None = None) -> Any:
+    """优先使用上下文注入的存储实例；兼容未传上下文的直接工具单测。"""
+    injected = getattr(ctx, "runtime_store", None)
+    if injected is not None:
+        return injected
+    from runtime.storage import get_runtime_store
+
+    return get_runtime_store()

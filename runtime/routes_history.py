@@ -1,0 +1,441 @@
+"""运行历史、指标、成果、检查审计与会话检查点管理路由。"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+
+from fastapi import APIRouter, HTTPException, Query, Request
+
+from agent.redaction import redact_sensitive_text
+from agent.workspace import current_workspace
+
+from .concurrency import THREAD_RUNS
+from .events import THINK_RE
+from .runs import RunBusyError
+
+logger = logging.getLogger(__name__)
+router = APIRouter()
+HistoryScope = Literal["current", "legacy"]
+
+
+def _history_workspace(scope: HistoryScope = "current") -> str | None:
+    """托管服务只使用宿主选定的规范路径；独立服务沿用原有的全局历史接口。"""
+    from runtime import server as server_mod
+
+    if getattr(server_mod.app.state, "desktop_access", None) is None:
+        return None
+    return str(current_workspace(server_mod.DATA_DIR)) if scope == "current" else ""
+
+
+def _check_thread_scope(thread_id: str, scope: HistoryScope) -> None:
+    from runtime import server as server_mod
+
+    workspace = _history_workspace(scope)
+    if workspace is not None:
+        owners = server_mod.app.state.runtime_store.thread_workspaces(thread_id)
+        if owners.get(thread_id, "") != workspace:
+            raise HTTPException(status_code=404, detail="此范围内没有该会话")
+
+
+@router.get("/runs")
+def list_agent_runs(
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    scope: HistoryScope = "current",
+) -> list[dict]:
+    """分页查询最近的 Agent 执行记录，包括结果、错误和状态。"""
+    from runtime import server as server_mod
+
+    return server_mod.app.state.runtime_store.list_runs(
+        limit=limit, offset=offset, workspace=_history_workspace(scope),
+    )
+
+
+@router.get("/metrics")
+def run_metrics(
+    thread_id: str | None = Query(default=None, min_length=1, max_length=256),
+    started_after: float | None = Query(default=None, ge=0),
+    started_before: float | None = Query(default=None, ge=0),
+    scope: HistoryScope = "current",
+) -> dict:
+    """按当前工作区、会话和 UTC Unix 时间区间汇总已结束运行。"""
+    from runtime import server as server_mod
+
+    if started_after is not None and started_before is not None and started_after >= started_before:
+        raise HTTPException(status_code=422, detail="开始时间必须早于结束时间")
+    if thread_id is not None:
+        _check_thread_scope(thread_id, scope)
+    return server_mod.app.state.runtime_store.summarize_runs(
+        workspace=_history_workspace(scope), thread_id=thread_id,
+        started_after=started_after, started_before=started_before,
+    )
+
+
+@router.get("/runs/{run_id}")
+def get_agent_run(run_id: str, scope: HistoryScope = "current") -> dict:
+    """断线后按 ID 查询真实落库状态，不依据断线时的客户端推测。"""
+    from runtime import server as server_mod
+
+    run = server_mod.app.state.runtime_store.get_run(run_id, workspace=_history_workspace(scope))
+    if run is None:
+        raise HTTPException(status_code=404, detail="此范围内没有该运行记录")
+    return run
+
+
+@router.get("/artifacts")
+def list_artifacts() -> list[dict]:
+    """从当前工作目录的已核验报告记录读取实时磁盘元数据。"""
+    from runtime import server as server_mod
+
+    root = current_workspace(server_mod.DATA_DIR).resolve()
+    reports = server_mod.app.state.runtime_store.list_verified_reports(workspace=str(root), limit=100)
+    artifacts: list[dict] = []
+    for report in reports:
+        try:
+            path = Path(report["verified_report_path"]).resolve(strict=True)
+            relative = path.relative_to(root)
+            if not path.is_file():
+                continue
+            stat = path.stat()
+        except (OSError, ValueError):
+            continue
+        artifacts.append({
+            "run_id": report["run_id"],
+            "task_name": report["task_name"],
+            "name": path.name,
+            "path": str(path),
+            "relative_path": relative.as_posix(),
+            "size_bytes": stat.st_size,
+            "modified_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+        })
+    return artifacts
+
+
+@router.get("/runs/{run_id}/checks")
+def list_run_checks(run_id: str, scope: HistoryScope = "current") -> list[dict]:
+    """读取一次运行的脱敏检查与修复记录。"""
+    from runtime import server as server_mod
+
+    checks = server_mod.app.state.runtime_store.get_run_checks(run_id, workspace=_history_workspace(scope))
+    if checks is None:
+        raise HTTPException(status_code=404, detail="此范围内没有该运行记录")
+    from agent.tools.commands import validate_saved_command
+
+    workspace = _history_workspace(scope)
+    for check in checks:
+        if check["repairable"]:
+            _, error = validate_saved_command(check["argv"], check["cwd"], check["timeout_seconds"])
+            check["repairable"] = not error and (workspace is None or check["workspace"] == workspace)
+    fields = (
+        "call_id", "category", "argv", "cwd", "timeout_seconds", "status", "exit_code",
+        "output_summary", "repair_round", "repair_rounds", "repair_sessions",
+        "repair_backup_ids", "repairable",
+    )
+    return [{key: check[key] for key in fields} for check in checks]
+
+
+@router.get("/runs/{run_id}/approvals")
+def list_run_approvals(run_id: str, scope: HistoryScope = "current") -> list[dict]:
+    """按工作区读取审批决定及实际执行状态，不返回工具参数。"""
+    from runtime import server as server_mod
+
+    approvals = server_mod.app.state.runtime_store.get_run_approvals(
+        run_id, workspace=_history_workspace(scope),
+    )
+    if approvals is None:
+        raise HTTPException(status_code=404, detail="此范围内没有该运行记录")
+    return approvals
+
+
+@router.get("/runs/{run_id}/calls")
+def list_run_calls(run_id: str, scope: HistoryScope = "current") -> list[dict]:
+    """读取一次运行中模型和工具的最小调用轨迹。"""
+    from runtime import server as server_mod
+
+    calls = server_mod.app.state.runtime_store.get_run_calls(run_id, workspace=_history_workspace(scope))
+    if calls is None:
+        raise HTTPException(status_code=404, detail="此范围内没有该运行记录")
+    return calls
+
+
+@router.get("/runs/{run_id}/trace")
+def get_run_trace(run_id: str, scope: HistoryScope = "current") -> dict:
+    """按同一工作区导出任务汇总、逐次调用与审批结果。"""
+    from runtime import server as server_mod
+
+    workspace = _history_workspace(scope)
+    store = server_mod.app.state.runtime_store
+    run = store.get_run(run_id, workspace=workspace)
+    if run is None:
+        raise HTTPException(status_code=404, detail="此范围内没有该运行记录")
+    return {
+        "run": run,
+        "calls": store.get_run_calls(run_id, workspace=workspace),
+        "approvals": store.get_run_approvals(run_id, workspace=workspace),
+    }
+
+
+@router.post("/repair/recover")
+def recover_interrupted_repairs(request: Request) -> dict:
+    """鉴权并确认工作区后恢复该目录的中断组，向工作台返回逐文件结果。"""
+    from runtime import server as server_mod
+
+    if getattr(request.app.state, "desktop_access", None) is None or not request.headers.get("x-agent-workspace"):
+        raise HTTPException(status_code=400, detail="恢复修复需要桌面工作区。")
+    from agent.tools.edits import recover_repair_change_groups
+
+    workspace = str(current_workspace(server_mod.DATA_DIR))
+    return {"groups": recover_repair_change_groups(request.app.state.runtime_store, workspace)}
+
+
+def _checkpoint_message_text(content: object) -> str:
+    """将 Checkpointer 消息正文转成可展示的纯文本。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            block["text"]
+            for block in content
+            if isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        ]
+        if parts:
+            return "".join(parts)
+        return "[包含非文本内容]" if content else ""
+    if content is None:
+        return ""
+    return str(content)
+
+
+def _serialize_checkpoint_message_list(raw_messages: list) -> list[dict]:
+    """把 Checkpointer 消息转为工作台可展示的内容，过滤内部控制消息。"""
+    messages: list[dict] = []
+    for message in raw_messages:
+        if isinstance(message, dict):
+            message_type = message.get("type") or message.get("role")
+            content = message.get("content")
+            name = message.get("name")
+            tool_calls = message.get("tool_calls") or []
+        else:
+            message_type = getattr(message, "type", "")
+            content = getattr(message, "content", None)
+            name = getattr(message, "name", None)
+            tool_calls = getattr(message, "tool_calls", []) or []
+
+        if message_type in ("human", "user"):
+            role = "user"
+        elif message_type in ("ai", "assistant"):
+            role = "assistant"
+        elif message_type == "tool":
+            role = "tool"
+        else:
+            continue
+
+        text = _checkpoint_message_text(content)
+        if role == "assistant" and (
+            name == "context_hint"
+            or text in {
+                "（提示：写入或外部操作需要对具体工具调用单独授权；未授权的操作不会执行。）",
+                "（提示：本轮为只读模式，任何写操作都会被拒绝。）",
+            }
+        ):
+            continue
+        if role == "assistant":
+            text = THINK_RE.sub("", text)
+            if tool_calls:
+                calls = []
+                for call in tool_calls:
+                    if isinstance(call, dict):
+                        call_name = call.get("name", "工具")
+                        arguments = call.get("args", {})
+                    else:
+                        call_name = getattr(call, "name", "工具")
+                        arguments = getattr(call, "args", {})
+                    calls.append(f"{call_name}({arguments})")
+                text = "调用工具：" + "、".join(calls)
+        if not text:
+            continue
+
+        item = {"role": role, "content": redact_sensitive_text(text)}
+        if role == "tool" and name:
+            item["name"] = str(name)
+        messages.append(item)
+
+    return messages
+
+
+def _serialize_checkpoint_messages(thread_id: str) -> dict:
+    """读取会话最新状态中的对话消息，不返回系统提示或内部思考内容。"""
+    from runtime import server as server_mod
+
+    try:
+        agent = server_mod.get_agent()
+        snapshot = agent.get_state({"configurable": {"thread_id": thread_id}})
+    except Exception as exc:
+        logger.exception("读取会话检查点失败：%s", thread_id)
+        raise HTTPException(status_code=503, detail="暂时无法读取会话内容") from exc
+
+    raw_messages = (snapshot.values or {}).get("messages", []) if snapshot else []
+    messages = _serialize_checkpoint_message_list(raw_messages)
+
+    limit = 500
+    return {
+        "thread_id": thread_id,
+        "messages": messages[-limit:],
+        "message_count": len(messages),
+        "truncated": len(messages) > limit,
+    }
+
+
+@router.get("/threads")
+def list_checkpoint_threads(
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0, le=10000),
+    scope: HistoryScope = "current",
+) -> dict:
+    """分页列出已保存的会话，支持运行记录表尚无条目的旧会话。"""
+    from runtime import server as server_mod
+
+    try:
+        workspace = _history_workspace(scope)
+        owners = server_mod.app.state.runtime_store.thread_workspaces() if workspace is not None else {}
+        if workspace and workspace not in owners.values():
+            return {"threads": [], "limit": limit, "offset": offset, "has_more": False}
+        agent = server_mod.get_agent()
+        checkpointer = getattr(agent, "checkpointer", None)
+        list_checkpoints = getattr(checkpointer, "list", None)
+        if not callable(list_checkpoints):
+            raise HTTPException(status_code=501, detail="当前 Checkpointer 不支持列出会话")
+
+        threads: list[dict] = []
+        seen_thread_ids: set[str] = set()
+        matched = 0
+        has_more = False
+        for checkpoint_tuple in list_checkpoints(None):
+            configurable = (checkpoint_tuple.config or {}).get("configurable", {})
+            thread_id = configurable.get("thread_id")
+            if not isinstance(thread_id, str) or not thread_id or thread_id in seen_thread_ids:
+                continue
+            seen_thread_ids.add(thread_id)
+            if workspace is not None and owners.get(thread_id, "") != workspace:
+                continue
+
+            checkpoint = checkpoint_tuple.checkpoint or {}
+            channel_values = checkpoint.get("channel_values", {})
+            messages = _serialize_checkpoint_message_list(channel_values.get("messages", []))
+            user_messages = [message for message in messages if message["role"] == "user"]
+            if not user_messages:
+                continue
+
+            if matched < offset:
+                matched += 1
+                continue
+            if len(threads) >= limit:
+                has_more = True
+                break
+
+            latest_message = next(
+                (message for message in reversed(messages) if message["role"] in ("user", "assistant")),
+                user_messages[-1],
+            )
+            threads.append({
+                "thread_id": thread_id,
+                "title": user_messages[0]["content"],
+                "preview": latest_message["content"],
+                "message_count": len(messages),
+            })
+
+        return {
+            "threads": threads,
+            "limit": limit,
+            "offset": offset,
+            "has_more": has_more,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("列出会话检查点失败")
+        raise HTTPException(status_code=503, detail="暂时无法读取会话列表") from exc
+
+
+@router.get("/threads/messages")
+def get_thread_messages(
+    thread_id: str = Query(..., min_length=1, max_length=256),
+    scope: HistoryScope = "current",
+) -> dict:
+    """从 Checkpointer 读取会话对话；与运行历史列表分开返回。"""
+    _check_thread_scope(thread_id, scope)
+    return _serialize_checkpoint_messages(thread_id)
+
+
+@router.delete("/runs/{run_id}")
+def delete_agent_run(run_id: str, scope: HistoryScope = "current") -> dict:
+    """删除单条运行记录，不删除其会话记忆。"""
+    from runtime import server as server_mod
+
+    store = server_mod.app.state.runtime_store
+    workspace = _history_workspace(scope)
+    if store.is_run_running(run_id, workspace=workspace):
+        raise HTTPException(status_code=409, detail="运行中的记录暂时不能删除")
+    deleted = store.delete_run(run_id, workspace=workspace)
+    return {"run_id": run_id, "deleted": deleted}
+
+
+@router.delete("/runs")
+def clear_agent_runs(scope: HistoryScope = "current") -> dict:
+    """清空运行记录；会话 Checkpointer 与定时任务定义保留。"""
+    from runtime import server as server_mod
+
+    store = server_mod.app.state.runtime_store
+    workspace = _history_workspace(scope)
+    if store.has_running_runs(workspace=workspace):
+        raise HTTPException(status_code=409, detail="仍有任务运行，暂时不能清空运行记录")
+    deleted = store.clear_runs(workspace=workspace)
+    return {"deleted": deleted}
+
+
+@router.delete("/threads")
+def delete_thread(
+    thread_id: str = Query(..., min_length=1, max_length=256),
+    scope: HistoryScope = "current",
+) -> dict:
+    """删除会话检查点以及关联的全部运行记录。"""
+    try:
+        lease = THREAD_RUNS.claim(thread_id)
+    except RunBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    with lease:
+        _check_thread_scope(thread_id, scope)
+        return _delete_thread_data(thread_id)
+
+
+def _delete_thread_data(thread_id: str) -> dict:
+    """持有会话占用后再检查并删除，避免检查通过后有新任务进入。"""
+    from runtime import server as server_mod
+
+    store = server_mod.app.state.runtime_store
+    if store.has_running_run_for_thread(thread_id):
+        raise HTTPException(status_code=409, detail="会话仍有运行中的任务，暂时不能删除")
+
+    try:
+        agent = server_mod.get_agent()
+    except Exception as exc:
+        logger.exception("初始化会话存储失败：%s", thread_id)
+        raise HTTPException(status_code=503, detail="暂时无法访问会话存储") from exc
+
+    checkpointer = getattr(agent, "checkpointer", None)
+    delete_checkpoint = getattr(checkpointer, "delete_thread", None)
+    if not callable(delete_checkpoint):
+        raise HTTPException(status_code=501, detail="当前 Checkpointer 不支持删除会话")
+    try:
+        delete_checkpoint(thread_id)
+    except Exception as exc:
+        logger.exception("删除会话检查点失败：%s", thread_id)
+        raise HTTPException(status_code=500, detail="删除会话检查点失败") from exc
+
+    deleted_runs = store.delete_runs_for_thread(thread_id)
+    return {"thread_id": thread_id, "deleted_runs": deleted_runs}

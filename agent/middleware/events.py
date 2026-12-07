@@ -66,7 +66,8 @@ from ..tools.edits import (
     discard_approval_preview,
     prepare_approval_preview,
 )
-from ..context import TaskCancelledError, check_cancelled
+from ..context import TaskCancelledError, check_cancelled, resolve_runtime_store
+from ..redaction import redact_sensitive_text
 from ..workspace import workspace_scope
 
 
@@ -85,13 +86,6 @@ _REPAIR_EXTENSIONS = frozenset({".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".m
 _REPAIR_BLOCKED_PARTS = frozenset({".github", ".gitlab", "alembic", "deploy", "deployment", "infra", "migrations", "migration", "terraform"})
 # 明确标记为故意失败的 QA 夹具没有可修复缺陷；防止模型把夹具改绿或绕改其他文件。
 _INTENTIONAL_FAILURE_MARKERS = ("QA 固定失败：用于验证三轮上限", "intentional failure fixture for repair limit")
-
-
-def _redact(value: object) -> str:
-    """延迟导入运行时脱敏模块，避免中间件装配阶段形成循环依赖。"""
-    from runtime.redaction import redact_sensitive_text
-
-    return redact_sensitive_text(value)
 
 
 def _repair_payload(session: object | None) -> dict[str, str | None]:
@@ -216,272 +210,77 @@ class EventBridgeMiddleware(AgentMiddleware):
             return self._wrap_tool_call_in_workspace(request, handler)
 
     def _wrap_tool_call_in_workspace(self, request, handler):
-        """包住一次工具调用，在前后发事件。
+        """包住一次工具调用：策略限额 → 预览与审批 → 执行与事件发射 → 统一清理。
 
-        参数：
-            request：ToolCallRequest，含 tool_call / tool / state / runtime。
-            handler：真正执行工具的回调。
-
-        返回：
-            handler 的返回值，原样透传。
-
-        注意：
-            **失败有两种形态，两种都要处理**：
-
-            1. handler 直接抛异常 —— 副作用工具不自动重试时是这样。
-               发 tool.error 之后**继续往外抛**：中间件不吞异常，
-               重试策略与错误处理是别人的职责。
-
-            2. handler 正常返回，但结果是 `status="error"` 的 ToolMessage ——
-               只读工具由 `ToolRetryMiddleware` 的失败回调
-               把重试耗尽后的失败包成一条 ToolMessage 继续跑。
-               这种情况下不能算成功，要发 tool.error 而不是 tool.end。
-
-            只处理第 2 种会漏报失败，只处理第 1 种会误报成功。
+        失败有两种形态，两种都要处理：
+        1. handler 直接抛异常：发 tool.error 后继续往外抛。
+        2. handler 返回 status="error" 的 ToolMessage：发 tool.error 而不是 tool.end。
         """
         call = request.tool_call or {}
         name = str(call.get("name", ""))
         call_id = str(call.get("id", ""))
         args = call.get("args", {}) or {}
 
-        # 只读闸门负责阻止没有授权入口的调用；这里处理交互式 WebSocket run。
-        # 等待授权发生在工具开始事件之前，用户拒绝时工具 handler 完全不会执行。
         runtime = getattr(request, "runtime", None)
         ctx = getattr(runtime, "context", None)
         check_cancelled(ctx)
-        if getattr(ctx, "single_command", False):
-            # 在参数校验与审批之前占用名额，失败也不得换解释器重试。
-            # 同一模型响应可并行请求多个工具，因此检查与占用必须原子化。
-            with ctx.command_attempt_lock:
-                blocked = ctx.command_attempted
-                if name == "run_command" and not blocked:
-                    ctx.command_attempted = True
-            if blocked:
-                message = "本轮单次命令已尝试，禁止继续调用工具或更换解释器重试；请直接报告首次尝试结果。"
-                self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": message})
-                return ToolMessage(content=message, name=name, tool_call_id=call_id, status="error")
-        if getattr(ctx, "single_install", False):
-            # 模型可能仍输出未提供的工具，或在同一响应中并行调用多个工具。
-            # 在审批和进程启动前拦下；首次安装即消耗名额，拒绝后也不能重试。
-            with ctx.command_attempt_lock:
-                attempted = ctx.command_attempted
-                allowed = name == "install_python_dependency" or decide_tool_permission(name, allow_write=False) == "allow"
-                if name == "install_python_dependency" and not attempted:
-                    ctx.command_attempted = True
-            if attempted or not allowed:
-                message = "本轮仅允许一次 install_python_dependency；其他有副作用工具或后续工具调用未执行。"
-                self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": message})
-                return ToolMessage(content=message, name=name, tool_call_id=call_id, status="error")
-        decision = decide_tool_permission(
-            name,
-            allow_write=bool(getattr(ctx, "allow_write", False)),
-        )
-        session = getattr(ctx, "repair_session", None)
-        session_lock = getattr(session, "_lock", None)
-        # 并发工具调用可能同时进入同一修复轮次；检查与占位必须处于同一临界区。
-        with (session_lock if session_lock is not None else nullcontext()):
-            repair_error = _repair_error(ctx, name, args)
-            if not repair_error and session is not None and name in {"edit_file", "edit_files"}:
-                session.edit_pending = True
-        if repair_error:
-            # 模型可能在一条响应里并发发出多个编辑。首个编辑等待审批期间，
-            # 其余编辑应单独拒绝；不能因并发请求提前关闭仍待用户批准的会话。
-            deferred_repair_call = (
-                session is not None
-                and not session.terminal_status
-                and (
-                    name in {"edit_file", "edit_files"}
-                    and (session.edit_pending or session.edited_since_check)
-                    or name == "run_command"
-                    and session.edit_pending
-                    and not session.edited_since_check
-                )
-            )
-            if session is not None and not deferred_repair_call:
-                _close_repair(session, "policy_blocked", f"修复已停止：{repair_error}")
-            self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": repair_error, **_repair_payload(session)})
-            return ToolMessage(content=repair_error, name=name, tool_call_id=call_id, status="error")
-        # 结构化编辑在批准前只计算差异并保存内存快照，不产生文件副作用。
-        # 发送给客户端的是安全展示参数，避免把完整 old/new 文本重复塞进事件。
+
+        if blocked := self._check_single_attempt_quota(ctx, name, call_id):
+            return blocked
+
+        decision = decide_tool_permission(name, allow_write=bool(getattr(ctx, "allow_write", False)))
+        session, repair_blocked = self._check_repair_policy(ctx, name, args, call_id)
+        if repair_blocked is not None:
+            return repair_blocked
+
+        entered_pending = session is not None and name in {"edit_file", "edit_files"}
         try:
-            approval_preview = prepare_approval_preview(name, call_id, args, ctx)
-        except Exception as exc:
-            approval_preview = None
-            preview_error = _redact(f"无法生成编辑预览：{type(exc).__name__}: {exc}")
-        else:
-            preview_error = approval_preview.error
-        event_args = approval_preview.args if approval_preview is not None else {}
-        if preview_error:
-            if session is not None and name in {"edit_file", "edit_files"}:
-                session.edit_pending = False
-            discard_approval_preview(ctx, call_id)
-            self._emit({
-                "type": "tool.error",
-                "name": name,
-                "call_id": call_id,
-                "message": preview_error,
-            })
-            return ToolMessage(
-                content=preview_error,
-                name=name,
-                tool_call_id=call_id,
-                status="error",
-            )
+            event_args, preview_error = self._prepare_preview(ctx, name, call_id, args)
+            if preview_error:
+                self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": preview_error})
+                return ToolMessage(content=preview_error, name=name, tool_call_id=call_id, status="error")
 
-        if decision != "allow":
-            approval_handler = getattr(ctx, "approval_handler", None)
-            approved = False
-            if decision == "require_approval" and callable(approval_handler):
-                # 取消可能让消费器在图提交结果前关闭流；记住这一项，
-                # 由消费器在取消收尾阶段确认 ToolMessage 已写入检查点。
-                ctx.pending_approval_tool_call = {"id": call_id, "name": name}
-                try:
-                    approved = approval_handler(name, call_id, event_args) is True
-                except Exception:
-                    # 授权通道出错时按拒绝处理，不能继续执行有副作用的工具。
-                    approved = False
+            if decision != "allow":
+                rejected = self._await_approval(ctx, decision, name, call_id, event_args, session)
+                if rejected is not None:
+                    return rejected
 
-            # 用户批准与取消可能同时到达；等待结束后必须再次检查。
+            self._emit({"type": "tool.start", "name": name, "call_id": call_id, "args": event_args})
+            started = time.perf_counter()
             try:
-                check_cancelled(ctx)
-            except TaskCancelledError:
-                # 取消恰好发生在审批等待期间时，模型已经发出了 tool_call。
-                # 必须先返回同一 call_id 的 ToolMessage，让检查点补齐这次调用；
-                # 否则下次复用会话时，兼容接口会因缺少工具结果而返回 HTTP 400。
-                if session is not None and name in {"edit_file", "edit_files"}:
-                    session.edit_pending = False
-                discard_approval_preview(ctx, call_id)
-                if session is not None and name in {"edit_file", "edit_files", "run_command"}:
-                    _close_repair(session, "cancelled", "修复已停止：用户取消了审批。")
-                message = "任务已取消，工具未执行。"
+                result = handler(request)
+            except Exception as exc:
+                if (
+                    session is not None
+                    and name in {"edit_file", "edit_files", "run_command"}
+                    and getattr(ctx, "cancel_event", None) is not None
+                    and ctx.cancel_event.is_set()
+                ):
+                    _close_repair(session, "cancelled", "修复已停止：用户取消了任务。")
                 self._emit({
                     "type": "tool.error",
                     "name": name,
                     "call_id": call_id,
-                    "message": message,
+                    "message": redact_sensitive_text(f"{type(exc).__name__}: {exc}"),
                     **_repair_payload(session),
                 })
-                return ToolMessage(
-                    content=message,
-                    name=name,
-                    tool_call_id=call_id,
-                    status="error",
-                )
-            except Exception:
-                if session is not None and name in {"edit_file", "edit_files"}:
-                    session.edit_pending = False
-                discard_approval_preview(ctx, call_id)
                 raise
-            if not approved:
-                if ctx is not None:
-                    ctx.pending_approval_tool_call = None
-                if session is not None and name in {"edit_file", "edit_files"}:
-                    session.edit_pending = False
-                discard_approval_preview(ctx, call_id)
-                if decision == "deny":
-                    message = f"工具 {name or '<未知>'} 没有风险登记，按默认拒绝策略未执行。"
-                elif callable(approval_handler):
-                    message = "用户未批准本次工具调用，工具未执行。"
-                else:
-                    message = "当前入口不支持单次授权，本次工具调用已拒绝。"
-                if session is not None and name in {"edit_file", "edit_files", "run_command"}:
-                    approval = getattr(ctx, "approval_results", {}).pop(call_id, "rejected")
-                    terminal = {
-                        "timed_out": ("timed_out", "修复已停止：编辑或检查审批超时。"),
-                        "cancelled": ("cancelled", "修复已停止：用户取消了审批。"),
-                    }.get(approval, ("rejected", "修复已停止：用户拒绝了编辑或检查。"))
-                    _close_repair(session, *terminal)
-                self._emit({
-                    "type": "tool.error",
-                    "name": name,
-                    "call_id": call_id,
-                    "message": message,
-                    **_repair_payload(session),
-                })
-                return ToolMessage(
-                    content=message,
-                    name=name,
-                    tool_call_id=call_id,
-                    status="error",
-                )
-
-            # 已获批准的调用会由正常工具链写入结果，无需取消补偿。
-            if ctx is not None:
-                ctx.pending_approval_tool_call = None
-
-        self._emit({
-            "type": "tool.start",
-            "name": name,
-            "call_id": call_id,
-            "args": event_args,
-        })
-
-        started = time.perf_counter()
-        try:
-            result = handler(request)
-        except Exception as exc:
-            if session is not None and name in {"edit_file", "edit_files", "run_command"} and getattr(ctx, "cancel_event", None) is not None and ctx.cancel_event.is_set():
-                _close_repair(session, "cancelled", "修复已停止：用户取消了任务。")
-            self._emit({
-                "type": "tool.error",
-                "name": name,
-                "call_id": call_id,
-                "message": _redact(f"{type(exc).__name__}: {exc}"),
-                **_repair_payload(session),
-            })
-            # 继续往外抛 —— 中间件不吞异常。
-            raise
         finally:
-            # handler 正常消费后为空；校验层提前返回或异常时也不能残留快照。
             discard_approval_preview(ctx, call_id)
-            if session is not None and name in {"edit_file", "edit_files"}:
+            if entered_pending:
                 session.edit_pending = False
 
         duration_ms = int((time.perf_counter() - started) * 1000)
-
         command_result = _command_result(ctx, call_id, result) if name == "run_command" else None
-        if session is not None and name in {"edit_file", "edit_files"}:
-            edit_status = getattr(ctx, "edit_results", {}).pop(call_id, "failed")
-            if edit_status == "succeeded":
-                session.edited_since_check = True
-            elif edit_status == "conflicted":
-                _close_repair(session, "conflicted", "修复已停止：文件在审批期间发生变化。")
-            else:
-                _close_repair(session, "edit_failed", "修复已停止：编辑未成功写入文件。")
-        if session is not None and name == "run_command" and command_result is not None:
-            session.attempts += 1
-            session.edited_since_check = False
-            status = command_result["status"]
-            if status == "succeeded":
-                _close_repair(session, "succeeded", "检查通过，修复完成。")
-            elif status == "timed_out":
-                _close_repair(session, "timed_out", "修复已停止：原检查命令超时。")
-            elif status == "cancelled":
-                _close_repair(session, "cancelled", "修复已停止：用户取消了原检查。")
-            elif session.attempts >= 3:
-                _close_repair(session, "failed", "修复未完成：三次验证后原检查仍失败。")
+        self._finalize_repair_and_audit(ctx, session, name, call_id, command_result)
 
-        if session is not None and getattr(ctx, "run_id", None):
-            try:
-                from runtime.storage import get_runtime_store
-                store = get_runtime_store()
-                if name == "run_command" and command_result is not None:
-                    store.mark_repair_change_group_checked(ctx.run_id, session.attempts)
-                store.update_repair_session(
-                    ctx.run_id, status=session.terminal_status or "running", attempts=session.attempts,
-                )
-            except Exception:
-                logger.exception("无法保存修复检查状态：%s", ctx.run_id)
-
-        # 没抛异常，但重试中间件可能把失败包成了一条 error 状态的 ToolMessage。
-        # 那种情况要报失败，不能报成功。
         backup_ids = getattr(ctx, "edit_backup_ids", {}).pop(call_id, None)
         if getattr(result, "status", None) == "error":
             self._emit({
                 "type": "tool.error",
                 "name": name,
                 "call_id": call_id,
-                "message": _redact(str(getattr(result, "content", ""))),
+                "message": redact_sensitive_text(str(getattr(result, "content", ""))),
                 "duration_ms": duration_ms,
                 "command_result": command_result,
                 **_repair_payload(session),
@@ -494,12 +293,167 @@ class EventBridgeMiddleware(AgentMiddleware):
             "call_id": call_id,
             "ok": True,
             "duration_ms": duration_ms,
-            "result_preview": _redact(_preview(result)),
+            "result_preview": redact_sensitive_text(_preview(result)),
             "command_result": command_result,
             "backup_ids": backup_ids,
             **_repair_payload(session),
         })
         return result
+
+    def _check_single_attempt_quota(self, ctx: object | None, name: str, call_id: str) -> ToolMessage | None:
+        """强制单次命令或单次依赖安装的原子调用上限。"""
+        if getattr(ctx, "single_command", False):
+            with ctx.command_attempt_lock:
+                blocked = ctx.command_attempted
+                if name == "run_command" and not blocked:
+                    ctx.command_attempted = True
+            if blocked:
+                message = "本轮单次命令已尝试，禁止继续调用工具或更换解释器重试；请直接报告首次尝试结果。"
+                self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": message})
+                return ToolMessage(content=message, name=name, tool_call_id=call_id, status="error")
+        if getattr(ctx, "single_install", False):
+            with ctx.command_attempt_lock:
+                attempted = ctx.command_attempted
+                allowed = name == "install_python_dependency" or decide_tool_permission(name, allow_write=False) == "allow"
+                if name == "install_python_dependency" and not attempted:
+                    ctx.command_attempted = True
+            if attempted or not allowed:
+                message = "本轮仅允许一次 install_python_dependency；其他有副作用工具或后续工具调用未执行。"
+                self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": message})
+                return ToolMessage(content=message, name=name, tool_call_id=call_id, status="error")
+        return None
+
+    def _check_repair_policy(
+        self, ctx: object | None, name: str, args: dict[str, Any], call_id: str,
+    ) -> tuple[object | None, ToolMessage | None]:
+        """加锁校验受控修复规则，并在通过后原子占住 edit_pending。"""
+        session = getattr(ctx, "repair_session", None)
+        session_lock = getattr(session, "_lock", None)
+        with (session_lock if session_lock is not None else nullcontext()):
+            repair_error = _repair_error(ctx, name, args)
+            if not repair_error and session is not None and name in {"edit_file", "edit_files"}:
+                session.edit_pending = True
+        if not repair_error:
+            return session, None
+        deferred = (
+            session is not None
+            and not session.terminal_status
+            and (
+                name in {"edit_file", "edit_files"}
+                and (session.edit_pending or session.edited_since_check)
+                or name == "run_command"
+                and session.edit_pending
+                and not session.edited_since_check
+            )
+        )
+        if session is not None and not deferred:
+            _close_repair(session, "policy_blocked", f"修复已停止：{repair_error}")
+        self._emit({
+            "type": "tool.error", "name": name, "call_id": call_id,
+            "message": repair_error, **_repair_payload(session),
+        })
+        return session, ToolMessage(content=repair_error, name=name, tool_call_id=call_id, status="error")
+
+    @staticmethod
+    def _prepare_preview(
+        ctx: object | None, name: str, call_id: str, args: dict[str, Any],
+    ) -> tuple[dict[str, Any], str | None]:
+        """生成不落盘的审批预览参数。"""
+        try:
+            approval_preview = prepare_approval_preview(name, call_id, args, ctx)
+        except Exception as exc:
+            return {}, redact_sensitive_text(f"无法生成编辑预览：{type(exc).__name__}: {exc}")
+        return approval_preview.args, approval_preview.error
+
+    def _await_approval(
+        self, ctx: object | None, decision: str, name: str, call_id: str,
+        event_args: dict[str, Any], session: object | None,
+    ) -> ToolMessage | None:
+        """执行逐次审批等待，并在取消或拒绝时返回匹配的 ToolMessage。"""
+        approval_handler = getattr(ctx, "approval_handler", None)
+        approved = False
+        if decision == "require_approval" and callable(approval_handler):
+            ctx.pending_approval_tool_call = {"id": call_id, "name": name}
+            try:
+                approved = approval_handler(name, call_id, event_args) is True
+            except Exception:
+                approved = False
+        try:
+            check_cancelled(ctx)
+        except TaskCancelledError:
+            if session is not None and name in {"edit_file", "edit_files", "run_command"}:
+                _close_repair(session, "cancelled", "修复已停止：用户取消了审批。")
+            message = "任务已取消，工具未执行。"
+            self._emit({
+                "type": "tool.error", "name": name, "call_id": call_id,
+                "message": message, **_repair_payload(session),
+            })
+            return ToolMessage(content=message, name=name, tool_call_id=call_id, status="error")
+
+        if not approved:
+            if ctx is not None:
+                ctx.pending_approval_tool_call = None
+            if decision == "deny":
+                message = f"工具 {name or '<未知>'} 没有风险登记，按默认拒绝策略未执行。"
+            elif callable(approval_handler):
+                message = "用户未批准本次工具调用，工具未执行。"
+            else:
+                message = "当前入口不支持单次授权，本次工具调用已拒绝。"
+            if session is not None and name in {"edit_file", "edit_files", "run_command"}:
+                approval = getattr(ctx, "approval_results", {}).pop(call_id, "rejected")
+                terminal = {
+                    "timed_out": ("timed_out", "修复已停止：编辑或检查审批超时。"),
+                    "cancelled": ("cancelled", "修复已停止：用户取消了审批。"),
+                }.get(approval, ("rejected", "修复已停止：用户拒绝了编辑或检查。"))
+                _close_repair(session, *terminal)
+            self._emit({
+                "type": "tool.error", "name": name, "call_id": call_id,
+                "message": message, **_repair_payload(session),
+            })
+            return ToolMessage(content=message, name=name, tool_call_id=call_id, status="error")
+
+        if ctx is not None:
+            ctx.pending_approval_tool_call = None
+        return None
+
+    @staticmethod
+    def _finalize_repair_and_audit(
+        ctx: object | None, session: object | None, name: str, call_id: str,
+        command_result: dict[str, Any] | None,
+    ) -> None:
+        """根据工具执行回执更新修复状态并持久化。"""
+        if session is None:
+            return
+        if name in {"edit_file", "edit_files"}:
+            edit_status = getattr(ctx, "edit_results", {}).pop(call_id, "failed")
+            if edit_status == "succeeded":
+                session.edited_since_check = True
+            elif edit_status == "conflicted":
+                _close_repair(session, "conflicted", "修复已停止：文件在审批期间发生变化。")
+            else:
+                _close_repair(session, "edit_failed", "修复已停止：编辑未成功写入文件。")
+        if name == "run_command" and command_result is not None:
+            session.attempts += 1
+            session.edited_since_check = False
+            status = command_result["status"]
+            if status == "succeeded":
+                _close_repair(session, "succeeded", "检查通过，修复完成。")
+            elif status == "timed_out":
+                _close_repair(session, "timed_out", "修复已停止：原检查命令超时。")
+            elif status == "cancelled":
+                _close_repair(session, "cancelled", "修复已停止：用户取消了原检查。")
+            elif session.attempts >= 3:
+                _close_repair(session, "failed", "修复未完成：三次验证后原检查仍失败。")
+        if getattr(ctx, "run_id", None):
+            try:
+                store = resolve_runtime_store(ctx)
+                if name == "run_command" and command_result is not None:
+                    store.mark_repair_change_group_checked(ctx.run_id, session.attempts)
+                store.update_repair_session(
+                    ctx.run_id, status=session.terminal_status or "running", attempts=session.attempts,
+                )
+            except Exception:
+                logger.exception("无法保存修复检查状态：%s", ctx.run_id)
 
     # ---------- 发事件 ----------
 

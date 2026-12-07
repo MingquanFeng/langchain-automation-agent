@@ -575,3 +575,39 @@ def test_stale_revision_and_duplicate_content_are_rejected(monkeypatch, tmp_path
             memory_id=created["id"],
             expected_revision=created["revision"],
         )
+
+
+def test_updating_expired_memory_via_api_returns_404(monkeypatch):
+    """PUT /memories/{id} 修改已过期记忆时应返回 404，而不是 422。"""
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    import runtime.server as server_mod
+    from agent import memory as memory_mod
+
+    store = InMemoryStore()
+    now = [datetime(2026, 12, 1, tzinfo=timezone.utc)]
+    monkeypatch.setattr(memory_mod, "_utc_now", lambda: now[0])
+    monkeypatch.setattr(server_mod, "get_agent", lambda: SimpleNamespace(store=store))
+
+    created = save_memory_record(
+        store,
+        scope="project",
+        memory_kind="fact",
+        content="临时事实",
+        source="settings",
+        expiration_policy="30_days",
+    )
+    now[0] = now[0] + timedelta(days=31)
+
+    with TestClient(server_mod.app) as client:
+        response = client.put(
+            f"/memories/{created['id']}",
+            json={
+                "scope": "project",
+                "memory_type": "fact",
+                "content": "新内容",
+                "expected_revision": created["revision"],
+            },
+        )
+    assert response.status_code == 404

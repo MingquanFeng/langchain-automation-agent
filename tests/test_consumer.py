@@ -150,9 +150,9 @@ def test_empty_model_answer_emits_error_instead_of_success():
     script = r'''
 const fs = require("node:fs");
 const assert = require("node:assert/strict");
-const html = fs.readFileSync("desktop/web/workbench.html", "utf8");
-const handler = html.slice(html.indexOf("    function showEvent(event) {"),
-                           html.indexOf("    function connect() {"));
+const html = fs.readFileSync("desktop/web/workbench.js", "utf8");
+const handler = html.slice(html.indexOf("function showEvent(event) {"),
+                           html.indexOf("function connect() {"));
 let activeRunId = "run-consumer", currentAssistantBubble = {};
 let state = "running", approvalsClosed = false, recoveryRequest = 0;
 const input = { disabled: true, focus() {} };
@@ -165,8 +165,8 @@ function closePendingApprovals() { approvalsClosed = true; }
 function finishToolRecordGroup() {}
 function finishCurrentTask(value) { state = value; }
 function loadSidebarThreads() {}
-eval(html.slice(html.indexOf("    function setBusy(busy) {"),
-                html.indexOf("    function scrollToBottom() {")));
+eval(html.slice(html.indexOf("function setBusy(busy) {"),
+                html.indexOf("function scrollToBottom() {")));
 eval(handler);
 const event = JSON.parse(fs.readFileSync(0, "utf8"));
 // 非终态警告不能打断正在运行的任务。
@@ -337,9 +337,9 @@ def test_workbench_shows_report_check_failure_as_error():
     script = r'''
 const fs = require("node:fs");
 const assert = require("node:assert/strict");
-const html = fs.readFileSync("desktop/web/workbench.html", "utf8");
-const handler = html.slice(html.indexOf("    function showEvent(event) {"),
-                           html.indexOf("    function connect() {"));
+const html = fs.readFileSync("desktop/web/workbench.js", "utf8");
+const handler = html.slice(html.indexOf("function showEvent(event) {"),
+                           html.indexOf("function connect() {"));
 let activeRunId = "r", currentAssistantBubble = null, taskState = "running";
 let noticeLevel = "";
 const input = { focus() {} };
@@ -371,11 +371,11 @@ def test_workbench_exposes_report_path_and_location_button():
     script = r'''
 const fs = require("node:fs");
 const assert = require("node:assert/strict");
-const html = fs.readFileSync("desktop/web/workbench.html", "utf8");
-const extractSrc = html.slice(html.indexOf("    function extractVerifiedReportPath(text) {"),
-                              html.indexOf("    function revealWorkspaceFile(path) {"));
-const handler = html.slice(html.indexOf("    function showEvent(event) {"),
-                           html.indexOf("    function connect() {"));
+const html = fs.readFileSync("desktop/web/workbench.js", "utf8");
+const extractSrc = html.slice(html.indexOf("function extractVerifiedReportPath(text) {"),
+                              html.indexOf("function revealWorkspaceFile(path) {"));
+const handler = html.slice(html.indexOf("function showEvent(event) {"),
+                           html.indexOf("function connect() {"));
 let activeRunId = "r", currentAssistantBubble = null, taskState = "running";
 let noticeText = "", noticeLevel = "", locatedPath = "";
 const input = { focus() {} };

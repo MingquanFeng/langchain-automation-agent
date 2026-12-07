@@ -59,7 +59,8 @@ from langchain.tools import ToolRuntime, tool
 from agent.config import RUNTIME
 
 # AgentContext：约束 ToolRuntime.context 的真实类型，避免运行时序列化按 None 处理。
-from agent.context import AgentContext
+from agent.context import AgentContext, resolve_runtime_store
+from agent.redaction import redact_sensitive_text, redact_value
 from agent.workspace import workspace_scope
 
 # 复用文件工具的沙箱、敏感路径判断和原子写实现，确保安全规则一致。
@@ -160,6 +161,8 @@ def _read_editable(path: str) -> tuple[Path | None, str | None, str]:
             raw = handle.read(MAX_EDIT_BYTES + 1)
     except OSError as exc:
         return None, None, f"无法读取 {path}：{type(exc).__name__}: {exc}"
+    if len(raw) > MAX_EDIT_BYTES:
+        return None, None, f"文件超过 {MAX_EDIT_BYTES} 字节编辑上限。"
     if b"\x00" in raw[:8192]:
         return None, None, f"{path} 是二进制文件，不能用文本编辑工具修改。"
     try:
@@ -255,8 +258,7 @@ def _prune_backups() -> None:
     try:
         workspace = str(files_mod.workspace_root())
         # 未完成的多文件组在异常退出后仍需原始备份；查询失败时保守地跳过清理。
-        from runtime.storage import get_runtime_store
-        protected = get_runtime_store().protected_repair_backup_ids(workspace)
+        protected = resolve_runtime_store().protected_repair_backup_ids(workspace)
         backups = []
         for candidate in BACKUP_DIR.glob("*.json"):
             try:
@@ -472,20 +474,6 @@ def validate_prepared_edit_group(group: _PreparedGroup) -> str:
     return ""
 
 
-def _redact(value: object) -> str:
-    """延迟导入运行时脱敏模块，避免工具装配阶段形成循环依赖。"""
-    from runtime.redaction import redact_sensitive_text
-
-    return redact_sensitive_text(value)
-
-
-def _redact_value(value: Any) -> Any:
-    """延迟导入运行时脱敏模块，递归清理审批展示参数。"""
-    from runtime.redaction import redact_value
-
-    return redact_value(value)
-
-
 def prepare_approval_preview(
     tool_name: str,
     call_id: str,
@@ -498,7 +486,7 @@ def prepare_approval_preview(
     elif tool_name == "edit_files":
         group, err = _prepare_edit_group(args.get("edits"))
         if group is None:
-            return ApprovalPreview(args={"files": []}, error=_redact(err))
+            return ApprovalPreview(args={"files": []}, error=redact_sensitive_text(err))
         key = _key(context, call_id)
         if key is None:
             return ApprovalPreview(args={"files": []}, error="缺少审批上下文，不能准备整组编辑。")
@@ -507,28 +495,28 @@ def prepare_approval_preview(
         return ApprovalPreview(args={
             "files": [{"path": change.path, "summary": change.summary} for change in group.changes],
             "summary": f"修改 {len(group.changes)} 个文件",
-            "diff": _redact("\n\n".join(change.diff for change in group.changes)),
+            "diff": redact_sensitive_text("\n\n".join(change.diff for change in group.changes)),
         })
     elif tool_name == "restore_file_backup":
         change, err = _prepare_restore(args)
     elif tool_name == "run_command":
         display, err = prepare_command_preview(args)
-        return ApprovalPreview(args=display, error=_redact(err) if err else None)
+        return ApprovalPreview(args=display, error=redact_sensitive_text(err) if err else None)
     elif tool_name == "install_python_dependency":
         display, err = prepare_install_preview(args)
-        return ApprovalPreview(args=display, error=_redact(err) if err else None)
+        return ApprovalPreview(args=display, error=redact_sensitive_text(err) if err else None)
     else:
-        return ApprovalPreview(args=_redact_value(dict(args)))
+        return ApprovalPreview(args=redact_value(dict(args)))
     if change is None:
         return ApprovalPreview(
-            args=_redact_value({"path": args.get("path", "")}),
-            error=_redact(err) if err else None,
+            args=redact_value({"path": args.get("path", "")}),
+            error=redact_sensitive_text(err) if err else None,
         )
     _store_prepared(context, call_id, change)
     display = {
         "path": change.path,
         "summary": change.summary,
-        "diff": _redact(change.diff),
+        "diff": redact_sensitive_text(change.diff),
     }
     if change.source_backup_id:
         display["backup_id"] = change.source_backup_id
@@ -578,9 +566,7 @@ def _execute_prepared_group(
     if error:
         return error
 
-    from runtime.storage import get_runtime_store
-
-    store = get_runtime_store()
+    store = resolve_runtime_store(context)
     group_id = uuid.uuid4().hex
     files = [{
         "path": change.path,
@@ -735,8 +721,7 @@ def edit_file(
             backup_ids = getattr(context, "edit_backup_ids", {}).get(call_id)
             if backup_ids and getattr(context, "run_id", None):
                 try:
-                    from runtime.storage import get_runtime_store
-                    get_runtime_store().update_repair_session(context.run_id, backup_id=backup_ids[0])
+                    resolve_runtime_store(context).update_repair_session(context.run_id, backup_id=backup_ids[0])
                 except Exception:
                     logger.exception("无法保存修复备份标识：%s", context.run_id)
         elif "等待批准期间发生了变化" in result:

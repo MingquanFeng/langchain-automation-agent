@@ -207,29 +207,14 @@ fn persist_working_directories(
     settings_path: &std::path::Path,
     directories: &[PathBuf],
 ) -> Result<(), String> {
-    // 旧配置只有一行。继续每行保存一个规范路径，首行代表上次使用的目录。
-    // 临时文件写完再替换，退出或磁盘写满时仍可读取原清单。
-    let temporary = settings_path.with_extension(format!("{}.tmp", std::process::id()));
-    let save = || -> std::io::Result<()> {
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
-        for directory in directories {
-            writeln!(file, "{}", directory.display())?;
-        }
-        file.sync_all()?;
-        fs::rename(&temporary, settings_path)
-    };
-    if let Err(error) = save() {
-        let _ = fs::remove_file(&temporary);
-        return Err(format!("无法保存工作目录：{error}"));
+    use std::fmt::Write as _;
+
+    let mut contents = String::new();
+    for directory in directories {
+        let _ = writeln!(contents, "{}", directory.display());
     }
-    Ok(())
+    write_private_config(settings_path, &contents)
+        .map_err(|error| error.replace("模型配置", "工作目录"))
 }
 
 #[cfg(test)]
@@ -562,15 +547,9 @@ fn migrate_legacy_model_defaults(config_path: &PathBuf) -> Result<(), String> {
     if contents.lines().any(|line| line == "# AXU_MODEL_SETTINGS_V1") {
         return Ok(());
     }
-    let value = |name: &str| {
-        contents.lines().find_map(|line| {
-            let (key, value) = line.split_once('=')?;
-            (key.trim() == name).then_some(value.trim())
-        })
-    };
-    if value("LLM_PROVIDER") != Some("deepseek")
-        || value("LLM_MODEL") != Some("deepseek-chat")
-        || value("LLM_BASE_URL").is_some_and(|base_url| !base_url.is_empty())
+    if config_value(&contents, "LLM_PROVIDER") != Some("deepseek")
+        || config_value(&contents, "LLM_MODEL") != Some("deepseek-chat")
+        || config_value(&contents, "LLM_BASE_URL").is_some_and(|base_url| !base_url.is_empty())
     {
         return Ok(());
     }

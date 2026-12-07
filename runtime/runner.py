@@ -142,12 +142,14 @@ def run_task(
 
     # notify_channel 从全局配置取，
     # 保证所有入口的通知走同一个渠道。
+    store = get_runtime_store()
     ctx = AgentContext(
         task_name=task_name or instruction[:30],
         trigger=trigger,
         allow_write=allow_write,
         notify_channel=RUNTIME.notify_channel,
         cancel_event=cancel_event,
+        runtime_store=store,
     )
 
     # --------------------------------------------------------

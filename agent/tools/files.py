@@ -338,28 +338,42 @@ def _walk_visible(root: Path, stats: _ScanStats):
         yield Path(current), dirnames, sorted(filenames)
 
 
+def _is_visible_file(root: Path, candidate: Path, stats: _ScanStats) -> bool:
+    """判断普通文件是否可见、未越界且不属于敏感或运行时隐藏文件。"""
+    if _is_hidden(candidate):
+        return False
+    try:
+        if not candidate.is_file():
+            return False
+        resolved = candidate.resolve()
+        if not (resolved.is_relative_to(root) and resolved.is_relative_to(workspace_root())):
+            return False
+    except (OSError, RuntimeError):
+        return False
+    if _is_sensitive_file(candidate) or _is_sensitive_file(resolved):
+        stats.skipped_sensitive = True
+        return False
+    return True
+
+
 def _iter_visible_files(root: Path, stats: _ScanStats):
     """产生扫描根目录内可读取的普通文件，不跟随越界软链接。"""
     for current, _, filenames in _walk_visible(root, stats):
         for filename in filenames:
             candidate = current / filename
-            if _is_hidden(candidate):
-                continue
-            try:
-                if not candidate.is_file():
-                    continue
-                resolved = candidate.resolve()
-                if not (
-                    resolved.is_relative_to(root)
-                    and resolved.is_relative_to(workspace_root())
-                ):
-                    continue
-            except (OSError, RuntimeError):
-                continue
-            if _is_sensitive_file(candidate) or _is_sensitive_file(resolved):
-                stats.skipped_sensitive = True
-                continue
-            yield candidate
+            if _is_visible_file(root, candidate, stats):
+                yield candidate
+
+
+def _describe_visible(paths: list[Path]) -> list[str]:
+    """格式化文件描述，跳过扫描后被并发删除的文件。"""
+    lines = []
+    for path in paths:
+        try:
+            lines.append(_describe(path))
+        except FileNotFoundError:
+            continue
+    return lines
 
 
 def _list_matching_files(
@@ -586,22 +600,8 @@ def directory_tree(
 
         for name, is_dir in entries:
             candidate = current / name
-            if not is_dir:
-                if _is_hidden(candidate):
-                    continue
-                try:
-                    resolved = candidate.resolve()
-                    if not (
-                        candidate.is_file()
-                        and resolved.is_relative_to(root)
-                        and resolved.is_relative_to(workspace_root())
-                    ):
-                        continue
-                except (OSError, RuntimeError):
-                    continue
-                if _is_sensitive_file(candidate) or _is_sensitive_file(resolved):
-                    stats.skipped_sensitive = True
-                    continue
+            if not is_dir and not _is_visible_file(root, candidate, stats):
+                continue
 
             entry_depth = depth + 1
             if entry_depth > max_depth:
@@ -663,7 +663,10 @@ def search_files(query: str, path: str = ".", max_results: int = 100) -> str:
 
     if not matches:
         return f"没有找到名称包含 {query!r} 的文件。" + _scan_filter_note(stats)
-    output = "\n".join(_describe(candidate) for candidate in matches)
+    lines = _describe_visible(matches)
+    if not lines:
+        return f"没有找到名称包含 {query!r} 的文件。" + _scan_filter_note(stats)
+    output = "\n".join(lines)
     if has_more:
         output += f"\n\n（匹配超过 {max_results} 个，只返回前 {max_results} 个。）"
     return output + _scan_filter_note(stats)
@@ -770,13 +773,7 @@ def list_files(pattern: str = "*", max_results: int = MAX_LIST_ROWS) -> str:
     if not shown:
         return f"没有匹配 {pattern} 的文件。{filter_note}"
 
-    lines = []
-    for path in shown:
-        try:
-            lines.append(_describe(path))
-        except FileNotFoundError:
-            # 扫描后文件可能被其他进程删除，目录清单应继续返回其余文件。
-            continue
+    lines = _describe_visible(shown)
     if not lines:
         return f"没有匹配 {pattern} 的文件。{filter_note}"
     out = "\n".join(lines)
@@ -924,12 +921,22 @@ def read_json(path: str) -> str:
         return "出于安全原因，不能读取敏感配置或密钥文件。"
     if not target.exists():
         return f"文件不存在：{path}"
+    if target.is_dir():
+        return f"{path} 是目录，不是文件。"
     if target.name in BLOCKED_NAMES:
         return f"{path} 是运行时自己的数据库（含记忆库），不能读取。"
 
-    raw = _read_text(target)
+    size = target.stat().st_size
+    with target.open("rb") as handle:
+        raw = handle.read(MAX_READ_BYTES + 1)
+    if b"\x00" in raw[:8192]:
+        return f"{target.name} 是二进制文件（{size} 字节），无法作为 JSON 读取。"
+    if len(raw) > MAX_READ_BYTES:
+        return f"JSON 文件超过 {MAX_READ_BYTES} 字节读取上限，请改用 read_file 分段读取。"
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(raw.decode("utf-8"))
+    except UnicodeDecodeError:
+        return f"{path} 不是有效的 UTF-8 文本，无法作为 JSON 解析。"
     except json.JSONDecodeError as exc:
         return (
             f"{path} 不是合法的 JSON：{exc.msg}"

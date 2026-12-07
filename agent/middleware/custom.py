@@ -178,15 +178,6 @@ class ContextInjectionMiddleware(AgentMiddleware):
         ))
         ctx.command_attempted = False
 
-    def before_model(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
-        """
-        保留兼容钩子，但不再向对话注入助手消息。
-
-        旧实现会在用户消息后插入 context_hint，部分兼容模型因此返回空正文。
-        权限由 wrap_model_call 的系统上下文传达，实际执行仍由工具守卫控制。
-        """
-        return None
-
     def wrap_model_call(self, request, handler):
         """
         包裹模型调用：改写请求的系统提示词，再交给下游执行。
@@ -364,7 +355,7 @@ class TimingMiddleware(AgentMiddleware):
             print("本轮 token 用量不可用（未提供运行上下文）")
             return None
         ctx = _ctx(runtime)
-        from runtime.redaction import redact_sensitive_text
+        from ..redaction import redact_sensitive_text
         task_label = redact_sensitive_text(ctx.task_name)
         metrics = ctx.metrics.snapshot()
         if metrics["total_tokens"] is not None:

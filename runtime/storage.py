@@ -965,16 +965,8 @@ class RuntimeStore:
         result = []
         for row in rows:
             item = dict(row)
-            try:
-                argv = json.loads(item["argv"])
-            except (TypeError, json.JSONDecodeError):
-                argv = []
-            item["argv"] = argv if isinstance(argv, list) and all(isinstance(value, str) for value in argv) else []
-            try:
-                backups = json.loads(item.pop("backup_ids") or "[]")
-            except (TypeError, json.JSONDecodeError):
-                backups = []
-            item["repair_backup_ids"] = backups if isinstance(backups, list) and all(isinstance(value, str) for value in backups) else []
+            item["argv"] = self._safe_json_string_list(item["argv"])
+            item["repair_backup_ids"] = self._safe_json_string_list(item.pop("backup_ids"))
             sessions = related_by_call.get(item["call_id"], [])
             if sessions:
                 item["repair_rounds"] = sum(session["attempts"] for session in sessions)
@@ -1067,6 +1059,15 @@ class RuntimeStore:
             return "thread_id NOT IN (SELECT thread_id FROM thread_workspaces)", ()
         return "thread_id IN (SELECT thread_id FROM thread_workspaces WHERE workspace = ?)", (workspace,)
 
+    _RUN_SELECT_COLUMNS = (
+        "run_id, thread_id, task_name, trigger_source, instruction, "
+        "status, output, error, started_at, finished_at, "
+        "duration_ms, message_count, resume_source_run_id, "
+        "model_calls, model_errors, model_duration_ms, input_tokens, "
+        "output_tokens, total_tokens, tool_calls, tool_errors, tool_duration_ms, "
+        "model_provider, model_name"
+    )
+
     def list_runs(self, *, limit: int = 50, offset: int = 0, workspace: str | None = None) -> list[dict]:
         """按开始时间倒序分页读取运行历史。
 
@@ -1082,12 +1083,7 @@ class RuntimeStore:
         with self._connect() as connection:
             rows = connection.execute(
                 f"""
-                SELECT run_id, thread_id, task_name, trigger_source, instruction,
-                       status, output, error, started_at, finished_at,
-                       duration_ms, message_count, resume_source_run_id,
-                       model_calls, model_errors, model_duration_ms, input_tokens,
-                       output_tokens, total_tokens, tool_calls, tool_errors, tool_duration_ms,
-                       model_provider, model_name
+                SELECT {self._RUN_SELECT_COLUMNS}
                 FROM agent_runs
                 WHERE {scope}
                 ORDER BY started_at DESC, rowid DESC
@@ -1146,13 +1142,7 @@ class RuntimeStore:
         scope, params = self._run_scope(workspace)
         with self._connect() as connection:
             row = connection.execute(
-                f"""SELECT run_id, thread_id, task_name, trigger_source, instruction,
-                           status, output, error, started_at, finished_at,
-                           duration_ms, message_count, resume_source_run_id,
-                           model_calls, model_errors, model_duration_ms, input_tokens,
-                           output_tokens, total_tokens, tool_calls, tool_errors, tool_duration_ms,
-                           model_provider, model_name
-                    FROM agent_runs WHERE run_id = ? AND {scope}""",
+                f"SELECT {self._RUN_SELECT_COLUMNS} FROM agent_runs WHERE run_id = ? AND {scope}",
                 (run_id, *params),
             ).fetchone()
         return self._serialize_run(row) if row is not None else None
@@ -1179,6 +1169,35 @@ class RuntimeStore:
                 "SELECT 1 FROM repair_sessions WHERE repair_run_id = ? LIMIT 1", (run_id,),
             ).fetchone() is not None
 
+    @staticmethod
+    def _delete_run_children(connection: sqlite3.Connection, run_ids: list[str]) -> None:
+        """按批清理运行记录关联的 6 张子表，避免触发 SQLite 变量数上限。"""
+        for index in range(0, len(run_ids), 400):
+            batch = run_ids[index : index + 400]
+            placeholders = ",".join("?" for _ in batch)
+            connection.execute(
+                f"DELETE FROM repair_change_files WHERE group_id IN "
+                f"(SELECT group_id FROM repair_change_groups WHERE repair_run_id IN ({placeholders}))",
+                batch,
+            )
+            connection.execute(
+                f"DELETE FROM repair_change_groups WHERE repair_run_id IN ({placeholders})", batch,
+            )
+            connection.execute(
+                f"DELETE FROM command_executions WHERE run_id IN ({placeholders}) OR repair_source_run_id IN ({placeholders})",
+                (*batch, *batch),
+            )
+            connection.execute(
+                f"DELETE FROM approval_decisions WHERE run_id IN ({placeholders})", batch,
+            )
+            connection.execute(
+                f"DELETE FROM run_call_records WHERE run_id IN ({placeholders})", batch,
+            )
+            connection.execute(
+                f"DELETE FROM repair_sessions WHERE repair_run_id IN ({placeholders}) OR source_run_id IN ({placeholders})",
+                (*batch, *batch),
+            )
+
     def delete_run(self, run_id: str, *, workspace: str | None = None) -> bool:
         """删除一条运行记录，不修改它所属会话的 Checkpointer。"""
         self.initialize()
@@ -1196,23 +1215,7 @@ class RuntimeStore:
             ).fetchone()
             if active_repair is not None:
                 return False
-            connection.execute(
-                "DELETE FROM repair_change_files WHERE group_id IN "
-                "(SELECT group_id FROM repair_change_groups WHERE repair_run_id = ?)", (run_id,),
-            )
-            connection.execute(
-                "DELETE FROM repair_change_groups WHERE repair_run_id = ?", (run_id,),
-            )
-            connection.execute(
-                "DELETE FROM command_executions WHERE run_id = ? OR repair_source_run_id = ?",
-                (run_id, run_id),
-            )
-            connection.execute("DELETE FROM approval_decisions WHERE run_id = ?", (run_id,))
-            connection.execute("DELETE FROM run_call_records WHERE run_id = ?", (run_id,))
-            connection.execute(
-                "DELETE FROM repair_sessions WHERE repair_run_id = ? OR source_run_id = ?",
-                (run_id, run_id),
-            )
+            self._delete_run_children(connection, [run_id])
             cursor = connection.execute(
                 f"DELETE FROM agent_runs WHERE run_id = ? AND status != 'running' AND {scope}",
                 (run_id, *params),
@@ -1258,29 +1261,7 @@ class RuntimeStore:
                 "SELECT run_id FROM agent_runs WHERE thread_id = ?", (thread_id,),
             )]
             if run_ids:
-                placeholders = ",".join("?" for _ in run_ids)
-                connection.execute(
-                    f"DELETE FROM repair_change_files WHERE group_id IN "
-                    f"(SELECT group_id FROM repair_change_groups WHERE repair_run_id IN ({placeholders}))",
-                    run_ids,
-                )
-                connection.execute(
-                    f"DELETE FROM repair_change_groups WHERE repair_run_id IN ({placeholders})", run_ids,
-                )
-                connection.execute(
-                    f"DELETE FROM command_executions WHERE run_id IN ({placeholders}) OR repair_source_run_id IN ({placeholders})",
-                    (*run_ids, *run_ids),
-                )
-                connection.execute(
-                    f"DELETE FROM approval_decisions WHERE run_id IN ({placeholders})", run_ids,
-                )
-                connection.execute(
-                    f"DELETE FROM run_call_records WHERE run_id IN ({placeholders})", run_ids,
-                )
-                connection.execute(
-                    f"DELETE FROM repair_sessions WHERE repair_run_id IN ({placeholders}) OR source_run_id IN ({placeholders})",
-                    (*run_ids, *run_ids),
-                )
+                self._delete_run_children(connection, run_ids)
             connection.execute("DELETE FROM thread_workspaces WHERE thread_id = ?", (thread_id,))
             cursor = connection.execute(
                 "DELETE FROM agent_runs WHERE thread_id = ?", (thread_id,)
@@ -1288,39 +1269,25 @@ class RuntimeStore:
             return cursor.rowcount
 
     def clear_runs(self, *, workspace: str | None = None) -> int:
-        """清空运行记录，保留任务定义与会话 Checkpointer。"""
+        """清空运行记录，保留任务定义与会话 Checkpointer，并跳过活跃修复来源记录。"""
         self.initialize()
         scope, params = self._run_scope(workspace)
+        active_repair_guard = (
+            "run_id NOT IN (SELECT rs.source_run_id FROM repair_sessions rs "
+            "JOIN agent_runs rr ON rr.run_id = rs.repair_run_id WHERE rr.status = 'running')"
+        )
         with self._connect() as connection:
             run_ids = [row["run_id"] for row in connection.execute(
-                f"SELECT run_id FROM agent_runs WHERE status != 'running' AND {scope}", params,
+                f"SELECT run_id FROM agent_runs WHERE status != 'running' AND {active_repair_guard} AND {scope}",
+                params,
             )]
             if run_ids:
-                placeholders = ",".join("?" for _ in run_ids)
-                connection.execute(
-                    f"DELETE FROM repair_change_files WHERE group_id IN "
-                    f"(SELECT group_id FROM repair_change_groups WHERE repair_run_id IN ({placeholders}))",
-                    run_ids,
-                )
-                connection.execute(
-                    f"DELETE FROM repair_change_groups WHERE repair_run_id IN ({placeholders})", run_ids,
-                )
-                connection.execute(
-                    f"DELETE FROM command_executions WHERE run_id IN ({placeholders}) OR repair_source_run_id IN ({placeholders})",
-                    (*run_ids, *run_ids),
-                )
-                connection.execute(
-                    f"DELETE FROM approval_decisions WHERE run_id IN ({placeholders})", run_ids,
-                )
-                connection.execute(
-                    f"DELETE FROM run_call_records WHERE run_id IN ({placeholders})", run_ids,
-                )
-                connection.execute(
-                    f"DELETE FROM repair_sessions WHERE repair_run_id IN ({placeholders}) OR source_run_id IN ({placeholders})",
-                    (*run_ids, *run_ids),
-                )
-            cursor = connection.execute(f"DELETE FROM agent_runs WHERE status != 'running' AND {scope}", params)
-            return cursor.rowcount
+                self._delete_run_children(connection, run_ids)
+                for index in range(0, len(run_ids), 400):
+                    batch = run_ids[index : index + 400]
+                    placeholders = ",".join("?" for _ in batch)
+                    connection.execute(f"DELETE FROM agent_runs WHERE run_id IN ({placeholders})", batch)
+            return len(run_ids)
 
     @staticmethod
     def _serialize_run(row: sqlite3.Row) -> dict:

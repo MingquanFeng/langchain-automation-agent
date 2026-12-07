@@ -21,7 +21,8 @@ from typing import Any
 from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
 
-from ..context import AgentContext, TaskCancelledError, check_cancelled
+from ..context import AgentContext, TaskCancelledError, check_cancelled, resolve_runtime_store
+from ..redaction import redact_sensitive_text
 from . import files as files_mod
 
 
@@ -33,13 +34,6 @@ _CARGO_SUBCOMMANDS = frozenset({"check", "test", "build", "clippy"})
 _NODE_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
 _PACKAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 _PACKAGE_VERSION = re.compile(r"[0-9][A-Za-z0-9.!+_-]{0,63}")
-
-
-def _redact(value: object) -> str:
-    """延迟导入运行时模块，避免 Agent 装配阶段与 runner 形成循环依赖。"""
-    from runtime.redaction import redact_sensitive_text
-
-    return redact_sensitive_text(value)
 
 
 class CommandValidationError(ValueError):
@@ -205,7 +199,7 @@ def prepare_command_preview(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
         if shutil.which(executable, path=environment_path) is None:
             return {"argv": []}, f"当前环境未找到 {executable}，请安装并配置后再运行检查。"
     preview = {
-        "argv": [_redact(item) for item in normalized],
+        "argv": [redact_sensitive_text(item) for item in normalized],
         "cwd": str(resolved_cwd.relative_to(_workspace_root())) or ".",
         "timeout_seconds": timeout_seconds,
         "category": category,
@@ -216,7 +210,7 @@ def prepare_command_preview(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
             scripts = _manifest_scripts(project_root)
             script_names = (f"pre{argv[2]}", argv[2], f"post{argv[2]}")
             script_text = "\n".join(f"{name}: {scripts[name]}" for name in script_names if name in scripts)
-            preview["project_script"] = _redact(script_text[:2048]) + ("\n[脚本预览已截断]" if len(script_text) > 2048 else "")
+            preview["project_script"] = redact_sensitive_text(script_text[:2048]) + ("\n[脚本预览已截断]" if len(script_text) > 2048 else "")
     return preview, ""
 
 
@@ -361,12 +355,74 @@ def _run_process(argv: list[str], cwd: Path, timeout_seconds: int, context: Agen
         reader.join(timeout=2)
 
     exit_code = process.poll()
-    output = _redact(b"".join(chunks).decode("utf-8", errors="replace"))
+    output = redact_sensitive_text(b"".join(chunks).decode("utf-8", errors="replace"))
     if truncated:
         output += "\n[输出已截断至 64 KiB]"
     if status == "succeeded" and exit_code != 0:
         status = "failed"
     return status, exit_code, output
+
+
+def _run_audited_command(
+    *,
+    context: AgentContext | None,
+    call_id: str,
+    category: str,
+    preview: dict[str, Any],
+    argv: list[str],
+    cwd: Path,
+    timeout_seconds: int,
+    cancel_note: str,
+    error_prefix: str,
+    track_repair: bool = False,
+) -> tuple[str | None, str | None, int | None, str]:
+    """统一登记审计记录、运行子进程、处理取消/OSError 并收敛审计终态。"""
+    audit_store = resolve_runtime_store(context)
+    repair = getattr(context, "repair_session", None) if track_repair else None
+    extra = (
+        {
+            "repair_run_id": str(getattr(context, "run_id", "") or ""),
+            "repair_source_run_id": getattr(repair, "source_run_id", None),
+            "repair_source_call_id": getattr(repair, "source_call_id", None),
+            "repair_round": getattr(repair, "attempts", 0) + 1,
+        }
+        if repair is not None
+        else {}
+    )
+    audit_id = audit_store.start_command_execution(
+        run_id=str(getattr(context, "run_id", "") or ""),
+        call_id=call_id,
+        category=category,
+        argv=json.dumps(preview["argv"], ensure_ascii=False),
+        cwd=preview["cwd"],
+        timeout_seconds=timeout_seconds,
+        workspace=str(files_mod.workspace_root()),
+        **extra,
+    )
+    try:
+        status, exit_code, output = _run_process(argv, cwd, timeout_seconds, context)
+    except TaskCancelledError:
+        audit_store.finish_command_execution(
+            audit_id, status="cancelled", exit_code=None, output_summary=cancel_note,
+        )
+        if track_repair and context is not None:
+            context.command_results[call_id] = {"status": "cancelled", "exit_code": None}
+        raise
+    except OSError as exc:
+        message = redact_sensitive_text(f"{error_prefix}：{type(exc).__name__}: {exc}")
+        audit_store.finish_command_execution(
+            audit_id, status="failed", exit_code=None, output_summary=message,
+        )
+        if track_repair and context is not None:
+            context.command_results[call_id] = {"status": "failed", "exit_code": None}
+        return message, None, None, ""
+
+    audit_store.finish_command_execution(
+        audit_id, status=status, exit_code=exit_code, output_summary=output,
+    )
+    if track_repair and context is not None:
+        context.command_results[call_id] = {"status": status, "exit_code": exit_code}
+    return None, status, exit_code, output
 
 
 @tool(parse_docstring=True)
@@ -393,51 +449,22 @@ def run_command(
     if error:
         return f"命令未执行：{error}"
 
-    def record_result(status: str, exit_code: int | None) -> None:
-        if context is not None:
-            context.command_results[call_id] = {"status": status, "exit_code": exit_code}
-
-    # storage 依赖 runtime 包；只在工具真正被执行后导入，避免 graph → tools →
-    # runtime → runner → graph 的启动循环。
-    from runtime.storage import get_runtime_store
-
-    audit_store = get_runtime_store()
-    audit_id = audit_store.start_command_execution(
-        run_id=str(getattr(context, "run_id", "") or ""),
+    normalized_argv, resolved_cwd, _ = _validate_argv(argv, cwd, timeout_seconds)
+    err_message, status, exit_code, output = _run_audited_command(
+        context=context,
         call_id=call_id,
         category=preview["category"],
-        argv=json.dumps(preview["argv"], ensure_ascii=False),
-        cwd=preview["cwd"],
+        preview=preview,
+        argv=normalized_argv,
+        cwd=resolved_cwd,
         timeout_seconds=timeout_seconds,
-        workspace=str(files_mod.workspace_root()),
-        repair_run_id=str(getattr(context, "run_id", "") or "") if getattr(context, "repair_session", None) else None,
-        repair_source_run_id=getattr(getattr(context, "repair_session", None), "source_run_id", None),
-        repair_source_call_id=getattr(getattr(context, "repair_session", None), "source_call_id", None),
-        repair_round=(getattr(getattr(context, "repair_session", None), "attempts", 0) + 1) if getattr(context, "repair_session", None) else None,
+        cancel_note="用户取消命令",
+        error_prefix="无法启动命令",
+        track_repair=True,
     )
-    try:
-        normalized_argv, resolved_cwd, _ = _validate_argv(argv, cwd, timeout_seconds)
-        status, exit_code, output = _run_process(
-            normalized_argv, resolved_cwd, timeout_seconds, context,
-        )
-    except TaskCancelledError:
-        audit_store.finish_command_execution(
-            audit_id, status="cancelled", exit_code=None, output_summary="用户取消命令",
-        )
-        record_result("cancelled", None)
-        raise
-    except OSError as exc:
-        message = _redact(f"无法启动命令：{type(exc).__name__}: {exc}")
-        audit_store.finish_command_execution(
-            audit_id, status="failed", exit_code=None, output_summary=message,
-        )
-        record_result("failed", None)
-        return message
+    if err_message is not None:
+        return err_message
 
-    audit_store.finish_command_execution(
-        audit_id, status=status, exit_code=exit_code, output_summary=output,
-    )
-    record_result(status, exit_code)
     label = {"succeeded": "完成", "failed": "失败", "timed_out": "超时"}[status]
     # 模型只看到工具结果，不一定能看到审批预览。把实际执行参数一并返回，
     # 避免它按原始请求解释自动加入 -I 后的模块查找行为。
@@ -482,37 +509,21 @@ def install_python_dependency(
 
     context = getattr(runtime, "context", None)
     call_id = str(getattr(runtime, "tool_call_id", "") or "")
-    from runtime.storage import get_runtime_store
-
-    audit_store = get_runtime_store()
-    audit_id = audit_store.start_command_execution(
-        run_id=str(getattr(context, "run_id", "") or ""),
+    err_message, status, exit_code, output = _run_audited_command(
+        context=context,
         call_id=call_id,
         category="python_dependency",
-        argv=json.dumps(preview["argv"], ensure_ascii=False),
-        cwd=preview["cwd"],
+        preview=preview,
+        argv=preview["argv"],
+        cwd=_resolve_cwd(cwd),
         timeout_seconds=timeout_seconds,
-        workspace=str(files_mod.workspace_root()),
+        cancel_note="用户取消安装",
+        error_prefix="无法启动安装",
+        track_repair=False,
     )
-    try:
-        status, exit_code, output = _run_process(
-            preview["argv"], _resolve_cwd(cwd), timeout_seconds, context,
-        )
-    except TaskCancelledError:
-        audit_store.finish_command_execution(
-            audit_id, status="cancelled", exit_code=None, output_summary="用户取消安装",
-        )
-        raise
-    except OSError as exc:
-        message = _redact(f"无法启动安装：{type(exc).__name__}: {exc}")
-        audit_store.finish_command_execution(
-            audit_id, status="failed", exit_code=None, output_summary=message,
-        )
-        return message
+    if err_message is not None:
+        return err_message
 
-    audit_store.finish_command_execution(
-        audit_id, status=status, exit_code=exit_code, output_summary=output,
-    )
     label = {"succeeded": "完成", "failed": "失败", "timed_out": "超时"}[status]
     return (
         f"安装{label}（退出码 {exit_code}）：\n"

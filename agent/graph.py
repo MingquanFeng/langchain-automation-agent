@@ -315,222 +315,42 @@ LIMITS = [
 # 9. Checkpointer 构建函数
 # ============================================================
 
-def _build_checkpointer():
-    """
-    根据运行配置创建 Agent Checkpointer。
-
-    Checkpointer 的作用：
-    1. 保存 Agent 的消息和执行状态。
-    2. 支持同一 thread_id 的多轮对话。
-    3. 支持从已保存的检查点恢复状态。
-
-    存储后端：
-        sqlite：使用 SQLite 持久化。
-        其他值：使用内存存储。
-
-    返回：
-        SqliteSaver 或 InMemorySaver。
-
-    函数名以 _ 开头：
-        表示模块内部使用的辅助函数，
-        这是 Python 命名约定，不是访问限制。
-    """
-
-    # --------------------------------------------------------
-    # 9.1 判断是否使用 SQLite
-    # --------------------------------------------------------
-
-    # RUNTIME.memory_backend 来自 config.py。
-    #
-    # 例如：
-    # MEMORY_BACKEND=sqlite
-    #
-    # 条件成立时使用 SQLite。
-    if RUNTIME.memory_backend == "sqlite":
-
-        # 将数据库路径转换为 Path 对象。
-        #
-        # 例如：
-        # data/memory.sqlite
-        path = Path(RUNTIME.sqlite_path)
-
-        # 确保数据库文件所在的父目录存在。
-        #
-        # parents=True：
-        # 递归创建缺失的父目录。
-        #
-        # exist_ok=True：
-        # 目录已经存在时不报错。
-        path.parent.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-        # ----------------------------------------------------
-        # 9.2 建立 SQLite 数据库连接
-        # ----------------------------------------------------
-
-        # sqlite3.connect() 用于建立数据库连接。
-        #
-        # check_same_thread=False：
-        # 允许连接被创建线程之外的线程使用。
-        #
-        # 注意：
-        # 这不代表 SQLite 连接可以无约束地并发读写。
-        conn = sqlite3.connect(
-            path,
-            check_same_thread=False,
-        )
-
-        # ----------------------------------------------------
-        # 9.3 创建 SQLite Checkpointer
-        # ----------------------------------------------------
-
-        # 将数据库连接传给 SqliteSaver。
-        #
-        # SqliteSaver 通过该连接读写检查点数据。
-        saver = SqliteSaver(conn)
-
-        # 初始化 Checkpointer 所需的数据库结构。
-        #
-        # 包括必要的数据表等。
-        #
-        # 注意：
-        # 不应假定 setup() 一定会启用 WAL 模式。
-        # 是否启用 WAL 需要根据实际实现或 PRAGMA 查询确认。
-        saver.setup()
-
-        # 会话检查点可能包含完整对话、工具参数和中间状态；与长期记忆、
-        # 运行记录一样，不能沿用常见的 0644 默认权限。setup() 创建完
-        # 主数据库文件后再收紧权限，保证首次启动和已有数据库都生效。
-        os.chmod(path, 0o600)
-
-        # ----------------------------------------------------
-        # 9.4 设置 SQLite WAL 日志大小限制
-        # ----------------------------------------------------
-
-        # PRAGMA 是 SQLite 的数据库配置命令。
-        #
-        # journal_size_limit 用于设置回滚日志或
-        # WAL 文件在符合条件的重置、截断等操作后
-        # 允许保留的大小上限。
-        #
-        # 67108864 字节 = 64 MiB。
-        #
-        # 注意：
-        # 该设置不会立即把现有 WAL 文件缩小到 64 MiB，
-        # 也不保证 WAL 文件运行期间绝不超过这个大小。
-        #
-        # 如果数据库确实启用了 WAL，
-        # 还需要关注 checkpoint 是否正常执行，
-        # 以及是否存在阻碍 checkpoint 的长事务。
-        conn.execute(
-            "PRAGMA journal_size_limit=67108864"
-        )
-
-        # 返回 SQLite Checkpointer。
-        #
-        # return 执行后，函数立即结束。
-        #
-        # 当前实现没有显式关闭 conn 的逻辑，
-        # 长期运行时应由应用管理连接生命周期。
-        return saver
-
-    # --------------------------------------------------------
-    # 9.5 使用内存 Checkpointer
-    # --------------------------------------------------------
-
-    # 如果 memory_backend 不是 sqlite，
-    # 使用 InMemorySaver。
-    #
-    # 它将检查点保存在进程内存中，
-    # 程序退出后状态会丢失。
-    return InMemorySaver()
-
-
-# ============================================================
-# 10. Store 构建函数
-# ============================================================
-
-def _build_store():
-    """
-    根据运行配置创建跨会话长期记忆 Store。
-
-    MEMORY_BACKEND=sqlite 时，Store 使用独立的 store.sqlite 数据库，
-    与保存会话状态的 memory.sqlite 分离；其他值使用进程内存。
-
-    本函数只提供持久化容器。哪些内容允许成为长期记忆、如何查看
-    和删除，将由后续的显式记忆入口负责，当前不会自动复制对话。
-    """
-    # --------------------------------------------------------
-    # 10.1 判断是否使用 SQLite
-    # --------------------------------------------------------
-
-    # MEMORY_BACKEND 与 Checkpointer 共用同一个总开关：
-    # - sqlite：会话状态和长期记忆都持久化，但使用不同数据库；
-    # - 其他值：两者都只保存在当前进程内存中。
-    if RUNTIME.memory_backend != "sqlite":
-        return InMemoryStore()
-
-    # --------------------------------------------------------
-    # 10.2 准备数据库路径
-    # --------------------------------------------------------
-
-    # expanduser() 支持配置中使用 ~；resolve() 将相对路径固定为绝对路径，
-    # 避免后续工作目录变化时同一个进程连接到不同文件。
-    path = Path(RUNTIME.store_path).expanduser().resolve()
-
-    # 首次启动时 data/ 可能不存在。parents=True 递归创建父目录，
-    # exist_ok=True 允许目录已经存在。
+def _open_sqlite(raw_path: str | Path, *, isolation_level: str | None = "") -> tuple[sqlite3.Connection, Path]:
+    """统一规范化路径、准备目录、设置 WAL/超时并返回 SQLite 连接与绝对路径。"""
+    path = Path(raw_path).expanduser().resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-
-    # --------------------------------------------------------
-    # 10.3 建立适合 SqliteStore 的连接
-    # --------------------------------------------------------
-
-    # timeout 与 busy_timeout 让短暂写锁等待一段时间，避免桌面运行时
-    # 因一次并发写入立刻失败；SqliteStore 自身还会用锁串行化连接访问。
     conn = sqlite3.connect(
         path,
         check_same_thread=False,
         timeout=10,
-        # SqliteStore 会显式执行 BEGIN / COMMIT；连接必须使用 autocommit，
-        # 这也与它官方 from_conn_string() 的连接方式一致。
-        isolation_level=None,
+        isolation_level=isolation_level,
     )
-
-    # sqlite3.connect(timeout=10) 设置连接层的锁等待时间；
-    # busy_timeout 再明确设置 SQLite 连接当前使用的毫秒值。
     conn.execute("PRAGMA busy_timeout=10000")
-
-    # WAL 允许读操作与单个写操作更好地并行，适合桌面应用持续运行场景。
-    # SQLite 仍然只有一个写者，因此它不是跨进程并发协调方案。
     conn.execute("PRAGMA journal_mode=WAL")
-
-    # --------------------------------------------------------
-    # 10.4 初始化 Store 表结构
-    # --------------------------------------------------------
-
-    # 将已经配置好的连接交给 LangGraph Store。
-    store = SqliteStore(conn)
-
-    # setup() 创建和迁移 Store 所需表结构，是幂等操作，可以每次启动调用。
-    store.setup()
-
-    # 限制 checkpoint 或连接关闭后可保留的 WAL 大小。
-    # 64 MiB 是上限目标，不代表运行期间 WAL 绝不会临时超过该值。
     conn.execute("PRAGMA journal_size_limit=67108864")
+    return conn, path
 
-    # --------------------------------------------------------
-    # 10.5 收紧文件权限并返回 Store
-    # --------------------------------------------------------
 
-    # 长期记忆可能包含用户偏好或事实，不应沿用常见的 0644 默认权限。
-    # setup() 已确保主数据库文件存在，再把它收紧为仅当前用户可读写。
+def _build_checkpointer():
+    """根据运行配置创建 Agent Checkpointer（SqliteSaver 或 InMemorySaver）。"""
+    if RUNTIME.memory_backend == "sqlite":
+        conn, path = _open_sqlite(RUNTIME.sqlite_path)
+        saver = SqliteSaver(conn)
+        saver.setup()
+        os.chmod(path, 0o600)
+        return saver
+    return InMemorySaver()
+
+
+def _build_store():
+    """根据运行配置创建跨会话长期记忆 Store（SqliteStore 或 InMemoryStore）。"""
+    if RUNTIME.memory_backend != "sqlite":
+        return InMemoryStore()
+    # SqliteStore 会显式执行 BEGIN / COMMIT；连接必须使用 autocommit（isolation_level=None）。
+    conn, path = _open_sqlite(RUNTIME.store_path, isolation_level=None)
+    store = SqliteStore(conn)
+    store.setup()
     os.chmod(path, 0o600)
-
-    # 连接不能在这里关闭：SqliteStore 会在整个 Agent 生命周期中复用它。
-    # 当前 Agent 是运行时单例，连接随 sidecar 进程结束而释放。
     return store
 
 

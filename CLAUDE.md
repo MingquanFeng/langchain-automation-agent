@@ -14,16 +14,11 @@ PDF 文件名即章节号（`courseware/langChain/尚硅谷-05-Tools.pdf` → �
 
 ## 环境
 
-固定使用 conda 环境 `langchain1.2`（Python 3.13.12），不要用系统 Python：
+使用 `uv` 管理的 `.venv`（Python 3.13），不要用系统 Python：
 
 ```bash
-PY=/opt/miniconda3/envs/langchain1.2/bin/python
-```
-
-`conda` shell 函数在 zsh 里是坏的（`CONDA_EXE` 未设置，报 permission denied），一律用绝对路径调用：
-
-```bash
-/opt/miniconda3/bin/conda env list
+uv sync --group dev
+PY="uv run python"
 ```
 
 依赖基线来自 `courseware/langChain/requirements.txt`（57 项，LangChain/LangGraph/MCP/模型供应商/Web/配置/日志/记忆，RAG 及以后章节被注释掉）。本项目在此之上额外装了：`apscheduler`（定时）、`langgraph-cli`（服务化）、`langgraph-checkpoint-sqlite`（持久化记忆）。
@@ -39,8 +34,8 @@ PY=/opt/miniconda3/envs/langchain1.2/bin/python
 所有命令都在本目录（`automation_agent/`）下执行。
 
 ```bash
-# 跑完整测试套件（当前记录为 144 项，全部用假模型，不调真实模型 API）
-$PY -m pytest tests/ -q
+# 跑完整测试套件（全部用假模型，不调真实模型 API）
+uv run --frozen --group dev pytest
 
 # 跑单个测试
 $PY -m pytest tests/test_e2e.py::test_write_tool_actually_runs -q

@@ -1,0 +1,2035 @@
+import { renderMarkdown } from "./markdown.js";
+import { normalizeServiceOrigin } from "./shared.js";
+
+const $ = (selector) => document.querySelector(selector);
+const form = $("#chatForm");
+const input = $("#messageInput");
+const messages = $("#messages");
+const connection = $("#connection");
+const connectionText = $("#connectionText");
+const connectionHost = $("#connectionHost");
+const retryConnectionButton = $("#retryConnectionButton");
+const sendButton = $("#sendButton");
+const workingDirectoryButton = $("#workingDirectoryButton");
+const workingDirectoryName = $("#workingDirectoryName");
+const workingDirectoryAnnouncement = $("#workingDirectoryAnnouncement");
+const cancelButton = $("#cancelButton");
+const newChatButton = $("#newChatButton");
+const sidebarSettingsButton = $("#sidebarSettingsButton");
+const settingsDialog = $("#settingsDialog");
+const themeSelect = $("#themeSelect");
+const memoryDialog = $("#memoryDialog");
+const memoryScope = $("#memoryScope");
+const memoryStatus = $("#memoryStatus");
+const memoryList = $("#memoryList");
+const memoryForm = $("#memoryForm");
+const memoryId = $("#memoryId");
+const memoryRevision = $("#memoryRevision");
+const memoryType = $("#memoryType");
+const memoryExpirationPolicy = $("#memoryExpirationPolicy");
+const memoryContent = $("#memoryContent");
+const openMemorySettingsButton = $("#openMemorySettingsButton");
+const openHistorySettingsButton = $("#openHistorySettingsButton");
+const closeMemoryDialogButton = $("#closeMemoryDialog");
+const newMemoryButton = $("#newMemoryButton");
+const cancelMemoryEditButton = $("#cancelMemoryEditButton");
+const historyDialog = $("#historyDialog");
+const historyScope = $("#historyScope");
+const historyScopeHint = $("#historyScopeHint");
+const sessionHistoryList = $("#sessionHistoryList");
+const sessionHistoryStatus = $("#sessionHistoryStatus");
+const sessionHistoryLoadMoreButton = $("#sessionHistoryLoadMoreButton");
+const historyList = $("#historyList");
+const historyStatus = $("#historyStatus");
+const refreshHistoryButton = $("#refreshHistoryButton");
+const clearHistoryButton = $("#clearHistoryButton");
+const closeHistoryButton = $("#closeHistoryButton");
+const historyLoadMoreButton = $("#historyLoadMoreButton");
+const closeSettingsDialogButton = $("#closeSettingsDialog");
+const openModelSettingsButton = $("#openModelSettingsButton");
+const openServiceSettingsButton = $("#openServiceSettingsButton");
+const sidebarConnection = $("#sidebarConnection");
+const sidebarConnectionText = $("#sidebarConnectionText");
+const sidebarConnectionUrl = $("#sidebarConnectionUrl");
+const sidebarRetryButton = $("#sidebarRetryButton");
+const sidebarProjectName = $("#sidebarProjectName");
+const sidebarProjectPath = $("#sidebarProjectPath");
+const sidebarProject = $("#sidebarProject");
+const sidebarDirectoryCollapse = $("#sidebarDirectoryCollapse");
+const sidebarChooseDirectory = $("#sidebarChooseDirectory");
+const sidebarSavedDirectories = $("#sidebarSavedDirectories");
+const directoryDialog = $("#directoryDialog");
+const directoryChoices = $("#directoryChoices");
+const directoryContextMenu = $("#directoryContextMenu");
+const removeDirectoryMenuItem = $("#removeDirectoryMenuItem");
+const sidebarThreadList = $("#sidebarThreadList");
+const sidebarThreadStatus = $("#sidebarThreadStatus");
+const sidebarThreadMoreButton = $("#sidebarThreadMoreButton");
+const taskStatusCard = $("#taskStatusCard");
+const taskStateBadge = $("#taskStateBadge");
+const taskStateDescription = $("#taskStateDescription");
+const taskStateIcon = $("#taskStateIcon");
+const taskProgressTrack = $("#taskProgressTrack");
+const executionTodoCard = $("#executionTodoCard");
+const executionTodoSummary = $("#executionTodoSummary");
+const executionTodoEmpty = $("#executionTodoEmpty");
+const executionTodoList = $("#executionTodoList");
+const recentTaskList = $("#recentTaskList");
+const artifactList = $("#artifactList");
+const refreshArtifactsButton = $("#refreshArtifactsButton");
+let socket = null;
+let connectPromise = null;
+let serviceOrigin = window.location.origin;
+let serviceAccessToken = null;
+let activeRunId = null;
+let threadId = null;
+let currentAssistantBubble = null;
+let currentTask = null;
+const recentTasks = [];
+const toolCards = new Map();
+const toolRecordGroups = new Map();
+const pendingApprovals = new Map();
+const approvalPanel = $("#approvalPanel");
+let currentWorkingDirectory = "";
+let savedDirectories = [];
+let sessionHistoryOffset = 0;
+let sessionHistoryHasMore = false;
+let sessionHistoryLoading = false;
+let historyOffset = 0;
+let historyHasMore = false;
+let historyLoading = false;
+let memoryRecords = [];
+let sidebarRequest = 0;
+let recoveryRequest = 0;
+let artifactRequest = 0;
+
+function applyTheme(theme) {
+  const selected = theme === "dark" ? "dark" : "light";
+  document.documentElement.dataset.theme = selected;
+  themeSelect.value = selected;
+  document.querySelector('meta[name="theme-color"]').content = selected === "dark" ? "#111a28" : "#f3f5f8";
+}
+try { applyTheme(localStorage.getItem("axu-theme")); } catch { applyTheme("light"); }
+
+function serviceFetch(path, { method = "GET", body } = {}) {
+  const headers = serviceAccessToken ? { Authorization: `Bearer ${serviceAccessToken}` } : {};
+  if (serviceAccessToken && currentWorkingDirectory) {
+    headers["X-Agent-Workspace"] = encodeURIComponent(currentWorkingDirectory);
+  }
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  return fetch(new URL(path, `${serviceOrigin}/`), {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    cache: "no-store",
+    redirect: "error",
+  });
+}
+
+function directoryLabel(path) {
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || path || "工作目录";
+}
+
+let directoryMenuPath = "";
+let directoryMenuTrigger = null;
+
+function closeDirectoryMenu({ restoreFocus = false } = {}) {
+  const wasOpen = directoryContextMenu.matches(":popover-open");
+  if (wasOpen) directoryContextMenu.hidePopover();
+  directoryMenuTrigger?.setAttribute("aria-expanded", "false");
+  const previousTrigger = directoryMenuTrigger;
+  directoryMenuPath = "";
+  directoryMenuTrigger = null;
+  if (restoreFocus && wasOpen) previousTrigger?.focus();
+}
+
+function openDirectoryMenu(path, trigger) {
+  if (directoryContextMenu.matches(":popover-open") && directoryMenuTrigger === trigger) {
+    closeDirectoryMenu();
+    return;
+  }
+  closeDirectoryMenu();
+  directoryMenuPath = path;
+  directoryMenuTrigger = trigger;
+  trigger.setAttribute("aria-expanded", "true");
+  directoryContextMenu.showPopover();
+  const triggerBounds = trigger.getBoundingClientRect();
+  const menuBounds = directoryContextMenu.getBoundingClientRect();
+  const left = Math.max(8, Math.min(triggerBounds.right - menuBounds.width, window.innerWidth - menuBounds.width - 8));
+  const top = triggerBounds.bottom + menuBounds.height + 8 <= window.innerHeight
+    ? triggerBounds.bottom + 5
+    : Math.max(8, triggerBounds.top - menuBounds.height - 5);
+  directoryContextMenu.style.left = `${left}px`;
+  directoryContextMenu.style.top = `${top}px`;
+}
+
+function directoryChoice(path) {
+  const row = document.createElement("div");
+  row.className = "saved-directory-item";
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "thread-project-row saved-directory";
+  button.title = path;
+  button.disabled = sendButton.disabled;
+  if (path === currentWorkingDirectory) button.setAttribute("aria-current", "true");
+  const copy = document.createElement("span");
+  copy.className = "thread-project-copy";
+  const name = document.createElement("span");
+  name.className = "thread-project-name";
+  name.textContent = directoryLabel(path);
+  const detail = document.createElement("span");
+  detail.className = "thread-project-path";
+  detail.textContent = path.replace(/^\/Users\/[^/]+/, "~");
+  copy.append(name, detail);
+  button.append(sidebarProject.querySelector("svg").cloneNode(true), copy);
+  button.addEventListener("click", () => {
+    closeDirectoryMenu();
+    directoryDialog.close();
+    if (path !== currentWorkingDirectory) requestDirectory(path);
+  });
+  const menuTrigger = document.createElement("button");
+  menuTrigger.type = "button";
+  menuTrigger.className = "directory-menu-trigger";
+  menuTrigger.textContent = "…";
+  menuTrigger.title = `工作目录 ${directoryLabel(path)} 的操作`;
+  menuTrigger.setAttribute("aria-label", `打开工作目录 ${directoryLabel(path)} 的菜单`);
+  menuTrigger.setAttribute("aria-haspopup", "menu");
+  menuTrigger.setAttribute("aria-expanded", "false");
+  menuTrigger.disabled = sendButton.disabled || path === currentWorkingDirectory;
+  menuTrigger.addEventListener("click", () => openDirectoryMenu(path, menuTrigger));
+  row.append(button, menuTrigger);
+  return row;
+}
+
+function requestRemoveDirectory(path) {
+  closeDirectoryMenu();
+  if (path === currentWorkingDirectory || sendButton.disabled) return;
+  if (window.parent !== window) {
+    window.parent.postMessage({ type: "automation-agent.remove-working-directory", path }, window.location.origin);
+  } else {
+    addNotice("移除已保存目录仅在桌面应用中可用。", true);
+  }
+}
+
+removeDirectoryMenuItem.addEventListener("click", () => {
+  if (directoryMenuPath) requestRemoveDirectory(directoryMenuPath);
+});
+document.addEventListener("pointerdown", (event) => {
+  if (!directoryContextMenu.matches(":popover-open")) return;
+  if (directoryContextMenu.contains(event.target) || directoryMenuTrigger?.contains(event.target)) return;
+  closeDirectoryMenu();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && directoryContextMenu.matches(":popover-open")) {
+    event.stopPropagation();
+    closeDirectoryMenu({ restoreFocus: true });
+  }
+});
+window.addEventListener("resize", () => closeDirectoryMenu());
+window.addEventListener("scroll", () => closeDirectoryMenu(), true);
+
+function setWorkingDirectory(path, directories) {
+  closeDirectoryMenu();
+  const changed = Boolean(currentWorkingDirectory && path !== currentWorkingDirectory);
+  if (changed) {
+    newChatButton.click();
+    recentTasks.length = 0;
+    renderRecentTasks();
+    sidebarThreadList.replaceChildren();
+  }
+  currentWorkingDirectory = typeof path === "string" ? path : "";
+  savedDirectories = Array.isArray(directories) ? directories : [];
+  const directoryName = directoryLabel(currentWorkingDirectory);
+  workingDirectoryName.textContent = directoryName;
+  workingDirectoryButton.title = currentWorkingDirectory
+    ? `工作目录：${currentWorkingDirectory}；点击更改`
+    : "选择工作目录";
+  workingDirectoryButton.setAttribute("aria-label", currentWorkingDirectory
+    ? `选择工作目录，当前为 ${currentWorkingDirectory}`
+    : "选择工作目录");
+  workingDirectoryAnnouncement.textContent = currentWorkingDirectory
+    ? `当前工作目录：${currentWorkingDirectory}`
+    : "尚未收到工作目录信息";
+  sidebarProjectName.textContent = directoryName;
+  sidebarProjectName.title = currentWorkingDirectory || "当前工作目录";
+  sidebarProjectPath.textContent = currentWorkingDirectory
+    ? currentWorkingDirectory.replace(/^\/Users\/[^/]+/, "~")
+    : "选择一个工作目录开始";
+  sidebarSavedDirectories.replaceChildren(...savedDirectories.filter((item) => item !== path).map(directoryChoice));
+  directoryChoices.replaceChildren(...savedDirectories.map(directoryChoice));
+  historyScope.hidden = !currentWorkingDirectory;
+  if (changed) void loadSidebarThreads();
+  void loadArtifacts();
+  if (socket?.readyState === WebSocket.OPEN) void recoverInterruptedRepairs();
+}
+
+async function recoverInterruptedRepairs() {
+  if (!serviceAccessToken || !currentWorkingDirectory) return;
+  const workspace = currentWorkingDirectory;
+  try {
+    const response = await serviceFetch("/repair/recover", { method: "POST" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const { groups } = await response.json();
+    if (workspace !== currentWorkingDirectory) return;
+    for (const group of groups) {
+      const details = group.files.map((file) => `${file.path}：${file.status}`).join("；");
+      addNotice(`中断修复恢复：${details}`, group.status === "conflict" ? "warning" : "info");
+    }
+  } catch (error) {
+    if (workspace === currentWorkingDirectory) addNotice(`中断修复恢复失败：${error.message}`, "warning");
+  }
+}
+
+// 把协议风险等级转换成界面上的简短说明，帮助用户快速判断操作影响。
+const riskLabels = {
+  workspace_write: "修改数据文件",
+  workspace_command: "运行开发命令",
+  external_effect: "发送到外部",
+  external_read: "联网查询公开仓库",
+  persistent_state_write: "修改长期记忆",
+};
+const toolDescriptions = {
+  write_file: "将创建或覆盖数据目录中的文件。",
+  append_file: "将内容追加到数据目录中的文件。",
+  save_json: "将创建或覆盖数据目录中的 JSON 文件。",
+  edit_file: "将按差异预览修改现有文本；批准后会先保存可恢复备份。",
+  edit_files: "将一次预览并审批多个文件的完整差异；写入前保存整组恢复记录。",
+  restore_file_backup: "将按反向差异恢复文件；恢复前的当前状态也会保存为备份。",
+  run_command: "将执行工作区代码：npm 脚本及其前后置脚本、pytest 测试/插件、Cargo 构建脚本均可能读写文件或联网。白名单和精简环境不是沙箱；请核对命令及项目内容后仅批准本次。",
+  install_python_dependency: "将从 PyPI 下载指定版本的 wheel 及其依赖，写入当前项目 .venv。第三方包可能在后续导入时执行代码；当前没有 OS 沙箱。请核对包名、版本、实际命令和项目来源后仅批准本次。",
+  save_memory: "将新建或修改一条跨会话长期记忆。",
+  delete_memory: "将永久删除一条指定的长期记忆。",
+  notify: "将消息发送到已配置的通知渠道。",
+  notify_summary: "将摘要发送到已配置的通知渠道。",
+  deepwiki_structure: "将仓库名发往 DeepWiki，读取公开仓库文档目录。",
+  deepwiki_question: "将仓库名和完整问题发往 DeepWiki。请确认问题不含私有代码或凭据。",
+  github_source: "将公开仓库、精确版本和文件路径发往 GitHub，读取指定源码行。",
+};
+
+function setConnection(state, label) {
+  connection.dataset.state = state;
+  connectionText.textContent = label;
+  retryConnectionButton.hidden = state === "connected" || state === "connecting";
+  retryConnectionButton.textContent = state === "error" ? "重试连接" : "连接服务";
+  sidebarConnection.dataset.state = state;
+  sidebarConnectionText.textContent = label;
+  sidebarConnectionUrl.textContent = serviceOrigin;
+  sidebarConnection.title = `${label} · ${serviceOrigin}`;
+  sidebarConnection.setAttribute("aria-label", `${label}，${serviceOrigin}`);
+  sidebarRetryButton.hidden = state === "connected" || state === "connecting";
+  if (window.parent !== window) {
+    window.parent.postMessage({ type: "automation-agent.workbench.connection", state, label }, window.location.origin);
+  }
+  if (!currentTask || !["running", "cancelling"].includes(currentTask.state)) {
+    if (state === "connected") setTaskState("idle", "随时待命，开始你的任务吧。");
+    else if (state === "connecting") setTaskState("connecting", "正在连接本机 Agent…");
+    else if (state === "error" || state === "idle") setTaskState("error", "Agent 暂时未连接，请检查服务后重试。");
+  }
+}
+
+function setTaskState(state, description) {
+  const stateLabels = { idle: "空闲中", connecting: "连接中", running: "执行中", cancelling: "正在取消", done: "本轮结束", cancelled: "已取消", error: "需检查" };
+  const stateIcons = { idle: "✦", connecting: "◌", running: "↗", cancelling: "◌", done: "✓", cancelled: "Ⅱ", error: "!" };
+  taskStatusCard.dataset.state = state;
+  taskStateBadge.textContent = stateLabels[state] || "空闲中";
+  taskStateIcon.textContent = stateIcons[state] || "✦";
+  taskStateDescription.textContent = description;
+  taskProgressTrack.hidden = state !== "running";
+}
+
+function renderExecutionTodos(todos) {
+  const executionTodos = Array.isArray(todos)
+    ? todos.filter((todo) => todo && typeof todo.content === "string").map((todo) => ({
+      id: typeof todo.id === "string" ? todo.id : "",
+      content: todo.content,
+      status: ["pending", "in_progress", "completed", "failed", "skipped"].includes(todo.status) ? todo.status : "pending",
+      dependsOn: Array.isArray(todo.depends_on) ? todo.depends_on.filter((id) => typeof id === "string") : [],
+      expectedResult: typeof todo.expected_result === "string" ? todo.expected_result : "",
+      actualResult: typeof todo.actual_result === "string" ? todo.actual_result : "",
+      reason: typeof todo.reason === "string" ? todo.reason : "",
+    }))
+    : [];
+  executionTodoCard.removeAttribute("data-state");
+  executionTodoList.replaceChildren();
+  executionTodoEmpty.hidden = executionTodos.length > 0;
+  executionTodoEmpty.textContent = executionTodos.length ? "" : "Agent 暂未安排待办步骤。";
+
+  if (!executionTodos.length) {
+    executionTodoSummary.textContent = "空清单";
+    return;
+  }
+
+  const completed = executionTodos.filter((todo) => todo.status === "completed").length;
+  const inProgress = executionTodos.filter((todo) => todo.status === "in_progress").length;
+  const failed = executionTodos.filter((todo) => todo.status === "failed").length;
+  const skipped = executionTodos.filter((todo) => todo.status === "skipped").length;
+  executionTodoSummary.textContent = `${completed}/${executionTodos.length} 已完成${inProgress ? ` · ${inProgress} 项进行中` : ""}${failed ? ` · ${failed} 项失败` : ""}${skipped ? ` · ${skipped} 项跳过` : ""}`;
+
+  const labels = { pending: "待开始", in_progress: "进行中", completed: "已完成", failed: "失败", skipped: "已跳过" };
+  const marks = { pending: "·", in_progress: "↗", completed: "✓", failed: "!", skipped: "–" };
+  for (const todo of executionTodos) {
+    const item = document.createElement("li");
+    item.className = "execution-todo";
+    item.dataset.state = todo.status;
+    const mark = document.createElement("span");
+    mark.className = "execution-todo-mark";
+    mark.setAttribute("aria-hidden", "true");
+    mark.textContent = marks[todo.status];
+    const copy = document.createElement("span");
+    copy.className = "execution-todo-copy";
+    const content = document.createElement("span");
+    content.textContent = `${todo.id ? `${todo.id} · ` : ""}${todo.content}`;
+    const status = document.createElement("small");
+    status.textContent = [labels[todo.status],
+      todo.dependsOn.length ? `依赖 ${todo.dependsOn.join("、")}` : "",
+      todo.expectedResult ? `预期：${todo.expectedResult}` : "",
+      todo.actualResult ? `结果：${todo.actualResult}` : "",
+      todo.reason ? `原因：${todo.reason}` : "",
+    ].filter(Boolean).join(" · ");
+    copy.append(content, status);
+    item.append(mark, copy);
+    executionTodoList.append(item);
+  }
+}
+
+const runStatusLabels = {
+  running: "执行中",
+  succeeded: "本轮结束",
+  failed: "失败",
+  cancelled: "已取消",
+  interrupted: "已中断",
+};
+
+function formatRunDate(value) {
+  if (!value) return "时间未知";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "时间未知";
+  return new Intl.DateTimeFormat("zh-CN", {
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit",
+  }).format(date);
+}
+
+function formatRunDuration(duration) {
+  if (!Number.isFinite(duration)) return "耗时未知";
+  return duration < 1000 ? `${duration} ms` : `${(duration / 1000).toFixed(1)} 秒`;
+}
+
+async function apiError(response, fallback) {
+  let body = {};
+  try { body = await response.json(); } catch {}
+  return new Error(body.detail || fallback);
+}
+
+function resetMemoryForm() {
+  memoryId.value = "";
+  memoryRevision.value = "";
+  memoryType.value = "preference";
+  memoryExpirationPolicy.value = "never";
+  memoryContent.value = "";
+  memoryForm.hidden = true;
+}
+
+function editMemory(record) {
+  memoryId.value = record.id;
+  memoryRevision.value = String(record.revision);
+  memoryType.value = record.memory_type;
+  memoryExpirationPolicy.value = record.expiration_policy || "never";
+  memoryContent.value = record.content;
+  memoryForm.hidden = false;
+  memoryContent.focus();
+}
+
+function renderMemories() {
+  memoryList.replaceChildren();
+  if (!memoryRecords.length) {
+    const empty = document.createElement("div");
+    empty.className = "memory-empty";
+    empty.textContent = memoryScope.value === "project"
+      ? "当前项目还没有长期记忆。"
+      : "还没有跨项目共享的用户记忆。";
+    memoryList.append(empty);
+    return;
+  }
+
+  for (const record of memoryRecords) {
+    const item = document.createElement("article");
+    item.className = "memory-item";
+
+    const head = document.createElement("div");
+    head.className = "memory-item-head";
+    const badge = document.createElement("span");
+    badge.className = "memory-badge";
+    badge.textContent = record.memory_type === "preference" ? "偏好" : "事实";
+    const time = document.createElement("span");
+    time.className = "memory-item-time";
+    time.textContent = `更新于 ${formatRunDate(record.updated_at)}`;
+    head.append(badge, time);
+
+    const content = document.createElement("p");
+    content.className = "memory-item-content";
+    content.textContent = record.content;
+
+    // 来源由后端根据可信入口写入，界面只展示，不能由表单伪造。
+    const sourceLabels = { agent: "Agent 工具", settings: "设置页", legacy: "旧版本" };
+    const expirationLabels = {
+      never: "永不过期",
+      "30_days": "30 天有效",
+      "90_days": "90 天有效",
+      "365_days": "365 天有效",
+    };
+    const meta = document.createElement("div");
+    meta.className = "memory-item-meta";
+    const createdBy = sourceLabels[record.created_source] || "未知入口";
+    const updatedBy = sourceLabels[record.updated_source] || "未知入口";
+    const expiration = record.expires_at
+      ? `到期于 ${formatRunDate(record.expires_at)}`
+      : (expirationLabels[record.expiration_policy] || "永不过期");
+    meta.textContent = `由${createdBy}创建 · 最近由${updatedBy}修改 · ${expiration} · 修订 ${record.revision}`;
+
+    const actions = document.createElement("div");
+    actions.className = "memory-item-actions";
+    const edit = document.createElement("button");
+    edit.className = "memory-action";
+    edit.type = "button";
+    edit.textContent = "编辑";
+    edit.addEventListener("click", () => editMemory(record));
+    const remove = document.createElement("button");
+    remove.className = "memory-action danger";
+    remove.type = "button";
+    remove.textContent = "删除";
+    remove.addEventListener("click", () => void removeMemory(record, remove));
+    actions.append(edit, remove);
+
+    item.append(head, content, meta, actions);
+    memoryList.append(item);
+  }
+}
+
+async function loadMemories() {
+  memoryStatus.textContent = "正在加载…";
+  memoryList.setAttribute("aria-busy", "true");
+  try {
+    const response = await serviceFetch(
+      `/memories?scope=${encodeURIComponent(memoryScope.value)}&limit=100&offset=0`,
+    );
+    if (!response.ok) throw await apiError(response, "读取长期记忆失败");
+    const result = await response.json();
+    memoryRecords = Array.isArray(result.items) ? result.items : [];
+    renderMemories();
+    memoryStatus.textContent = `${memoryRecords.length} 条`;
+  } catch (error) {
+    memoryRecords = [];
+    renderMemories();
+    memoryStatus.textContent = error.message;
+  } finally {
+    memoryList.removeAttribute("aria-busy");
+  }
+}
+
+async function saveMemoryFromForm(event) {
+  event.preventDefault();
+  const content = memoryContent.value.trim();
+  if (!content) {
+    memoryStatus.textContent = "记忆内容不能为空";
+    memoryContent.focus();
+    return;
+  }
+
+  const id = memoryId.value;
+  const method = id ? "PUT" : "POST";
+  const path = id ? `/memories/${encodeURIComponent(id)}` : "/memories";
+  memoryStatus.textContent = id ? "正在保存修改…" : "正在保存…";
+  try {
+    const response = await serviceFetch(path, {
+      method,
+      body: {
+        scope: memoryScope.value,
+        memory_type: memoryType.value,
+        content,
+        expiration_policy: memoryExpirationPolicy.value,
+        ...(id ? { expected_revision: Number(memoryRevision.value) } : {}),
+      },
+    });
+    if (!response.ok) {
+      const error = await apiError(response, "保存长期记忆失败");
+      // 409 表示编辑期间记录已被其他入口改动。立即刷新可以把最新
+      // 内容和修订号展示给用户，避免在旧表单上继续覆盖。
+      if (response.status === 409) {
+        resetMemoryForm();
+        await loadMemories();
+      }
+      throw error;
+    }
+    resetMemoryForm();
+    await loadMemories();
+  } catch (error) {
+    memoryStatus.textContent = error.message;
+  }
+}
+
+async function removeMemory(record, button) {
+  // 第一次点击只把按钮切成确认态，第二次点击才真正请求删除。
+  // 不使用原生 confirm，避免阻塞 WebView 事件循环，也让确认目标始终可见。
+  if (button.dataset.confirming !== "true") {
+    button.dataset.confirming = "true";
+    button.textContent = "确认删除";
+    window.setTimeout(() => {
+      if (button.isConnected) {
+        button.dataset.confirming = "false";
+        button.textContent = "删除";
+      }
+    }, 4000);
+    return;
+  }
+  button.disabled = true;
+  memoryStatus.textContent = "正在删除…";
+  try {
+    const response = await serviceFetch(
+      `/memories/${encodeURIComponent(record.id)}?scope=${encodeURIComponent(memoryScope.value)}&expected_revision=${encodeURIComponent(record.revision)}`,
+      { method: "DELETE" },
+    );
+    if (!response.ok) {
+      const error = await apiError(response, "删除长期记忆失败");
+      if (response.status === 409) await loadMemories();
+      throw error;
+    }
+    resetMemoryForm();
+    await loadMemories();
+  } catch (error) {
+    memoryStatus.textContent = error.message;
+  }
+}
+
+function updateHistoryControls() {
+  refreshHistoryButton.disabled = sessionHistoryLoading || historyLoading;
+  historyScope.disabled = sessionHistoryLoading || historyLoading;
+  sessionHistoryLoadMoreButton.disabled = sessionHistoryLoading;
+  historyLoadMoreButton.disabled = historyLoading;
+  clearHistoryButton.disabled = historyLoading || historyOffset === 0;
+}
+
+function historyPath(path, scope = historyScope.value) {
+  return `${path}${path.includes("?") ? "&" : "?"}scope=${scope}`;
+}
+
+function renderSidebarThread(session) {
+  const item = document.createElement("button");
+  item.type = "button";
+  item.className = "thread-item";
+  item.disabled = sendButton.disabled;
+  item.classList.toggle("active", session.thread_id === threadId);
+  item.title = session.title || "未命名会话";
+
+  const title = document.createElement("span");
+  title.className = "thread-item-title";
+  title.textContent = session.title || "未命名会话";
+  const meta = document.createElement("span");
+  meta.className = "thread-item-meta";
+  meta.textContent = `${session.message_count || 0} 条消息`;
+  item.append(title, meta);
+  item.addEventListener("click", () => recoverThread({
+    thread_id: session.thread_id,
+    instruction: session.title,
+  }));
+  return item;
+}
+
+async function loadSidebarThreads() {
+  const request = ++sidebarRequest;
+  sidebarThreadStatus.textContent = "正在加载会话…";
+  try {
+    const response = await serviceFetch("/threads?limit=8&offset=0");
+    if (!response.ok) throw await apiError(response, "读取会话列表失败");
+    const payload = await response.json();
+    if (request !== sidebarRequest) return;
+    if (!Array.isArray(payload.threads)) throw new Error("会话列表格式无效");
+    sidebarThreadList.replaceChildren(...payload.threads.map(renderSidebarThread));
+    sidebarThreadStatus.textContent = payload.threads.length ? "" : "还没有已保存的会话";
+  } catch (error) {
+    if (request !== sidebarRequest) return;
+    sidebarThreadList.replaceChildren();
+    sidebarThreadStatus.textContent = error.message;
+  }
+}
+
+function renderHistoryThread(session) {
+  const item = document.createElement("article");
+  item.className = "history-session-item";
+
+  const title = document.createElement("div");
+  title.className = "history-session-title";
+  title.textContent = session.title || "未命名会话";
+
+  const meta = document.createElement("div");
+  meta.className = "history-session-meta";
+  meta.textContent = `${session.message_count || 0} 条消息 · 会话 ${session.thread_id.slice(-8)}`;
+
+  const preview = document.createElement("div");
+  preview.className = "history-session-preview";
+  preview.textContent = session.preview || "没有可预览的消息";
+
+  const actions = document.createElement("div");
+  actions.className = "history-item-actions";
+  const restore = document.createElement("button");
+  restore.type = "button";
+  restore.className = "history-action";
+  restore.textContent = "打开并继续对话";
+  restore.disabled = Boolean(activeRunId);
+  restore.addEventListener("click", () => recoverThread({
+    thread_id: session.thread_id,
+    instruction: session.title,
+  }, historyScope.value));
+
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "history-action danger";
+  remove.textContent = "删除会话";
+  remove.addEventListener("click", async () => {
+    if (!window.confirm("删除整个会话会清除 Checkpointer 记忆和关联运行记录，且无法恢复。继续吗？")) return;
+    try {
+      const response = await serviceFetch(historyPath(`/threads?thread_id=${encodeURIComponent(session.thread_id)}`), { method: "DELETE" });
+      if (!response.ok) throw await apiError(response, "删除会话失败");
+      if (threadId === session.thread_id) newChatButton.click();
+      await Promise.all([loadThreadHistory(true), loadRunHistory(true), loadSidebarThreads()]);
+    } catch (error) {
+      sessionHistoryStatus.textContent = error.message;
+    }
+  });
+
+  actions.append(restore, remove);
+  item.append(title, meta, preview, actions);
+  return item;
+}
+
+async function loadThreadHistory(reset = false) {
+  if (sessionHistoryLoading) return;
+  if (reset) {
+    sessionHistoryOffset = 0;
+    sessionHistoryHasMore = false;
+    sessionHistoryList.replaceChildren();
+  }
+  sessionHistoryLoading = true;
+  updateHistoryControls();
+  sessionHistoryStatus.textContent = sessionHistoryOffset ? `已加载 ${sessionHistoryOffset} 个会话，正在读取更多…` : "正在加载会话…";
+  try {
+    const response = await serviceFetch(historyPath(`/threads?limit=50&offset=${sessionHistoryOffset}`));
+    if (!response.ok) throw await apiError(response, "读取会话列表失败");
+    const payload = await response.json();
+    if (!Array.isArray(payload.threads)) throw new Error("会话列表格式无效");
+    for (const session of payload.threads) sessionHistoryList.append(renderHistoryThread(session));
+    sessionHistoryOffset += payload.threads.length;
+    sessionHistoryHasMore = Boolean(payload.has_more);
+    sessionHistoryLoadMoreButton.hidden = !sessionHistoryHasMore;
+    if (sessionHistoryOffset === 0) {
+      const empty = document.createElement("div");
+      empty.className = "history-empty";
+      empty.textContent = "暂无历史会话。已保存的 Checkpointer 会话会显示在这里。";
+      sessionHistoryList.append(empty);
+      sessionHistoryStatus.textContent = "暂无历史会话";
+    } else {
+      sessionHistoryStatus.textContent = `已加载 ${sessionHistoryOffset} 个会话${sessionHistoryHasMore ? "，可继续向前翻阅" : ""}`;
+    }
+  } catch (error) {
+    sessionHistoryStatus.textContent = error.message;
+  } finally {
+    sessionHistoryLoading = false;
+    updateHistoryControls();
+  }
+}
+
+function renderHistoryRun(run) {
+  const item = document.createElement("article");
+  item.className = "history-item";
+
+  const header = document.createElement("div");
+  header.className = "history-item-head";
+  const titleGroup = document.createElement("div");
+  titleGroup.style.minWidth = "0";
+  const title = document.createElement("div");
+  title.className = "history-item-title";
+  title.textContent = run.task_name || "未命名任务";
+  const meta = document.createElement("div");
+  meta.className = "history-item-meta";
+  meta.textContent = `${formatRunDate(run.started_at)} · ${formatRunDuration(run.duration_ms)} · ${run.trigger || "未知来源"}`;
+  titleGroup.append(title, meta);
+  const status = document.createElement("span");
+  status.className = "history-status-badge";
+  status.dataset.state = run.status || "";
+  status.textContent = runStatusLabels[run.status] || run.status || "状态未知";
+  header.append(titleGroup, status);
+
+  const instruction = document.createElement("div");
+  instruction.className = "history-instruction";
+  instruction.textContent = run.instruction || "（没有任务指令）";
+
+  item.append(header, instruction);
+  const metrics = document.createElement("details");
+  metrics.className = "history-output";
+  const metricsSummary = document.createElement("summary");
+  metricsSummary.textContent = `运行指标 · ${run.model_provider && run.model_name ? `${run.model_provider}/${run.model_name}` : "模型未知"}`;
+  const metricsBody = document.createElement("pre");
+  const known = (value, suffix = "") => value == null ? "未知" : `${value}${suffix}`;
+  metricsBody.textContent = [
+    `运行 ID：${run.run_id}`,
+    `模型调用：${known(run.model_calls)} 次；失败：${known(run.model_errors)} 次；耗时：${known(run.model_duration_ms, " 毫秒")}`,
+    `工具调用：${known(run.tool_calls)} 次；失败：${known(run.tool_errors)} 次；耗时：${known(run.tool_duration_ms, " 毫秒")}`,
+    `输入 Token：${known(run.input_tokens)}；输出 Token：${known(run.output_tokens)}；合计：${known(run.total_tokens)}`,
+    `估算费用：${run.estimated_cost == null ? "未知（没有已核实价格）" : run.estimated_cost}`,
+  ].join("\n");
+  const calls = document.createElement("div");
+  calls.textContent = "正在读取调用记录…";
+  metrics.append(metricsSummary, metricsBody, calls);
+  metrics.addEventListener("toggle", () => {
+    if (metrics.open && !metrics.dataset.loaded) {
+      metrics.dataset.loaded = "true";
+      void loadCallsForRun(run, calls, historyScope.value);
+    }
+  });
+  item.append(metrics);
+  const checks = document.createElement("div");
+  checks.className = "history-checks";
+  checks.textContent = "正在读取检查记录…";
+  item.append(checks);
+  void loadChecksForRun(run, checks, historyScope.value);
+  const approvals = document.createElement("div");
+  approvals.className = "history-checks";
+  approvals.textContent = "正在读取审批记录…";
+  item.append(approvals);
+  void loadApprovalsForRun(run, approvals, historyScope.value);
+  const recordedText = run.output || run.error;
+  if (recordedText) {
+    const output = document.createElement("details");
+    output.className = "history-output";
+    const summary = document.createElement("summary");
+    summary.textContent = run.error ? "查看错误信息" : "查看运行输出";
+    const content = document.createElement("pre");
+    content.textContent = recordedText;
+    output.append(summary, content);
+    item.append(output);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "history-item-actions";
+  const restore = document.createElement("button");
+  restore.type = "button";
+  restore.className = "history-action";
+  restore.textContent = "打开历史会话";
+  restore.disabled = Boolean(activeRunId) || run.status === "running";
+  if (run.status === "running") restore.title = "任务仍在运行；刷新历史状态后再打开会话";
+  restore.addEventListener("click", () => recoverThread(run, historyScope.value));
+
+  if (run.status === "interrupted" && historyScope.value === "current") {
+    const resume = document.createElement("button");
+    resume.type = "button";
+    resume.className = "history-action";
+    resume.textContent = "尝试安全续跑";
+    resume.disabled = Boolean(activeRunId);
+    resume.title = "只允许从待执行的只读工具步骤继续；审批必须重新进行";
+    resume.addEventListener("click", async () => {
+      if (!await recoverThread(run, "current")) return;
+      beginRecentTask(`续跑：${run.task_name || run.instruction || "中断任务"}`);
+      setBusy(true);
+      currentAssistantBubble = null;
+      try {
+        const ws = await connect();
+        ws.send(JSON.stringify({
+          type: "run.resume",
+          source_run_id: run.run_id,
+          thread_id: run.thread_id,
+          workspace: currentWorkingDirectory || undefined,
+        }));
+      } catch (error) {
+        setBusy(false);
+        finishCurrentTask("error", "无法连接到 Agent，中断任务未续跑。");
+        addNotice(error.message, true);
+      }
+    });
+    actions.append(resume);
+  }
+
+  const deleteRun = document.createElement("button");
+  deleteRun.type = "button";
+  deleteRun.className = "history-action danger";
+  deleteRun.textContent = "删除此记录";
+  deleteRun.addEventListener("click", async () => {
+    if (!window.confirm("删除这条运行记录？会话记忆会保留。")) return;
+    try {
+      const response = await serviceFetch(historyPath(`/runs/${encodeURIComponent(run.run_id)}`), { method: "DELETE" });
+      if (!response.ok) throw await apiError(response, "删除运行记录失败");
+      await loadRunHistory(true);
+    } catch (error) {
+      historyStatus.textContent = error.message;
+    }
+  });
+
+  const deleteThread = document.createElement("button");
+  deleteThread.type = "button";
+  deleteThread.className = "history-action danger";
+  deleteThread.textContent = "删除整个会话";
+  deleteThread.addEventListener("click", async () => {
+    if (!window.confirm("删除整个会话会清除该会话的 Checkpointer 记忆和所有关联运行记录，且无法恢复。继续吗？")) return;
+    try {
+      const response = await serviceFetch(historyPath(`/threads?thread_id=${encodeURIComponent(run.thread_id)}`), { method: "DELETE" });
+      if (!response.ok) throw await apiError(response, "删除会话失败");
+      if (threadId === run.thread_id) newChatButton.click();
+      await Promise.all([loadThreadHistory(true), loadRunHistory(true), loadSidebarThreads()]);
+    } catch (error) {
+      historyStatus.textContent = error.message;
+    }
+  });
+  const reportPath = extractVerifiedReportPath(run.output);
+  if (reportPath) {
+    const locate = document.createElement("button");
+    locate.type = "button";
+    locate.className = "history-action";
+    locate.textContent = "定位报告";
+    locate.title = reportPath;
+    locate.addEventListener("click", () => revealWorkspaceFile(reportPath));
+    actions.append(restore, locate, deleteRun, deleteThread);
+  } else {
+    actions.append(restore, deleteRun, deleteThread);
+  }
+  item.append(actions);
+  return item;
+}
+
+function renderCheckModel(check, container, repair) {
+  const details = document.createElement("details");
+  details.className = "history-output";
+  const summary = document.createElement("summary");
+  const argv = Array.isArray(check.argv) ? check.argv.join(" ") : "（参数不可恢复）";
+  summary.textContent = `${check.category || "检查"} · ${check.status || "未知状态"} · ${argv}`;
+  const body = document.createElement("pre");
+  body.textContent = [
+    `目录：${check.cwd || "（未知）"}`,
+    `超时：${check.timeout_seconds ?? "（未知）"} 秒`,
+    `退出码：${check.exit_code ?? "（无）"}`,
+    `本次轮次：${check.repair_round ?? 0}`,
+    `累计尝试：${check.repair_rounds ?? 0}`,
+    `备份：${(check.repair_backup_ids || []).join("、") || "（无）"}`,
+    `修复状态：${(check.repair_sessions || []).map((session) => `${session.status}（${session.attempts} 轮）`).join("、") || "（无）"}`,
+    "输出摘要：",
+    check.output_summary || "（无输出）",
+  ].join("\n");
+  details.append(summary, body);
+  container.append(details);
+  if (check.repairable && repair) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "history-action";
+    button.textContent = "修复此检查";
+    button.addEventListener("click", repair);
+    container.append(button);
+  }
+}
+
+async function loadChecksForRun(run, container, scope = "current") {
+  try {
+    const response = await serviceFetch(historyPath(`/runs/${encodeURIComponent(run.run_id)}/checks`, scope));
+    if (!response.ok) throw await apiError(response, "读取检查记录失败");
+    const checks = await response.json();
+    container.replaceChildren();
+    if (!checks.length) {
+      container.textContent = "这次运行没有开发检查记录。";
+      return;
+    }
+    for (const check of checks) {
+      const canRepair = scope === "current" && check.repairable;
+      renderCheckModel(check, container, canRepair ? async () => {
+        if (await recoverThread(run, scope)) startRepair({ runId: run.run_id, callId: check.call_id });
+      } : null);
+    }
+  } catch (error) {
+    container.textContent = error.message;
+  }
+}
+
+async function loadApprovalsForRun(run, container, scope = "current") {
+  try {
+    const response = await serviceFetch(historyPath(`/runs/${encodeURIComponent(run.run_id)}/approvals`, scope));
+    if (!response.ok) throw await apiError(response, "读取审批记录失败");
+    const approvals = await response.json();
+    container.replaceChildren();
+    if (!approvals.length) {
+      container.textContent = "这次运行没有持久审批记录；旧运行可能未记录。";
+      return;
+    }
+    const outcomes = { approved: "已批准", rejected: "已拒绝", timed_out: "已超时", cancelled: "已取消", failed: "审批失败" };
+    const statuses = { running: "执行中", succeeded: "执行成功", failed: "执行失败", interrupted: "执行中断" };
+    for (const approval of approvals) {
+      const details = document.createElement("details");
+      details.className = "history-output";
+      const summary = document.createElement("summary");
+      const commandStatus = approval.command_status;
+      const execution = commandStatus || approval.execution_status;
+      summary.textContent = `审批 · ${approval.tool_name} · ${outcomes[approval.outcome] || approval.outcome} · ${statuses[execution] || execution || "未执行或状态未知"}`;
+      const body = document.createElement("pre");
+      body.textContent = [
+        `调用 ID：${approval.call_id}`,
+        `风险等级：${approval.risk_level}`,
+        `决定时间：${formatRunDate(approval.decided_at * 1000)}`,
+        `执行耗时：${approval.execution_duration_ms == null ? "未知" : `${approval.execution_duration_ms} 毫秒`}`,
+        `命令退出码：${approval.exit_code == null ? "无记录" : approval.exit_code}`,
+        `备份 ID：${(approval.backup_ids || []).join("、") || "无记录"}`,
+      ].join("\n");
+      details.append(summary, body);
+      container.append(details);
+    }
+  } catch (error) {
+    container.textContent = error.message;
+  }
+}
+
+async function loadCallsForRun(run, container, scope = "current") {
+  try {
+    const response = await serviceFetch(historyPath(`/runs/${encodeURIComponent(run.run_id)}/calls`, scope));
+    if (!response.ok) throw await apiError(response, "读取调用记录失败");
+    const calls = await response.json();
+    container.replaceChildren();
+    if (!calls.length) {
+      container.textContent = "没有逐次调用记录；旧运行可能未记录。";
+      return;
+    }
+    for (const call of calls) {
+      const line = document.createElement("div");
+      const tokens = call.kind === "model"
+        ? ` · Token ${call.total_tokens == null ? "未知" : call.total_tokens}` : "";
+      line.textContent = `${formatRunDate(call.finished_at * 1000)} · ${call.kind === "model" ? "模型" : call.name || "工具"} · ${call.status === "succeeded" ? "成功" : "失败"} · ${call.duration_ms} 毫秒${tokens}${call.error_type ? ` · ${call.error_type}` : ""}`;
+      container.append(line);
+    }
+  } catch (error) {
+    container.textContent = error.message;
+  }
+}
+
+async function loadChecksForChat(runId) {
+  try {
+    const response = await serviceFetch(historyPath(`/runs/${encodeURIComponent(runId)}/checks`));
+    if (!response.ok) return;
+    const checks = await response.json();
+    for (const check of checks) {
+      const card = toolCards.get(check.call_id);
+      if (!card?.details || card.checkRendered) continue;
+      card.checkRendered = true;
+      renderCheckModel(check, card.details, check.repairable
+        ? () => startRepair({ runId, callId: check.call_id }) : null);
+    }
+  } catch {
+    // 聊天工具结果仍保留原始回执；历史面板可再次查询持久化检查记录。
+  }
+}
+
+async function loadRunHistory(reset = false) {
+  if (historyLoading) return;
+  if (reset) {
+    historyOffset = 0;
+    historyHasMore = false;
+    historyList.replaceChildren();
+  }
+  historyLoading = true;
+  updateHistoryControls();
+  historyStatus.textContent = historyOffset ? `已加载 ${historyOffset} 条记录，正在读取更多…` : "正在加载运行记录…";
+  try {
+    const response = await serviceFetch(historyPath(`/runs?limit=50&offset=${historyOffset}`));
+    if (!response.ok) throw await apiError(response, "读取运行记录失败");
+    const runs = await response.json();
+    if (!Array.isArray(runs)) throw new Error("运行记录格式无效");
+    for (const run of runs) historyList.append(renderHistoryRun(run));
+    historyOffset += runs.length;
+    historyHasMore = runs.length === 50;
+    clearHistoryButton.disabled = historyOffset === 0;
+    historyLoadMoreButton.hidden = !historyHasMore;
+    if (historyOffset === 0) {
+      const empty = document.createElement("div");
+      empty.className = "history-empty";
+      empty.textContent = "还没有运行记录。提交任务后，历史会显示在这里。";
+      historyList.append(empty);
+      historyStatus.textContent = "暂无运行记录";
+    } else {
+      historyStatus.textContent = `已加载 ${historyOffset} 条记录${historyHasMore ? "，可继续向前翻阅" : ""}`;
+    }
+  } catch (error) {
+    historyStatus.textContent = error.message;
+  } finally {
+    historyLoading = false;
+    updateHistoryControls();
+  }
+}
+
+async function recoverThread(run, scope = "current") {
+  if (sendButton.disabled) return false;
+  const request = ++recoveryRequest;
+  try {
+    const response = await serviceFetch(historyPath(`/threads/messages?thread_id=${encodeURIComponent(run.thread_id)}`, scope));
+    if (!response.ok) throw await apiError(response, "读取会话内容失败");
+    const snapshot = await response.json();
+    if (request !== recoveryRequest) return false;
+    threadId = snapshot.thread_id || run.thread_id;
+    activeRunId = null;
+    currentTask = null;
+    currentAssistantBubble = null;
+    toolCards.clear();
+    toolRecordGroups.clear();
+    closePendingApprovals();
+    renderExecutionTodos([]);
+    executionTodoSummary.textContent = "未创建";
+    executionTodoEmpty.textContent = "复杂任务拆解后，步骤会显示在这里。";
+    messages.replaceChildren();
+    messages.classList.remove("empty-state");
+
+    const historyMessages = Array.isArray(snapshot.messages) ? snapshot.messages : [];
+    for (const message of historyMessages) {
+      if (message.role === "user") addMessage("user", "你", message.content || "");
+      else addMessage("assistant", message.role === "tool" ? `工具 · ${message.name || "调用"}` : "Agent", message.content || "");
+    }
+    if (!historyMessages.length) {
+      addMessage("user", "你", run.instruction || "（没有任务指令）");
+      if (run.output) addMessage("assistant", "Agent", run.output);
+      else if (run.error) addNotice(`该次运行未完成：${run.error}`, true);
+      addNotice("没有找到保存的对话消息；显示的是运行记录快照。后续消息不会重发这次任务。");
+    }
+    if (snapshot.truncated) addNotice("会话较长，当前只显示最近 500 条消息；继续对话仍沿用完整会话记忆。");
+    if (scope === "legacy") addNotice(`发送下一条消息后，这个旧会话将归入「${directoryLabel(currentWorkingDirectory)}」。`);
+    if (run.status === "interrupted") addNotice("这次运行在服务重启时中断；当前展示的是已保存内容。已执行操作不会回滚。", true);
+    if (run.status === "cancelled") addNotice("这次运行已取消；已执行操作不会回滚，请先核对成果再继续。", true);
+    if (run.status === "running") addNotice("历史记录仍标记为执行中；打开会话不会重新启动任务。", true);
+    const reportPath = extractVerifiedReportPath(run?.output);
+    if (reportPath) {
+      const notice = addNotice(`已记录报告成果：${reportPath}`);
+      appendReportLocation(notice, reportPath);
+    }
+
+    setBusy(false);
+    setTaskState("idle", "已打开历史会话，可发送新消息；未完成任务不会自动续跑。");
+    void loadSidebarThreads();
+    document.querySelectorAll(".nav-item").forEach((button) => {
+      const active = button.dataset.navTarget === "chat";
+      button.classList.toggle("active", active);
+      if (active) button.setAttribute("aria-current", "page");
+      else button.removeAttribute("aria-current");
+    });
+    historyDialog.close();
+    document.querySelector("main.chat-app").dataset.railOpen = "false";
+    input.focus();
+    return true;
+  } catch (error) {
+    if (request !== recoveryRequest) return false;
+    if (historyDialog.open) historyStatus.textContent = error.message;
+    else sidebarThreadStatus.textContent = error.message;
+    return false;
+  }
+}
+
+async function clearRunHistory() {
+  if (historyLoading) return;
+  const range = currentWorkingDirectory ? historyScope.selectedOptions[0].textContent : "全部";
+  if (!window.confirm(`清空「${range}」的运行记录？保存的会话记忆会保留。`)) return;
+  try {
+    const response = await serviceFetch(historyPath("/runs"), { method: "DELETE" });
+    if (!response.ok) throw await apiError(response, "清空运行记录失败");
+    await loadRunHistory(true);
+  } catch (error) {
+    historyStatus.textContent = error.message;
+  }
+}
+
+function renderRecentTasks() {
+  recentTaskList.replaceChildren();
+  if (!recentTasks.length) {
+    const empty = document.createElement("li");
+    empty.className = "recent-empty";
+    empty.textContent = "完成的任务会显示在这里";
+    recentTaskList.append(empty);
+    return;
+  }
+  for (const task of recentTasks) {
+    const item = document.createElement("li");
+    item.className = "recent-task";
+    item.dataset.state = task.state;
+    const mark = document.createElement("span");
+    mark.className = "recent-task-mark";
+    mark.textContent = task.state === "done" ? "✓" : ["running", "cancelling"].includes(task.state) ? "◌" : task.state === "error" ? "!" : "Ⅱ";
+    const copy = document.createElement("span");
+    copy.className = "recent-task-copy";
+    const title = document.createElement("strong");
+    title.textContent = task.instruction;
+    const meta = document.createElement("small");
+    const labels = { connecting: "正在连接", running: "执行中", cancelling: "正在取消", done: "本轮结束", cancelled: "已取消", error: "未完成" };
+    meta.textContent = `${labels[task.state] || "任务"} · ${new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit" }).format(task.createdAt)}`;
+    copy.append(title, meta);
+    item.append(mark, copy);
+    recentTaskList.append(item);
+  }
+}
+
+async function loadArtifacts() {
+  const request = ++artifactRequest;
+  const workspace = currentWorkingDirectory;
+  artifactList.replaceChildren();
+  const empty = document.createElement("li");
+  empty.className = "artifact-empty";
+  if (!workspace || !serviceAccessToken) {
+    empty.textContent = "连接并选择工作目录后显示成果";
+    artifactList.append(empty);
+    return;
+  }
+  empty.textContent = "正在读取成果…";
+  artifactList.append(empty);
+  try {
+    const response = await serviceFetch("/artifacts");
+    if (!response.ok) throw await apiError(response, "读取成果失败");
+    const artifacts = await response.json();
+    if (request !== artifactRequest || workspace !== currentWorkingDirectory) return;
+    if (!Array.isArray(artifacts)) throw new Error("成果数据格式无效");
+    artifactList.replaceChildren();
+    if (!artifacts.length) {
+      empty.textContent = "当前目录暂无已核验报告";
+      artifactList.append(empty);
+      return;
+    }
+    for (const artifact of artifacts) {
+      const item = document.createElement("li");
+      item.className = "artifact-item";
+      const name = document.createElement("strong");
+      name.textContent = artifact.name;
+      const path = document.createElement("small");
+      path.textContent = artifact.path;
+      const details = document.createElement("small");
+      const size = new Intl.NumberFormat("zh-CN").format(artifact.size_bytes);
+      details.textContent = `${size} 字节 · ${new Date(artifact.modified_at).toLocaleString("zh-CN")}`;
+      const locate = document.createElement("button");
+      locate.type = "button";
+      locate.textContent = "在 Finder 中定位";
+      locate.addEventListener("click", () => {
+        if (workspace !== currentWorkingDirectory) return;
+        revealWorkspaceFile(artifact.path);
+      });
+      item.append(name, path, details, locate);
+      artifactList.append(item);
+    }
+  } catch (error) {
+    if (request !== artifactRequest || workspace !== currentWorkingDirectory) return;
+    empty.textContent = error.message;
+    artifactList.replaceChildren(empty);
+  }
+}
+
+function beginRecentTask(instruction) {
+  currentTask = { instruction, state: "connecting", createdAt: new Date() };
+  recentTasks.unshift(currentTask);
+  if (recentTasks.length > 4) recentTasks.pop();
+  renderRecentTasks();
+  setTaskState("connecting", "已收到任务，正在建立执行连接。");
+}
+
+function finishCurrentTask(state, description) {
+  if (currentTask) {
+    currentTask.state = state;
+    renderRecentTasks();
+  }
+  setTaskState(state, description);
+}
+
+function setBusy(busy) {
+  if (busy) recoveryRequest++;
+  if (busy) closeDirectoryMenu();
+  sendButton.disabled = busy;
+  input.disabled = busy;
+  newChatButton.disabled = busy;
+  // 任务运行期间锁定目录和会话入口，避免同一轮任务跨工作区。
+  workingDirectoryButton.disabled = busy;
+  sidebarChooseDirectory.disabled = busy;
+  document.querySelectorAll(".saved-directory, .directory-menu-trigger, .thread-item").forEach((item) => { item.disabled = busy; });
+  cancelButton.classList.toggle("hidden", !busy);
+  sendButton.textContent = busy ? "运行中…" : "发送 ↑";
+  cancelButton.disabled = false;
+  cancelButton.textContent = "取消";
+}
+
+function scrollToBottom() {
+  messages.scrollTop = messages.scrollHeight;
+}
+
+function setMessageContent(bubble, text, formatted = false) {
+  if (formatted) {
+    bubble.classList.add("markdown-body");
+    bubble.replaceChildren(renderMarkdown(text));
+  } else {
+    bubble.classList.remove("markdown-body");
+    bubble.textContent = text;
+  }
+}
+
+function addMessage(role, label, text = "") {
+  const welcome = $("#welcome");
+  if (welcome) {
+    welcome.remove();
+    messages.classList.remove("empty-state");
+  }
+  const row = document.createElement("article");
+  row.className = `message ${role}`;
+  const avatar = document.createElement("div");
+  avatar.className = "avatar";
+  if (role === "user") {
+    avatar.textContent = "你";
+  } else {
+    const logo = document.createElement("img");
+    logo.src = "./assets/automation-agent-logo.png";
+    logo.alt = "";
+    avatar.append(logo);
+  }
+  const content = document.createElement("div");
+  content.className = "message-content";
+  const caption = document.createElement("div");
+  caption.className = "message-label";
+  caption.textContent = label;
+  const bubble = document.createElement("div");
+  bubble.className = "bubble";
+  setMessageContent(bubble, text, role === "assistant" && label === "Agent");
+  content.append(caption, bubble);
+  row.append(avatar, content);
+  messages.append(row);
+  scrollToBottom();
+  return bubble;
+}
+
+function extractVerifiedReportPath(text) {
+  if (typeof text !== "string" || !text.includes("[系统核验]")) return "";
+  const match = text.match(/^文件：(.+)$/m);
+  return match ? match[1].trim() : "";
+}
+
+function revealWorkspaceFile(path) {
+  if (typeof path !== "string" || !path) return;
+  if (window.parent !== window) {
+    window.parent.postMessage({ type: "automation-agent.reveal-file", path }, window.location.origin);
+  } else {
+    addNotice(`文件位置：${path}（在桌面应用中支持直接在 Finder 定位）`);
+  }
+}
+
+function appendReportLocation(notice, path) {
+  if (!notice || !path) return;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "notice-action";
+  button.textContent = "在 Finder 中定位";
+  button.title = path;
+  button.addEventListener("click", () => revealWorkspaceFile(path));
+  notice.append(button);
+  scrollToBottom();
+}
+
+function addNotice(text, tone = "info") {
+  const notice = document.createElement("div");
+  // 保留旧调用的布尔参数兼容，新增 warning 用于不会结束当前任务的问题。
+  if (typeof tone === "boolean") tone = tone ? "error" : "info";
+  notice.className = `run-notice${tone === "info" ? "" : ` ${tone}`}`;
+  notice.textContent = text;
+  messages.append(notice);
+  scrollToBottom();
+  return notice;
+}
+
+function getToolRecordGroup(event) {
+  let group = toolRecordGroups.get(event.run_id);
+  if (group) return group;
+  const container = document.createElement("section");
+  container.className = "tool-record-group";
+  container.dataset.state = "running";
+  const details = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.className = "tool-record-summary";
+  const title = document.createElement("span");
+  title.className = "tool-record-title";
+  title.textContent = "工具调用记录";
+  const meta = document.createElement("span");
+  meta.className = "tool-record-meta";
+  meta.textContent = "执行中";
+  summary.append(title, meta);
+  const list = document.createElement("div");
+  list.className = "tool-record-list";
+  details.append(summary, list);
+  container.append(details);
+  messages.append(container);
+  group = { container, details, list, meta, count: 0, active: 0, failed: 0 };
+  toolRecordGroups.set(event.run_id, group);
+  return group;
+}
+
+function updateToolRecordGroup(group) {
+  group.container.dataset.state = group.active ? "running" : group.failed ? "error" : "done";
+  group.meta.textContent = group.active
+    ? `${group.count} 项 · ${group.active} 项执行中`
+    : `${group.count} 项 · ${group.failed ? "有失败" : "已完成"}`;
+}
+
+function finishToolRecordGroup(runId, status) {
+  const group = toolRecordGroups.get(runId);
+  if (!group) return;
+  group.active = 0;
+  group.container.dataset.state = status === "error" ? "error" : "done";
+  group.meta.textContent = `${group.count} 项 · ${status === "cancelled" ? "已取消" : status === "error" ? "已中断" : group.failed ? "有失败" : "已完成"}`;
+}
+
+function addToolActivity(event) {
+  const activity = document.createElement("div");
+  activity.className = "activity";
+  activity.dataset.state = "running";
+  const details = document.createElement("details");
+  const summary = document.createElement("summary");
+  const label = document.createElement("span");
+  label.className = "activity-tool";
+  label.textContent = event.name || "工具";
+  const meta = document.createElement("span");
+  meta.className = "activity-meta";
+  meta.textContent = "执行中";
+  summary.append(label, meta);
+  details.append(summary);
+  if (event.args && Object.keys(event.args).length) {
+    const args = document.createElement("div");
+    args.className = "activity-body";
+    args.textContent = `参数\n${JSON.stringify(event.args, null, 2)}`;
+    details.append(args);
+  }
+  activity.append(details);
+  const group = getToolRecordGroup(event);
+  group.count++;
+  group.active++;
+  updateToolRecordGroup(group);
+  group.list.append(activity);
+  toolCards.set(event.call_id, { activity, details, meta, runId: event.run_id, args: event.args || {}, recordGroup: group });
+  currentAssistantBubble = null;
+  scrollToBottom();
+}
+
+// 固定面板只显示最早一项。重复事件或并行工具的后续请求不会收起用户正在看的 diff。
+function renderNextApproval() {
+  const event = pendingApprovals.values().next().value;
+  if (!event) {
+    approvalPanel.hidden = true;
+    delete approvalPanel.dataset.callId;
+    $("#approvalAnnouncement").textContent = "";
+    return;
+  }
+  if (approvalPanel.dataset.callId === event.call_id) return;
+  const hadFocus = approvalPanel.contains(document.activeElement);
+  approvalPanel.dataset.callId = event.call_id;
+  $("#approvalTitle").textContent = `等待审批 · ${event.name}`;
+  $("#approvalRisk").textContent = riskLabels[event.risk_level] || "工具调用";
+  $("#approvalDescription").textContent = toolDescriptions[event.name] || "请核对这次工具调用的参数。";
+
+  const args = event.args || {};
+  const diff = typeof args.diff === "string" ? args.diff : "";
+  const groupPaths = Array.isArray(args.files) ? args.files.map((file) => file.path).join("、") : "";
+  const entries = Object.entries(args);
+  $("#approvalPreview").textContent = ["run_command", "install_python_dependency"].includes(event.name) && Array.isArray(args.argv)
+    ? `命令：${JSON.stringify(args.argv)} · 目录：${args.cwd || "."} · 超时：${args.timeout_seconds ?? "?"} 秒${args.project_script ? `\n项目脚本：${args.project_script}` : ""}`
+    : diff
+      ? `${groupPaths || args.path || "文件"} · ${args.summary || "内容将发生变化"}`
+      : entries.slice(0, 3).map(([key, value]) => {
+      const preview = typeof value === "string" ? value : JSON.stringify(value);
+      return `${key}=${preview.length > 72 ? preview.slice(0, 72) + "…" : preview}`;
+    }).join(" · ");
+  $("#approvalDetails").open = Boolean(groupPaths) || event.risk_level === "external_read";
+  $("#approvalSummary").textContent = diff ? "查看变更差异" : "查看完整参数";
+  $("#approvalArgs").textContent = diff || JSON.stringify(args, null, 2);
+  $("#approvalArgs").classList.toggle("approval-diff", Boolean(diff));
+  approvalPanel.hidden = false;
+  $("#approvalAnnouncement").textContent = `等待审批：${event.name}。${groupPaths || args.path || ""}`;
+  if (hadFocus) $("#approvalTitle").focus({ preventScroll: true });
+}
+
+function dismissApproval(event) {
+  if (pendingApprovals.get(event.call_id)?.run_id !== event.run_id) return;
+  pendingApprovals.delete(event.call_id);
+  renderNextApproval();
+}
+
+approvalPanel.addEventListener("click", (click) => {
+  const button = click.target.closest("button");
+  const event = pendingApprovals.get(approvalPanel.dataset.callId);
+  // 双击的第二下仍属于刚做完的决定，不能顺手批准接替它的新调用。
+  if (!button || !event || click.detail > 1 || activeRunId !== event.run_id) return;
+  if (socket?.readyState !== WebSocket.OPEN) {
+    closePendingApprovals();
+    addNotice("连接已关闭，本次审批无法提交。", true);
+    return;
+  }
+  try {
+    socket.send(JSON.stringify({
+      type: "approval.respond", run_id: event.run_id, call_id: event.call_id,
+      approved: button.value === "allow",
+    }));
+  } catch {
+    addNotice("审批决定未能送达，请检查连接状态。", true);
+  }
+  dismissApproval(event);
+});
+
+function closePendingApprovals() {
+  pendingApprovals.clear();
+  renderNextApproval();
+}
+
+function startRepair(source) {
+  if (activeRunId || !threadId) return;
+  const instruction = "修复刚才失败的开发检查，严格使用受控修复流程。每轮严格串行：相关文件有多处修改时只调用一次 edit_files，一处修改可调用 edit_file；等待整组差异审批和写入完成，再只调用来源中的原检查命令一次。最多三轮；不得修改原检查命令或降低测试期望。";
+  addMessage("user", "你", instruction);
+  beginRecentTask(instruction);
+  setBusy(true);
+  void connect().then((ws) => {
+    ws.send(JSON.stringify({
+      type: "run.start", instruction, task_name: "修复失败检查", thread_id: threadId,
+      workspace: currentWorkingDirectory || undefined,
+      repair_source_run_id: source.runId, repair_source_call_id: source.callId,
+    }));
+  }).catch((error) => {
+    setBusy(false);
+    finishCurrentTask("error", "无法启动修复任务。");
+    addNotice(error.message, true);
+  });
+}
+
+function showEvent(event) {
+  if (event.type === "run.start") {
+    activeRunId = event.run_id;
+    threadId = event.thread_id || threadId;
+    if (currentTask) {
+      currentTask.state = "running";
+      renderRecentTasks();
+    }
+    setTaskState("running", "Agent 正在处理任务，执行过程会显示在对话中。");
+    addNotice(`开始运行 · ${event.run_id}`);
+  } else if (event.type === "model.text") {
+    const chunk = event.text || "";
+    if (!currentAssistantBubble && !chunk.trim()) return;
+    if (!currentAssistantBubble) currentAssistantBubble = addMessage("assistant", "Agent", "");
+    const assistantText = (currentAssistantBubble.dataset.rawText || "") + chunk;
+    currentAssistantBubble.dataset.rawText = assistantText;
+    setMessageContent(currentAssistantBubble, assistantText, true);
+    scrollToBottom();
+  } else if (event.type === "tool.start") {
+    if (event.name === "write_todos") {
+      // 工具可能因字段校验失败而不更新状态；先暂存，成功回执后再展示。
+      toolCards.set(event.call_id, { executionTodo: true, todos: event.args?.todos });
+    } else {
+      addToolActivity(event);
+    }
+    dismissApproval(event);
+  } else if (event.type === "tool.end" || event.type === "tool.error") {
+    let card = toolCards.get(event.call_id);
+    if (card?.executionTodo || event.name === "write_todos") {
+      toolCards.delete(event.call_id);
+      if (event.type === "tool.end" && card?.executionTodo) {
+        renderExecutionTodos(card.todos);
+      } else if (event.type === "tool.error") {
+        executionTodoCard.dataset.state = "error";
+        executionTodoSummary.textContent = "同步失败";
+        const reason = event.message || "工具未返回错误详情。";
+        executionTodoEmpty.hidden = false;
+        executionTodoEmpty.textContent = `执行清单同步失败：${reason}`;
+        addNotice(`执行清单同步失败：${reason}`, true);
+      }
+      currentAssistantBubble = null;
+      return;
+    }
+    if (!card) {
+      addToolActivity(event);
+      card = toolCards.get(event.call_id);
+    }
+    card.activity.dataset.state = event.type === "tool.error" ? "error" : "done";
+    card.meta.textContent = event.type === "tool.error"
+      ? `失败${event.duration_ms == null ? "" : ` · ${event.duration_ms} ms`}`
+      : `完成 · ${event.duration_ms ?? 0} ms`;
+    if (card.recordGroup && !card.recordFinished) {
+      card.recordFinished = true;
+      card.recordGroup.active = Math.max(0, card.recordGroup.active - 1);
+      if (event.type === "tool.error") card.recordGroup.failed++;
+      updateToolRecordGroup(card.recordGroup);
+    }
+    const result = event.result_preview || event.message;
+    if (result) {
+      const body = document.createElement("div");
+      body.className = "activity-body";
+      body.textContent = result;
+      card.details.append(body);
+    }
+    dismissApproval(event);
+    if (event.repair_status) {
+      addNotice(event.repair_message || "受控修复已结束。", event.repair_status === "succeeded" ? "success" : "warning");
+    }
+    currentAssistantBubble = null;
+  } else if (event.type === "approval.request") {
+    if (event.run_id !== activeRunId || cancelButton.disabled || pendingApprovals.has(event.call_id)) return;
+    pendingApprovals.set(event.call_id, event);
+    renderNextApproval();
+  } else if (event.type === "approval.expired") {
+    if (pendingApprovals.get(event.call_id)?.run_id === event.run_id) {
+      addNotice("本次审批已超时，工具未执行。", "warning");
+    }
+    dismissApproval(event);
+  } else if (event.type === "run.end") {
+    finishToolRecordGroup(event.run_id, "done");
+    if (currentAssistantBubble) {
+      setMessageContent(currentAssistantBubble, event.output || currentAssistantBubble.dataset.rawText || "（没有文本输出）", true);
+    } else if (event.output) {
+      addMessage("assistant", "Agent", event.output);
+    }
+    const repairDone = event.repair_status === "succeeded";
+    const repairStopped = Boolean(event.repair_status) && !repairDone;
+    const reportCheck = event.report_verification;
+    const reportFailed = reportCheck?.status === "failed";
+    const baseOutcome = reportCheck?.message || event.repair_message
+      || `本轮结束 · ${event.duration_ms ?? 0} ms · ${event.messages ?? 0} 条消息`;
+    const outcomeText = reportCheck?.path ? `${baseOutcome} · ${reportCheck.path}` : baseOutcome;
+    const notice = addNotice(outcomeText, reportFailed ? "error" : repairStopped ? "warning" : "success");
+    if (reportCheck?.path && typeof appendReportLocation === "function") {
+      appendReportLocation(notice, reportCheck.path);
+    }
+    if (reportCheck?.status === "passed") void loadArtifacts();
+    closePendingApprovals();
+    activeRunId = null;
+    void loadChecksForChat(event.run_id);
+    setBusy(false);
+    // run.end 仅表示模型结束本轮，任务是否达成要以答复和工具结果为准。
+    finishCurrentTask(reportFailed || repairStopped ? "error" : "done",
+      reportCheck?.message || event.repair_message || (repairDone ? "检查通过，修复完成。" : "本轮运行已结束，请查看答复和工具执行结果。"));
+    currentAssistantBubble = null;
+    void loadSidebarThreads();
+    input.focus();
+  } else if (event.type === "run.cancelled") {
+    finishToolRecordGroup(event.run_id, "cancelled");
+    addNotice(event.reason || "本轮已取消；已执行操作不会回滚。");
+    closePendingApprovals();
+    activeRunId = null;
+    setBusy(false);
+    finishCurrentTask("cancelled", "任务已取消；请先核对已执行操作，再决定后续指令。");
+    currentAssistantBubble = null;
+    void loadSidebarThreads();
+    input.focus();
+  } else if (event.type === "run.error") {
+    // recoverable 错误只说明某条命令无效（例如重复应答），不代表 run 已结束。
+    const message = event.message || "发生未知错误";
+    addNotice(
+      event.recoverable ? `可恢复问题 · ${message}` : `任务未完成 · ${message}`,
+      event.recoverable ? "warning" : "error",
+    );
+    if (!event.recoverable && (!event.run_id || event.run_id === activeRunId)) {
+      finishToolRecordGroup(event.run_id || activeRunId, "error");
+      closePendingApprovals();
+      activeRunId = null;
+      setBusy(false);
+      finishCurrentTask("error", "任务未能完成，请查看对话中的错误信息。");
+      currentAssistantBubble = null;
+      void loadSidebarThreads();
+      input.focus();
+    }
+  } else if (event.type === "run.progress") {
+    addNotice(event.note || "正在处理");
+  }
+}
+
+function connect() {
+  if (socket && socket.readyState === WebSocket.OPEN) return Promise.resolve(socket);
+  if (connectPromise) return connectPromise;
+  setConnection("connecting", "正在连接");
+  const url = new URL("/ws", `${serviceOrigin}/`);
+  url.protocol = new URL(serviceOrigin).protocol === "https:" ? "wss:" : "ws:";
+  connectionHost.textContent = new URL(serviceOrigin).host;
+  // WebView 的 WebSocket API 无法设置 Authorization，改用握手子协议传入凭证。
+  const protocols = serviceAccessToken ? ["automation-agent.v1", `bearer.${serviceAccessToken}`] : [];
+  const currentSocket = new WebSocket(url, protocols);
+  socket = currentSocket;
+  let failed = false;
+  connectPromise = new Promise((resolve, reject) => {
+    let settled = false;
+    const settleFailure = (message) => {
+      if (settled) return;
+      settled = true;
+      if (socket === currentSocket) connectPromise = null;
+      reject(new Error(message));
+    };
+    currentSocket.addEventListener("open", () => {
+      if (socket !== currentSocket) return;
+      settled = true;
+      connectPromise = null;
+      setConnection("connected", "已连接");
+      void loadSidebarThreads();
+      void loadArtifacts();
+      void recoverInterruptedRepairs();
+      resolve(currentSocket);
+    }, { once: true });
+    currentSocket.addEventListener("error", () => {
+      if (socket !== currentSocket) return;
+      failed = true;
+      setConnection("error", "连接失败");
+      settleFailure("无法连接 Agent 服务，请确认服务仍在运行。可点击“重试连接”，重试不会重发任务。");
+    }, { once: true });
+    currentSocket.addEventListener("message", (message) => {
+      if (socket !== currentSocket) return;
+      try { showEvent(JSON.parse(message.data)); }
+      catch { addNotice("服务返回了无法解析的事件。", true); }
+    });
+    currentSocket.addEventListener("close", () => {
+      if (socket !== currentSocket) {
+        settleFailure("Agent 服务连接已切换。");
+        return;
+      }
+      connectPromise = null;
+      setConnection(failed ? "error" : "idle", failed ? "连接失败" : "连接已关闭");
+      if (!settled) settleFailure("Agent 服务连接已关闭。请检查服务状态后重试。");
+      if (activeRunId) {
+        const disconnectedRunId = activeRunId;
+        closePendingApprovals();
+        activeRunId = null;
+        setBusy(false);
+        finishCurrentTask("error", "连接中断，任务终态待查询；已执行操作不会回滚。");
+        const notice = addNotice("连接中断；服务将请求取消本轮，当前调用可能仍在结束。已执行操作不会回滚，重连不会重发任务。", true);
+        const checkStatus = document.createElement("button");
+        checkStatus.type = "button";
+        checkStatus.className = "history-action";
+        checkStatus.textContent = "查询本轮状态";
+        checkStatus.addEventListener("click", async () => {
+          checkStatus.disabled = true;
+          try {
+            const response = await serviceFetch(historyPath(`/runs/${encodeURIComponent(disconnectedRunId)}`, "current"));
+            if (!response.ok) throw await apiError(response, "查询运行状态失败");
+            const run = await response.json();
+            const state = runStatusLabels[run.status] || "状态未知";
+            const detail = run.status === "running" ? "当前调用仍可能执行；稍后再次查询。"
+              : run.error || "请查看历史和工作目录中的实际结果。";
+            addNotice(`本轮状态：${state}。${detail} 已执行操作不会回滚。`);
+          } catch (error) {
+            addNotice(`无法确认本轮状态：${error.message}。请重连后查询，或切回原工作目录查看历史。`, true);
+          } finally {
+            checkStatus.disabled = false;
+          }
+        });
+        const openHistory = document.createElement("button");
+        openHistory.type = "button";
+        openHistory.className = "history-action";
+        openHistory.textContent = "查看历史会话";
+        openHistory.addEventListener("click", () => {
+          historyDialog.showModal();
+          void loadThreadHistory(true);
+          void loadRunHistory(true);
+        });
+        notice.append(checkStatus, openHistory);
+      }
+    });
+  });
+  return connectPromise;
+}
+
+retryConnectionButton.addEventListener("click", async () => {
+  retryConnectionButton.disabled = true;
+  try {
+    await connect();
+    addNotice("已连接到 Agent 服务。重试没有发送或重发任务。");
+  } catch (error) {
+    addNotice(error.message, true);
+  } finally {
+    retryConnectionButton.disabled = false;
+  }
+});
+
+form.addEventListener("submit", async (submitEvent) => {
+  submitEvent.preventDefault();
+  const instruction = input.value.trim();
+  if (!instruction || sendButton.disabled) return;
+
+  addMessage("user", "你", instruction);
+  beginRecentTask(instruction);
+  input.value = "";
+  setBusy(true);
+  currentAssistantBubble = null;
+
+  try {
+    const ws = await connect();
+    ws.send(JSON.stringify({
+      type: "run.start",
+      instruction,
+      task_name: instruction.slice(0, 30),
+      thread_id: threadId || undefined,
+      workspace: currentWorkingDirectory || undefined,
+    }));
+  } catch (error) {
+    setBusy(false);
+    finishCurrentTask("error", "无法连接到 Agent，任务未提交。请检查服务后重试。");
+    addNotice(error.message, true);
+    input.value = instruction;
+    input.focus();
+  }
+});
+
+cancelButton.addEventListener("click", () => {
+  if (socket && socket.readyState === WebSocket.OPEN && activeRunId) {
+    socket.send(JSON.stringify({ type: "cancel" }));
+    cancelButton.disabled = true;
+    cancelButton.textContent = "正在取消…";
+    closePendingApprovals();
+    finishCurrentTask("cancelling", "已请求取消，正在等待当前调用退出；已完成的操作不会回滚。");
+  }
+});
+
+newChatButton.addEventListener("click", () => {
+  if (activeRunId) return;
+  recoveryRequest++;
+  sidebarThreadList.querySelector(".active")?.classList.remove("active");
+  threadId = null;
+  activeRunId = null;
+  currentTask = null;
+  currentAssistantBubble = null;
+  toolCards.clear();
+  toolRecordGroups.clear();
+  renderExecutionTodos([]);
+  executionTodoSummary.textContent = "未创建";
+  executionTodoEmpty.textContent = "复杂任务拆解后，步骤会显示在这里。";
+  closePendingApprovals();
+  messages.innerHTML = `<div class="welcome" id="welcome"><img class="welcome-mark" src="./assets/automation-agent-logo.png" alt="" aria-hidden="true"><div class="welcome-copy"><h2>你好，我是阿序 <span aria-hidden="true">✦</span></h2><p>你的个人桌面 AI Agent，可以帮你处理本地文件、整理数据和生成通知。</p></div></div>`;
+  messages.classList.add("empty-state");
+  setBusy(false);
+  setTaskState("idle", "随时待命，开始你的任务吧。");
+  input.focus();
+});
+
+document.querySelectorAll(".nav-item[data-nav-target]").forEach((button) => {
+  button.addEventListener("click", () => {
+    document.querySelectorAll(".nav-item").forEach((item) => {
+      const active = item === button;
+      item.classList.toggle("active", active);
+      if (active) item.setAttribute("aria-current", "page");
+      else item.removeAttribute("aria-current");
+    });
+    const targetId = button.dataset.navTarget;
+    if (targetId === "chat") {
+      document.querySelector("main.chat-app").dataset.railOpen = "false";
+      input.focus();
+      return;
+    }
+    if (targetId === "history") {
+      historyDialog.showModal();
+      void loadThreadHistory(true);
+      void loadRunHistory(true);
+      return;
+    }
+    const compactLayout = window.matchMedia("(max-width: 860px)").matches;
+    if (compactLayout) document.querySelector("main.chat-app").dataset.railOpen = "true";
+    document.getElementById(targetId)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  });
+});
+
+closeHistoryButton.addEventListener("click", () => historyDialog.close());
+sidebarChooseDirectory.addEventListener("click", () => requestDirectory());
+$("#addDirectoryChoice").addEventListener("click", () => {
+  directoryDialog.close();
+  requestDirectory();
+});
+$("#closeDirectoryDialog").addEventListener("click", () => directoryDialog.close());
+sidebarDirectoryCollapse.addEventListener("click", () => {
+  const collapsed = sidebarProject.dataset.collapsed !== "true";
+  sidebarProject.dataset.collapsed = String(collapsed);
+  sidebarDirectoryCollapse.setAttribute("aria-expanded", String(!collapsed));
+  sidebarDirectoryCollapse.setAttribute("aria-label", collapsed ? "展开工作目录会话" : "收起工作目录会话");
+  sidebarDirectoryCollapse.title = collapsed ? "展开会话列表" : "收起会话列表";
+});
+sidebarThreadMoreButton.addEventListener("click", () => {
+  historyDialog.showModal();
+  void loadThreadHistory(true);
+  void loadRunHistory(true);
+});
+refreshHistoryButton.addEventListener("click", () => {
+  void loadThreadHistory(true);
+  void loadRunHistory(true);
+});
+refreshArtifactsButton.addEventListener("click", () => { void loadArtifacts(); });
+historyScope.addEventListener("change", () => {
+  historyScopeHint.textContent = historyScope.value === "legacy"
+    ? "旧版没有记录目录。打开旧会话并继续发送消息，即可归入当前目录。"
+    : "打开历史会话后可发送新消息；未完成任务不会自动续跑。";
+  void loadThreadHistory(true);
+  void loadRunHistory(true);
+});
+sessionHistoryLoadMoreButton.addEventListener("click", () => {
+  if (sessionHistoryHasMore) void loadThreadHistory(false);
+});
+historyLoadMoreButton.addEventListener("click", () => {
+  if (historyHasMore) loadRunHistory(false);
+});
+clearHistoryButton.addEventListener("click", clearRunHistory);
+historyDialog.addEventListener("close", () => {
+  document.querySelectorAll(".nav-item").forEach((item) => {
+    if (item.dataset.navTarget === "history") {
+      item.classList.remove("active");
+      item.removeAttribute("aria-current");
+    } else if (item.dataset.navTarget === "chat") {
+      item.classList.add("active");
+      item.setAttribute("aria-current", "page");
+    }
+  });
+});
+
+sidebarSettingsButton.addEventListener("click", () => {
+  document.querySelectorAll(".nav-item").forEach((item) => {
+    const active = item === sidebarSettingsButton;
+    item.classList.toggle("active", active);
+    if (active) item.setAttribute("aria-current", "page");
+    else item.removeAttribute("aria-current");
+  });
+  document.querySelector("main.chat-app").dataset.railOpen = "false";
+  settingsDialog.showModal();
+});
+
+settingsDialog.addEventListener("close", () => {
+  sidebarSettingsButton.classList.remove("active");
+  sidebarSettingsButton.removeAttribute("aria-current");
+  const homeButton = document.querySelector('[data-nav-target="chat"]');
+  homeButton.classList.add("active");
+  homeButton.setAttribute("aria-current", "page");
+});
+closeSettingsDialogButton.addEventListener("click", () => settingsDialog.close());
+themeSelect.addEventListener("change", () => {
+  applyTheme(themeSelect.value);
+  try { localStorage.setItem("axu-theme", themeSelect.value); } catch { /* 本轮仍保留所选主题。 */ }
+});
+
+openMemorySettingsButton.addEventListener("click", () => {
+  settingsDialog.close();
+  resetMemoryForm();
+  memoryDialog.showModal();
+  void loadMemories();
+});
+openHistorySettingsButton.addEventListener("click", () => {
+  settingsDialog.close();
+  historyDialog.showModal();
+  void loadThreadHistory(true);
+  void loadRunHistory(true);
+});
+closeMemoryDialogButton.addEventListener("click", () => memoryDialog.close());
+memoryDialog.addEventListener("close", resetMemoryForm);
+memoryScope.addEventListener("change", () => {
+  resetMemoryForm();
+  void loadMemories();
+});
+newMemoryButton.addEventListener("click", () => {
+  resetMemoryForm();
+  memoryForm.hidden = false;
+  memoryContent.focus();
+});
+cancelMemoryEditButton.addEventListener("click", resetMemoryForm);
+memoryForm.addEventListener("submit", saveMemoryFromForm);
+
+function openShellSettings(type, standaloneMessage) {
+  settingsDialog.close();
+  if (window.parent !== window) {
+    window.parent.postMessage({ type }, window.location.origin);
+  } else {
+    addNotice(standaloneMessage, true);
+  }
+}
+openModelSettingsButton.addEventListener("click", () => openShellSettings(
+  "automation-agent.open-model-settings",
+  "模型 Key 配置仅在桌面应用中提供。",
+));
+openServiceSettingsButton.addEventListener("click", () => openShellSettings(
+  "automation-agent.open-settings",
+  "本机服务管理仅在桌面应用中提供。",
+));
+sidebarRetryButton.addEventListener("click", () => retryConnectionButton.click());
+
+function requestDirectory(path) {
+  if (sendButton.disabled) return;
+  if (window.parent !== window) {
+    window.parent.postMessage({ type: "automation-agent.choose-working-directory", path }, window.location.origin);
+  } else {
+    addNotice("工作目录只能在桌面应用中选择。", true);
+  }
+}
+
+workingDirectoryButton.addEventListener("click", () => {
+  if (savedDirectories.length > 1) directoryDialog.showModal();
+  else requestDirectory();
+});
+
+input.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey) {
+    event.preventDefault();
+    if (!sendButton.disabled) form.requestSubmit();
+  }
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && document.querySelector("main.chat-app").dataset.railOpen === "true") {
+    document.querySelector("main.chat-app").dataset.railOpen = "false";
+    return;
+  }
+  if (event.key === "Escape" && activeRunId) cancelButton.click();
+});
+
+connectionHost.textContent = new URL(serviceOrigin).host;
+sidebarConnectionUrl.textContent = serviceOrigin;
+
+if (window.parent !== window) {
+  window.addEventListener("message", (event) => {
+    if (event.source !== window.parent || event.origin !== window.location.origin) return;
+    if (event.data?.type === "automation-agent.directory-removal-result") {
+      if (event.data.success) addNotice("已从工作目录列表移除；磁盘文件未删除。");
+      else addNotice(`移除工作目录失败：${event.data.error || "未知错误"}`, true);
+      return;
+    }
+    if (event.data?.type === "automation-agent.reveal-file-result") {
+      if (!event.data.success) addNotice(`无法定位文件：${event.data.error || "未知错误"}`, true);
+      return;
+    }
+    if (event.data?.type === "automation-agent.working-directory") {
+      setWorkingDirectory(event.data.path, event.data.directories);
+      return;
+    }
+    if (event.data?.type !== "automation-agent.reconnect") return;
+    const requestId = event.data.request_id;
+    let nextOrigin;
+    try {
+      nextOrigin = normalizeServiceOrigin(event.data.service_url || serviceOrigin);
+    } catch (error) {
+      window.parent.postMessage({ type: "automation-agent.connection", request_id: requestId, connected: false, error: error.message }, window.location.origin);
+      return;
+    }
+    const nextToken = event.data.access_token || null;
+    if (nextToken !== null && (typeof nextToken !== "string" || !/^[0-9a-f]{64}$/.test(nextToken))) {
+      window.parent.postMessage({ type: "automation-agent.connection", request_id: requestId, connected: false, error: "本机服务凭证无效。" }, window.location.origin);
+      return;
+    }
+    if (nextOrigin !== serviceOrigin || nextToken !== serviceAccessToken) {
+      const previousWasService = serviceOrigin && ["http:", "https:"].includes(new URL(serviceOrigin).protocol);
+      if (socket && socket.readyState < WebSocket.CLOSING) {
+        const previousSocket = socket;
+        socket = null;
+        connectPromise = null;
+        previousSocket.close();
+      }
+      if (previousWasService) {
+        if (activeRunId) {
+          closePendingApprovals();
+          activeRunId = null;
+          setBusy(false);
+        }
+        newChatButton.click();
+        addNotice("服务地址已切换；已开始一个新会话，不会重发旧任务。");
+      }
+      serviceOrigin = nextOrigin;
+      serviceAccessToken = nextToken;
+      connectionHost.textContent = new URL(serviceOrigin).host;
+    }
+    connect().then(() => {
+      window.parent.postMessage({ type: "automation-agent.connection", request_id: requestId, connected: true }, window.location.origin);
+    }).catch((error) => {
+      window.parent.postMessage({ type: "automation-agent.connection", request_id: requestId, connected: false, error: error.message }, window.location.origin);
+    });
+  });
+  window.parent.postMessage({ type: "automation-agent.workbench.ready" }, window.location.origin);
+} else {
+  connectionHost.textContent = window.location.host;
+}

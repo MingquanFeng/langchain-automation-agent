@@ -1498,3 +1498,28 @@ def test_deleting_thread_removes_checkpoint_and_only_its_runs(
     assert {item["thread_id"] for item in threads} == {other_thread}
     assert [row["run_id"] for row in runs] == ["run-other"]
 
+
+def test_clear_runs_preserves_active_repair_source_and_batches_large_deletes(tmp_path):
+    """clear_runs 不得删掉活跃修复引用的来源记录，且支持超过 400 条的分批删除。"""
+    workspace = str((tmp_path / "proj").resolve())
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    store.start_run(run_id="src-run", thread_id="t1", task_name="check", trigger="api", instruction="pytest", workspace=workspace)
+    check_id = store.start_command_execution(
+        run_id="src-run", call_id="c1", category="python_test", argv='["pytest"]', cwd=".", timeout_seconds=60, workspace=workspace,
+    )
+    store.finish_command_execution(check_id, status="failed", exit_code=1, output_summary="failed")
+    store.finish_run("src-run", status="failed", error="failed")
+    store.start_run(
+        run_id="repair-run", thread_id="t1", task_name="repair", trigger="api", instruction="fix",
+        workspace=workspace, repair_source_run_id="src-run", repair_source_call_id="c1",
+    )
+    for i in range(420):
+        rid = f"old-{i}"
+        store.start_run(run_id=rid, thread_id="t1", task_name="old", trigger="api", instruction="ok", workspace=workspace)
+        store.finish_run(rid, status="succeeded", output="ok")
+
+    deleted = store.clear_runs(workspace=workspace)
+    assert deleted == 420
+    remaining = {row["run_id"] for row in store.list_runs(limit=100, workspace=workspace)}
+    assert remaining == {"src-run", "repair-run"}
+

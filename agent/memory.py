@@ -280,6 +280,10 @@ class MemoryValidationError(ValueError):
     """长期记忆输入不符合显式保存规则。"""
 
 
+class MemoryNotFoundError(MemoryValidationError):
+    """指定的长期记忆不存在或已过期。"""
+
+
 class MemoryConflictError(MemoryValidationError):
     """长期记忆已被其他入口修改，调用方必须刷新后重试。"""
 
@@ -579,11 +583,11 @@ def save_memory_record(
             revision_seen = _normalize_expected_revision(expected_revision)
             existing = store.get(namespace, resolved_id)
             if existing is None:
-                raise MemoryValidationError("要修改的长期记忆不存在")
+                raise MemoryNotFoundError("要修改的长期记忆不存在")
             existing_value = _memory_value(existing)
             if _is_expired(existing_value, now=now):
                 store.delete(namespace, resolved_id)
-                raise MemoryValidationError("要修改的长期记忆不存在或已过期")
+                raise MemoryNotFoundError("要修改的长期记忆不存在或已过期")
 
             current_revision = _memory_revision(existing_value)
             if revision_seen != current_revision:
