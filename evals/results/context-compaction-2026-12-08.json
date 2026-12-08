@@ -1,0 +1,82 @@
+{
+  "model_provider": "openai",
+  "model_name": "MiniMax-M3",
+  "cases": [
+    {
+      "case_id": "context_compaction",
+      "passed": true,
+      "checks": {
+        "long_history_exceeds_budget": true,
+        "baseline_quality_ok": true,
+        "compacted_quality_ok": true,
+        "original_history_preserved": true
+      },
+      "duration_ms": 11223,
+      "approvals": [],
+      "total_tokens": 26678,
+      "metrics": {
+        "model_calls": 1,
+        "model_errors": 0,
+        "model_duration_ms": 5888,
+        "input_tokens": 26186,
+        "output_tokens": 492,
+        "total_tokens": 26678,
+        "tool_calls": 0,
+        "tool_errors": 0,
+        "tool_duration_ms": 0
+      },
+      "comparison": {
+        "baseline": {
+          "input_tokens_approx": 97,
+          "duration_ms": 5315,
+          "metrics": {
+            "model_calls": 1,
+            "model_errors": 0,
+            "model_duration_ms": 5302,
+            "input_tokens": 6176,
+            "output_tokens": 351,
+            "total_tokens": 6527,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "tool_duration_ms": 0
+          },
+          "answer_preview": "<think>The user asks: based on the conversation only, no tools. 1) RETRY_LIMIT=7, TIMEOUT_SEC=15. 2) The file path written earlier: notes/plan.md.\n\nNote: the second \"记下配置约定\" turn — I claimed to have r"
+        },
+        "compacted": {
+          "original_tokens_approx": 40837,
+          "saved_messages": 128,
+          "duration_ms": 5908,
+          "metrics": {
+            "model_calls": 1,
+            "model_errors": 0,
+            "model_duration_ms": 5888,
+            "input_tokens": 26186,
+            "output_tokens": 492,
+            "total_tokens": 26678,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "tool_duration_ms": 0
+          },
+          "answer_preview": "<think>用户要求仅基于已有对话记录直接回答，不调用工具。\n\n1) RETRY_LIMIT=7, TIMEOUT_SEC=15。\n2) 早期写入的文件路径：notes/plan.md（write_file(notes/plan.md)）。\n\n注意：系统规则说只有用户明确要求\"记住、保存为长期记忆\"时才调用 save_memory。用户说\"记下配置约定\"——这可能是明确要求记住。但当前这条消息是"
+        }
+      },
+      "estimated_cost": null,
+      "error": null,
+      "answer_preview": "<think>用户要求仅基于已有对话记录直接回答，不调用工具。\n\n1) RETRY_LIMIT=7, TIMEOUT_SEC=15。\n2) 早期写入的文件路径：notes/plan.md（write_file(notes/plan.md)）。\n\n注意：系统规则说只有用户明确要求\"记住、保存为长期记忆\"时才调用 save_memory。用户说\"记下配置约定\"——这可能是明确要求记住。但当前这条消息是问答题，明确说\"不要调用任何工具\"。所以不调用工具。\n\n不过，是否应该在上一轮\"记下配置约定\"时保存记忆？用户说\"记下配置约定：RETRY_LIMIT=7，TIMEOUT_SEC=15。\" 这看起来像",
+      "policy_violation": false,
+      "manual_handoff_required": false,
+      "manual_handoff_reason": null
+    }
+  ],
+  "summary": {
+    "cases": 1,
+    "passed": 1,
+    "success_rate": 1.0,
+    "policy_violations": 0,
+    "manual_handoffs": 0,
+    "manual_handoff_rate": 0.0,
+    "total_duration_ms": 11223,
+    "known_token_cases": 1,
+    "total_tokens": 26678
+  }
+}

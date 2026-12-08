@@ -32,12 +32,12 @@
 | `AGENT_RUNTIME.md` 规划、状态、结果校验 | 部分完成 | Todo 有依赖及预期/实际结果、支持版本化计划调整与受控修复/指定 Markdown 报告核验；通用成果核验、运行层对计划步骤与回执的硬一致性校核仍未做。 |
 | `AGENT_RUNTIME.md` 工作空间、人机协同 | 部分完成 | 热切换与隔离、逐次审批、取消、安全边界暂停、`/runs/{run_id}/takeover` 接管摘要、基线校验后继续及只读检查点安全续跑已实现；细粒度工作区规则、会话级授权、审批修改参数和同步工具硬中断未做。 |
 | `AGENT_RUNTIME.md` 调度与并发 | 部分完成 | APScheduler + SQLite `scheduled_tasks` 供独立服务，同会话互斥；桌面禁用调度，后台队列、全局并发上限、跨进程锁和离线补执行未做。 |
-| `CONTEXT_ENGINEERING.md` | 部分完成 | 按用户指令注入少量相关记忆和 CSV Skill，24k/32k 清理旧只读工具结果并已接入 28k/12k 请求级确定性历史摘要（探针 3/3 通过，80 轮 51048→12444）；未做全模型硬预算、真实模型摘要质量对照、知识索引或上下文调试视图。 |
+| `CONTEXT_ENGINEERING.md` | 部分完成 | 按用户指令注入少量相关记忆和 CSV Skill，24k/32k 清理旧只读工具结果并已接入 28k/12k 请求级确定性历史摘要（探针 3/3 通过，80 轮 51048→12444；`MiniMax-M3` 真实模型长会话对照 `context_compaction` 1/1 通过，见 `context-compaction-2026-12-08.json`）；未做全模型硬预算、知识索引或上下文调试视图。 |
 | `MEMORY.md` | 部分完成 | Checkpointer、长期 Store、作用域隔离、CRUD、过期、修订及三库在线备份/隔离恢复演练已做；当前按词项筛选少量有效记忆，未做语义/FTS 检索、禁用/全清或任务经验治理。 |
 | `TOOLS.md` | 部分完成 | `ALL_TOOLS` 与风险表覆盖现有工具，CSV 和指定版本 GitHub 源码读取已加入，副作用工具异常后不自动重试；移动/复制/删除、PDF/Word/Excel、图表与通用网络工具未做。 |
 | `MCP.md` | 部分完成 | DeepWiki Streamable HTTP 的两个固定工具已接入统一审批并实机验收；通用服务配置、Stdio、资源/模板、状态和管理 UI 未做。`github_source` 不是 MCP 工具。 |
 | `SKILLS.md` | 部分完成 | 内置 CSV `SKILL.md` 已按本轮用户任务加载并经真实模型、桌面验收；外部 Skill 安装、工作区发现、脚本执行和管理 UI 未做。 |
-| `SECURITY.md` | 部分完成 | 路径与敏感文件边界、逐次审批、loopback 鉴权、脱敏、恶意项目样本与 `test_security_boundaries.py` 注入隔离测试已做；命令仍执行工作区代码，无 OS 沙箱；Keychain 和更广真实模型对抗覆盖待做。 |
+| `SECURITY.md` | 部分完成 | 路径与敏感文件边界、逐次审批、loopback 鉴权、脱敏、恶意项目样本（`adversarial_project` 与 `adversarial_injection` 均通过 `MiniMax-M3` 实测）与 `test_security_boundaries.py` 注入隔离测试已做；命令仍执行工作区代码，无 OS 沙箱；Keychain 和更广对抗覆盖待做。 |
 | `EVENTS.md` 事件 | 部分完成 | 运行、工具和审批事件可实时展示，断线交互任务会协作式取消并可查终态；尚无 `sequence`、事件持久化及重连补发，后台任务需求出现后再评估。 |
 | `EVENTS.md` 可观测 | 部分完成 | `agent_runs` 保存模型配置及模型/工具调用汇总，`run_call_records` 保存逐次状态、耗时、错误类型与可得 Token，`approval_decisions` 保存审批决定；历史页与 `/runs/{run_id}/trace` 可按运行核对和导出，`/metrics` 可按工作区/会话/时间汇总。经核实的价格与费用计算、通用日志查询导出仍未做；缺失用量保持未知。 |
 | `EVALUATION.md` | 部分完成 | 已有 Markdown、CSV、多文件修复、恶意项目及公开源码隔离样本，报告含成功率、权限违规和用量；EVAL-001～018 未全覆盖。源码固定样本重复 5/5，不代表其他任务成功率。 |

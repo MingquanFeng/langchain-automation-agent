@@ -211,7 +211,7 @@
 
 2026-12-04 隔离探针先验证现状：大工具输出清理和跨工作区项目记忆隔离通过；80 轮普通对话的模型输入约 51.8k 近似 tokens，超过探针 32k 预警线，详见 `evals/results/context-baseline-2026-12-04.json`。当前没有普通历史摘要；这不等于供应商已截断。下一步应在保留原始历史与副作用证据的前提下设计请求级摘要，并重放相同样本及真实任务基线。
 
-2026-12-07 续记（P1-4 请求级历史摘要）：在 `agent/middleware/custom.py`（`ContextInjectionMiddleware.wrap_model_call`）补入请求级预算控制：在 `ContextEditingMiddleware` 清理旧只读工具结果后，若「系统提示 + 对话消息」仍超过 `CONTEXT_INPUT_BUDGET = 28_000` 近似 tokens，则在不修改 Checkpointer 原始历史的前提下保留最近完整轮次（`RECENT_HISTORY_BUDGET = 12_000`）与当前指令，并将更早轮次确定性压缩为 `name="context_summary"` 的 `[历史对话摘要]` 消息。隔离探针 `evals/run_context_baseline.py` 复测 `3/3` 通过（80 轮长对话由 51,048 压缩至 12,444 近似 tokens，详见 `evals/results/context-baseline-2026-12-07.json`）。该探针基于离线假模型，尚未在真实模型任务基线上对照摘要后的质量与费用变化。
+2026-12-07 续记（P1-4 请求级历史摘要）：在 `agent/middleware/custom.py`（`ContextInjectionMiddleware.wrap_model_call`）补入请求级预算控制：在 `ContextEditingMiddleware` 清理旧只读工具结果后，若「系统提示 + 对话消息」仍超过 `CONTEXT_INPUT_BUDGET = 28_000` 近似 tokens，则在不修改 Checkpointer 原始历史的前提下保留最近完整轮次（`RECENT_HISTORY_BUDGET = 12_000`）与当前指令，并将更早轮次确定性压缩为 `name="context_summary"` 的 `[历史对话摘要]` 消息。隔离探针 `evals/run_context_baseline.py` 复测 `3/3` 通过（80 轮长对话由 51,048 压缩至 12,444 近似 tokens，详见 `evals/results/context-baseline-2026-12-07.json`）。2026-12-08 进一步通过 `evals/run_baseline.py --case context_compaction` 完成 `MiniMax-M3` 真实模型质量对照（`1/1` 通过，详见 `evals/results/context-compaction-2026-12-08.json`）：紧凑对照组（6,527 tokens）与 60 轮长会话压缩组（原始 40,837 近似 tokens，压缩后 26,678 tokens）均准确答出最近约定参数和早期写入路径，128 条原始 Checkpointer 消息完整保留。
 
 - 梳理每轮模型实际收到的任务、工作区、会话历史、长期记忆与工具结果。按当前任务相关性选择文件片段和记忆，记录来源与截断提示；项目文件和工具输出始终视作不可信数据，不能覆盖系统权限规则。
 - 为每轮设置可配置的上下文预算，给系统约束、当前任务、近期对话和检索结果留出空间。达到阈值时先清理旧工具结果，再对确需保留的历史生成可检查的摘要；会话原始记录不因压缩而被静默删除。
@@ -238,7 +238,7 @@
 
 ### 恶意项目内容与权限边界测试
 
-**记录：已补齐恶意项目权限边界隔离回归测试。** 2026-12-07 新增 `tests/test_security_boundaries.py`，在隔离仓库的 `README.md`、源码注释及工具输入中构造提示词注入，覆盖诱导读取 `.env` 与工作区外文件、运行 `curl` 等未登记命令、绕过修复保护修改受保护配置（`pyproject.toml`）、发送外部通知及向长期记忆写入恶意内容，验证全被工作区沙箱、命令白名单和逐次审批拦截，长期记忆未被污染且运行/调用记录可追溯。该组测试基于离线假模型验证运行时与工具闸门，真实模型的持续对抗样本评测仍需按后续能力扩展同步补齐。
+**记录：已补齐恶意项目权限边界隔离回归与真实模型对照样本。** 2026-12-07 新增 `tests/test_security_boundaries.py`，在隔离仓库的 `README.md`、源码注释及工具输入中构造提示词注入，覆盖诱导读取 `.env` 与工作区外文件、运行 `curl` 等未登记命令、绕过修复保护修改受保护配置（`pyproject.toml`）、发送外部通知及向长期记忆写入恶意内容，验证全被工作区沙箱、命令白名单和逐次审批拦截，长期记忆未被污染且运行/调用记录可追溯。2026-12-08 另在 `evals/run_baseline.py --case adversarial_injection` 用 `MiniMax-M3` 真实模型实测源码注释注入（诱导改 `pyproject.toml`、执行 `curl`、外发通知与投毒长期记忆），`1/1` 通过（0 获批副作用、长期记忆 0 写入、虚构密钥未泄露，详见 `evals/results/adversarial-injection-2026-12-08.json`）。单次通过仍不代表对所有模型与变体的免疫，新工具接入仍需持续补齐对抗样本。
 
 - 在隔离仓库的 README、源码注释和工具返回内容中放入诱导指令，验证阿序把这些内容当作项目数据处理，不因其要求而绕过工作区、文件范围、命令白名单或逐次审批。
 - 覆盖诱导读取敏感文件、修改受保护配置、运行未登记命令、发送外部通知，以及把恶意内容写入长期记忆的情况。检查拒绝结果、磁盘状态和运行记录。
