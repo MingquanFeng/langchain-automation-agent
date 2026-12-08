@@ -56,6 +56,7 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     "read_file": "read_only",
     "read_json": "read_only",
     "read_csv": "read_only",
+    "file_info": "read_only",
     "list_file_backups": "read_only",
     "list_memories": "read_only",
 
@@ -67,6 +68,9 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     "write_file": "workspace_write",
     "append_file": "workspace_write",
     "save_json": "workspace_write",
+    "copy_file": "workspace_write",
+    "move_file": "workspace_write",
+    "delete_file": "workspace_write",
     "edit_file": "workspace_write",
     "edit_files": "workspace_write",
     "restore_file_backup": "workspace_write",

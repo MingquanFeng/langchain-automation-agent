@@ -11,7 +11,7 @@
 | 多轮对话、历史会话 | 已完成 | `agent/graph.py` Checkpointer；`runtime/server.py:/threads`、`/threads/messages`；工作台可恢复 | — |
 | 工作目录管理 | 部分完成 | Rust 维护目录清单；`runtime/workspaces.py` 核验；项目规则、细粒度目录授权与配置未做 | P1 |
 | ReAct 工具调用 | 已完成 | `agent/graph.py:build_agent` 使用 `create_agent`，`ALL_TOOLS` 注册 | — |
-| 基础文件工具 | 部分完成 | `agent/tools/files.py` 有列举、搜索、读写、JSON；`docs/TOOLS.md` 的移动、复制、删除、file_info 等未做 | P1/P2 |
+| 基础文件工具 | 部分完成 | `agent/tools/files.py` 已实现列举、搜索、读写、JSON、CSV、`file_info` 及受逐次审批的 `copy_file`、`move_file`、`delete_file`；`create_directory` 与整目录操作等未做 | P1/P2 |
 | 实时事件流、工具状态展示 | 已完成 | `runtime/events.py`、`consumer.py`、`server.py:/ws`、工作台工具卡 | — |
 | 基础任务规划 | 已完成（可调整清单） | `ObservableTodoListMiddleware`、`PlanAdjustCommand` 与工作台支持稳定 ID、依赖、预期/实际结果、失败/跳过原因及带 `base_version` 的计划调整；工具回执自动强制校验计划状态一致性仍未做 | P2 |
 | 权限控制、危险操作审批 | 部分完成 | 风险登记、默认拒绝未知工具、逐次审批、命令脚本预览及审批持久历史已实现；历史可关联执行结果与适用时的备份 ID，并在打包 App 中验收批准成功。会话级授权、审批时修改参数未做，命令仍无 OS 沙箱 | P1 |
@@ -34,7 +34,7 @@
 | `AGENT_RUNTIME.md` 调度与并发 | 部分完成 | APScheduler + SQLite `scheduled_tasks` 供独立服务，同会话互斥；桌面禁用调度，后台队列、全局并发上限、跨进程锁和离线补执行未做。 |
 | `CONTEXT_ENGINEERING.md` | 部分完成 | 按用户指令注入少量相关记忆和 CSV Skill，24k/32k 清理旧只读工具结果并已接入 28k/12k 请求级确定性历史摘要（探针 3/3 通过，80 轮 51048→12444；`MiniMax-M3` 真实模型长会话对照 `context_compaction` 1/1 通过，见 `context-compaction-2026-12-08.json`）；未做全模型硬预算、知识索引或上下文调试视图。 |
 | `MEMORY.md` | 部分完成 | Checkpointer、长期 Store、作用域隔离、CRUD、过期、修订及三库在线备份/隔离恢复演练已做；当前按词项筛选少量有效记忆，未做语义/FTS 检索、禁用/全清或任务经验治理。 |
-| `TOOLS.md` | 部分完成 | `ALL_TOOLS` 与风险表覆盖现有工具，CSV 和指定版本 GitHub 源码读取已加入，副作用工具异常后不自动重试；移动/复制/删除、PDF/Word/Excel、图表与通用网络工具未做。 |
+| `TOOLS.md` | 部分完成 | `ALL_TOOLS` 与风险表覆盖现有工具，CSV、指定版本 GitHub 源码读取、`file_info` 与受逐次审批的 `copy_file` / `move_file` / `delete_file` 已加入，副作用工具异常后不自动重试；`create_directory`、PDF/Word/Excel、图表与通用网络工具未做。 |
 | `MCP.md` | 部分完成 | DeepWiki Streamable HTTP 的两个固定工具已接入统一审批并实机验收；通用服务配置、Stdio、资源/模板、状态和管理 UI 未做。`github_source` 不是 MCP 工具。 |
 | `SKILLS.md` | 部分完成 | 内置 CSV `SKILL.md` 已按本轮用户任务加载并经真实模型、桌面验收；外部 Skill 安装、工作区发现、脚本执行和管理 UI 未做。 |
 | `SECURITY.md` | 部分完成 | 路径与敏感文件边界、逐次审批、loopback 鉴权、脱敏、恶意项目样本（`adversarial_project` 与 `adversarial_injection` 均通过 `MiniMax-M3` 实测）与 `test_security_boundaries.py` 注入隔离测试已做；命令仍执行工作区代码，无 OS 沙箱；Keychain 和更广对抗覆盖待做。 |

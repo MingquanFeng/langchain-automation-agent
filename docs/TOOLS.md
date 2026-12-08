@@ -25,10 +25,10 @@
 | search_files | 搜索文件 |
 | search_content | 搜索文件内容 |
 | create_directory | 创建目录 |
-| move_file | 移动文件 |
-| copy_file | 复制文件 |
-| delete_file | 删除文件 |
-| file_info | 获取文件信息 |
+| move_file | 移动或重命名工作区内单个普通文件（已实现，逐次审批） |
+| copy_file | 复制工作区内单个普通文件（已实现，逐次审批，10 MiB 上限） |
+| delete_file | 删除工作区内单个普通文件（已实现，逐次审批） |
+| file_info | 获取工作区内文件或目录元信息（已实现，只读） |
 
 #### 系统执行工具
 

@@ -120,6 +120,8 @@ def test_tool_is_callable(tool, tmp_path, monkeypatch):
         "old_text": "hello",
         "new_text": "world",
         "backup_id": "20000101T000000Z-000000000000",
+        "source": "probe.txt",
+        "destination": "probe_copy.txt",
         "text": "t",
         "title": "x",
         "items": "y",

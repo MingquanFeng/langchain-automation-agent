@@ -26,7 +26,7 @@
 from __future__ import annotations
 
 # datetime：标准库，取文件的修改时间并格式化成可读文本。
-from datetime import datetime
+from datetime import datetime, timezone
 
 # dataclass：保存一次目录扫描中被过滤和被截断的统计信息。
 from dataclasses import dataclass, field
@@ -38,6 +38,8 @@ import json
 
 # os：标准库，os.replace 用于原子替换文件。
 import os
+import shutil
+import uuid
 
 # stat：原子覆盖已有文件时保留原权限位，避免编辑脚本后丢失可执行权限。
 import stat
@@ -84,6 +86,7 @@ def workspace_root() -> Path:
 # 200KB 大约是几万字，足够读完一份报告或一段代码；
 # 再大的文件应该用 offset / limit 分段读。
 MAX_READ_BYTES = 200_000
+MAX_COPY_BYTES = 10 * 1024 * 1024
 
 # CSV 解析要先读取整个文件，才能准确给出总行数和列宽错误。
 # 沿用普通文本读取的 200KB 输入上限，再限制单次输出，避免表格灌满模型上下文。
@@ -828,6 +831,54 @@ def _resolve_writable(path: str) -> tuple[Path | None, str]:
     return target, ""
 
 
+def _resolve_source_file(path: str, action: str) -> tuple[Path | None, str]:
+    """解析复制或移动的源文件，拒绝敏感配置、运行时数据库与目录。"""
+    target, err = _resolve_safe(path)
+    if target is None:
+        return None, err
+    if _is_sensitive_path(path, target):
+        return None, f"出于安全原因，不能{action}敏感配置或密钥文件。"
+    if _is_hidden(target):
+        return None, f"{path} 是运行时自己的数据库或临时文件，不能{action}。"
+    if not target.exists():
+        return None, f"源文件不存在：{path}"
+    if not target.is_file():
+        return None, f"{path} 不是普通文件，当前仅支持对单个文件执行{action}。"
+    return target, ""
+
+
+@tool(parse_docstring=True)
+def file_info(path: str) -> str:
+    """获取工作区内文件或目录的元信息（不读取文件内容）。
+
+    Args:
+        path: 目标路径，相对于工作目录。
+
+    Returns:
+        包含相对路径、类型、字节大小和修改时间的 JSON 字符串；路径不可访问时返回中文说明。
+    """
+    target, err = _resolve_safe(path)
+    if target is None:
+        return err
+    if _is_sensitive_path(path, target):
+        return "出于安全原因，不能查看敏感配置或密钥文件信息。"
+    if _is_hidden(target):
+        return f"{path} 是运行时自己的数据库或临时文件，不能查看。"
+    if not target.exists():
+        return f"路径不存在：{path}"
+    st = target.stat()
+    rel = target.relative_to(workspace_root()).as_posix()
+    payload = {
+        "path": rel or ".",
+        "type": "directory" if target.is_dir() else "file",
+        "size_bytes": st.st_size,
+        "modified_at": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),
+    }
+    if target.is_file():
+        payload["suffix"] = target.suffix
+    return json.dumps(payload, ensure_ascii=False)
+
+
 @tool(parse_docstring=True)
 def write_file(path: str, content: str) -> str:
     """把文本写入文件（覆盖原有内容）。
@@ -1035,6 +1086,95 @@ def read_csv(path: str, offset: int = 0, limit: int = MAX_CSV_ROWS) -> str:
     return result
 
 
+@tool(parse_docstring=True)
+def copy_file(source: str, destination: str, overwrite: bool = False) -> str:
+    """在工作区内复制单个普通文件。
+
+    Args:
+        source: 源文件路径，相对于工作目录。
+        destination: 目标文件路径，相对于工作目录。父目录会自动创建。
+        overwrite: 目标文件已存在时是否允许覆盖，默认 False。
+
+    Returns:
+        复制结果的相对路径和字节数，或失败说明。
+    """
+    src, err = _resolve_source_file(source, "复制")
+    if src is None:
+        return err
+    dst, err = _resolve_writable(destination)
+    if dst is None:
+        return err
+    if src == dst:
+        return "源路径与目标路径相同，无需复制。"
+    size = src.stat().st_size
+    if size > MAX_COPY_BYTES:
+        return f"文件过大（{size} 字节），超过单次复制上限 {MAX_COPY_BYTES} 字节。"
+    if dst.exists() and not overwrite:
+        return f"目标文件已存在：{destination}。如需覆盖请显式设置 overwrite=True。"
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = dst.with_name(f".{dst.name}.{uuid.uuid4().hex[:8]}{TMP_SUFFIX}")
+    try:
+        shutil.copy2(src, temp_path)
+        os.replace(temp_path, dst)
+    finally:
+        if temp_path.exists():
+            temp_path.unlink(missing_ok=True)
+    root = workspace_root()
+    return f"已复制 {src.relative_to(root)} 到 {dst.relative_to(root)}（{size} 字节）"
+
+
+@tool(parse_docstring=True)
+def move_file(source: str, destination: str, overwrite: bool = False) -> str:
+    """在工作区内移动或重命名单个普通文件。
+
+    Args:
+        source: 源文件路径，相对于工作目录。
+        destination: 目标文件路径，相对于工作目录。父目录会自动创建。
+        overwrite: 目标文件已存在时是否允许覆盖，默认 False。
+
+    Returns:
+        移动结果的相对路径，或失败说明。
+    """
+    src, err = _resolve_source_file(source, "移动")
+    if src is None:
+        return err
+    dst, err = _resolve_writable(destination)
+    if dst is None:
+        return err
+    if src == dst:
+        return "源路径与目标路径相同，无需移动。"
+    if dst.exists() and not overwrite:
+        return f"目标文件已存在：{destination}。如需覆盖请显式设置 overwrite=True。"
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(src, dst)
+    root = workspace_root()
+    return f"已移动 {src.relative_to(root)} 到 {dst.relative_to(root)}"
+
+
+@tool(parse_docstring=True)
+def delete_file(path: str) -> str:
+    """删除工作区内的单个普通文件（不支持删除目录、敏感文件或运行时数据库）。
+
+    Args:
+        path: 要删除的文件路径，相对于工作目录。
+
+    Returns:
+        已删除文件的相对路径，或失败说明。
+    """
+    target, err = _resolve_writable(path)
+    if target is None:
+        return err
+    if not target.exists():
+        return f"文件不存在：{path}"
+    if not target.is_file():
+        return f"{path} 不是普通文件，不能删除。"
+    rel = target.relative_to(workspace_root())
+    target.unlink()
+    return f"已删除 {rel}"
+
+
 # ============================================================
 # 4. 工具清单
 # ============================================================
@@ -1051,10 +1191,14 @@ FILE_TOOLS = [
     search_files,
     search_text,
     list_files,
+    file_info,
     read_file,
     read_json,
     read_csv,
     write_file,
     append_file,
     save_json,
+    copy_file,
+    move_file,
+    delete_file,
 ]
