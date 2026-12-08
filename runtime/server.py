@@ -77,7 +77,23 @@ async def lifespan(app: FastAPI):
 
     app.state.run_manager = RunManager()
 
+    warmup_task: asyncio.Task[None] | None = None
+    if getattr(app.state, "desktop_access", None) is not None:
+        async def _warmup_agent() -> None:
+            try:
+                await asyncio.to_thread(get_agent)
+            except Exception as exc:
+                logger.info("后台预热 Agent 跳过：%s", type(exc).__name__)
+
+        warmup_task = asyncio.create_task(_warmup_agent())
+
     yield
+    if warmup_task is not None and not warmup_task.done():
+        warmup_task.cancel()
+        try:
+            await warmup_task
+        except BaseException:
+            pass
     for handle in app.state.run_manager.active():
         app.state.run_manager.cancel(handle.run_id, disconnect=True)
     stop_scheduler()

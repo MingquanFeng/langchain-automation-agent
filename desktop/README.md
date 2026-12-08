@@ -24,7 +24,7 @@ AUTOMATION_AGENT_PYTHON=/opt/miniconda3/envs/langchain1.2/bin/python npm run dev
 AUTOMATION_AGENT_PYTHON=/opt/miniconda3/envs/langchain1.2/bin/python npm run build
 ```
 
-`npm run dev` 和 `npm run build` 会先调用 `scripts/build_runtime.py`，生成当前 macOS 架构的 PyInstaller sidecar，再启动 Tauri。`npm run build` 成功后会自动把最新的 `阿序 · Axu.app` 移到桌面，并替换桌面上的旧版本。首次需要联网安装构建依赖。sidecar 会从当前 Python 环境收集运行时依赖；桌面应用使用时不要求用户安装 Python。当前只配置 Apple Silicon 与 Intel Mac 的构建目标，签名和公证尚未配置。
+`npm run dev` 和 `npm run build` 会先调用 `scripts/build_runtime.py`，生成当前 macOS 架构的 PyInstaller sidecar，再启动 Tauri。`build_runtime.py` 默认优先使用仓库 `.venv/bin/python`（可通过 `AUTOMATION_AGENT_PYTHON` 覆盖），并自动排除与本项目无关的重型依赖。`npm run build` 成功后会自动把最新的 `阿序 · Axu.app` 移到桌面，并替换桌面上的旧版本。首次需要联网安装构建依赖。sidecar 会从当前 Python 环境收集运行时依赖；桌面应用使用时不要求用户安装 Python。当前只配置 Apple Silicon 与 Intel Mac 的构建目标，签名和公证尚未配置。
 
 既有开发检查与桌面验收流程记录在 [`docs/IMPLEMENTATION_HISTORY.md`](../docs/IMPLEMENTATION_HISTORY.md)。已用隔离项目验收真实 `.app` 的修复通过、三轮失败停止、重启后运行历史和备份显示、不同工作目录的历史隔离，以及备份恢复：编辑后重启 App，列出原备份，查看恢复反向 diff 并批准，确认原文恢复和恢复前状态的新备份。重建命令会替换桌面 App：`AUTOMATION_AGENT_PYTHON=/opt/miniconda3/envs/langchain1.2/bin/python npm run build`。
 

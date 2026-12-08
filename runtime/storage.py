@@ -217,6 +217,20 @@ class RuntimeStore:
                     "CREATE INDEX IF NOT EXISTS idx_thread_workspaces_workspace "
                     "ON thread_workspaces(workspace)"
                 )
+                # 轻量化会话索引缓存：避免每次打开工作台时反序列化整库 Checkpointer BLOB。
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS thread_index (
+                        thread_id TEXT PRIMARY KEY,
+                        checkpoint_id TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        preview TEXT NOT NULL,
+                        message_count INTEGER NOT NULL,
+                        has_user_message INTEGER NOT NULL DEFAULT 1,
+                        updated_at REAL NOT NULL
+                    )
+                    """
+                )
 
                 # 开发命令是高风险本机副作用；独立审计表保存最小可追溯信息，
                 # 不混入最终自然语言输出，也不保存环境变量。
@@ -1050,6 +1064,65 @@ class RuntimeStore:
             rows = connection.execute(sql, params)
             return {row["thread_id"]: row["workspace"] for row in rows}
 
+    def get_thread_index(self, thread_ids: list[str]) -> dict[str, dict]:
+        """批量读取会话列表轻量化元数据缓存。"""
+        if not thread_ids:
+            return {}
+        self.initialize()
+        result: dict[str, dict] = {}
+        with self._connect() as connection:
+            for index in range(0, len(thread_ids), 400):
+                batch = thread_ids[index : index + 400]
+                placeholders = ",".join("?" for _ in batch)
+                rows = connection.execute(
+                    f"SELECT thread_id, checkpoint_id, title, preview, message_count, has_user_message "
+                    f"FROM thread_index WHERE thread_id IN ({placeholders})",
+                    batch,
+                ).fetchall()
+                for row in rows:
+                    result[row["thread_id"]] = {
+                        "checkpoint_id": row["checkpoint_id"],
+                        "title": row["title"],
+                        "preview": row["preview"],
+                        "message_count": int(row["message_count"]),
+                        "has_user_message": bool(row["has_user_message"]),
+                    }
+        return result
+
+    def upsert_thread_index(self, entries: list[dict]) -> None:
+        """批量写入或更新会话列表轻量化元数据缓存。"""
+        if not entries:
+            return
+        self.initialize()
+        now = time.time()
+        with self._connect() as connection:
+            connection.executemany(
+                """
+                INSERT INTO thread_index(
+                    thread_id, checkpoint_id, title, preview, message_count, has_user_message, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(thread_id) DO UPDATE SET
+                    checkpoint_id = excluded.checkpoint_id,
+                    title = excluded.title,
+                    preview = excluded.preview,
+                    message_count = excluded.message_count,
+                    has_user_message = excluded.has_user_message,
+                    updated_at = excluded.updated_at
+                """,
+                [
+                    (
+                        entry["thread_id"],
+                        entry["checkpoint_id"],
+                        entry["title"],
+                        entry["preview"],
+                        int(entry["message_count"]),
+                        1 if entry.get("has_user_message", True) else 0,
+                        now,
+                    )
+                    for entry in entries
+                ],
+            )
+
     @staticmethod
     def _run_scope(workspace: str | None) -> tuple[str, tuple]:
         """None 保留独立服务的全库视图，空串查旧版未归档记录，路径查对应目录。"""
@@ -1334,6 +1407,7 @@ class RuntimeStore:
             if run_ids:
                 self._delete_run_children(connection, run_ids)
             connection.execute("DELETE FROM thread_workspaces WHERE thread_id = ?", (thread_id,))
+            connection.execute("DELETE FROM thread_index WHERE thread_id = ?", (thread_id,))
             cursor = connection.execute(
                 "DELETE FROM agent_runs WHERE thread_id = ?", (thread_id,)
             )

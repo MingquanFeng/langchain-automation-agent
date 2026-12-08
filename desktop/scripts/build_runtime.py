@@ -13,6 +13,17 @@ BUILD_DIR = DESKTOP_DIR / "build" / "pyinstaller"
 OUTPUT_DIR = BUILD_DIR / "dist"
 TARGET_DIR = DESKTOP_DIR / "src-tauri" / "binaries"
 ENTRY_POINT = DESKTOP_DIR / "runtime_sidecar.py"
+EXCLUDED_MODULES: tuple[str, ...] = (
+    "torch", "torchvision", "torchaudio",
+    "cv2", "transformers", "tokenizers", "huggingface_hub", "hf_xet",
+    "safetensors", "accelerate",
+    "scipy", "numpy", "pandas", "matplotlib", "PIL", "lxml",
+    "sympy", "mpmath", "networkx", "sqlalchemy",
+    "pytest", "_pytest",
+    "openpyxl", "xlsxwriter",
+    "IPython", "jupyter", "notebook",
+    "tkinter", "PyQt5", "PyQt6", "PySide6",
+)
 
 
 def fail(message: str) -> None:
@@ -21,7 +32,11 @@ def fail(message: str) -> None:
 
 def find_python() -> Path:
     configured = os.environ.get("AUTOMATION_AGENT_PYTHON", "").strip()
-    python = Path(configured).expanduser() if configured else Path(sys.executable)
+    if configured:
+        python = Path(configured).expanduser()
+    else:
+        venv_python = PROJECT_ROOT / ".venv" / "bin" / "python"
+        python = venv_python if venv_python.is_file() else Path(sys.executable)
     if not python.is_file():
         fail(f"Python 解释器不存在：{python}")
     # Keep venv interpreter symlinks intact: resolve() follows a venv's Python
@@ -37,6 +52,46 @@ def find_rustc() -> str:
     if candidate.is_file():
         return str(candidate)
     fail("找不到 rustc；请安装 Rust stable 工具链。")
+
+
+def build_pyinstaller_args(python: Path) -> list[str]:
+    """生成 macOS 单文件 sidecar 的 PyInstaller 构建参数，并排除无关重型依赖。"""
+    args = [
+        str(python),
+        "-m",
+        "PyInstaller",
+        "--noconfirm",
+        "--clean",
+        "--onefile",
+        "--name",
+        "automation-agent-runtime",
+        "--paths",
+        str(PROJECT_ROOT),
+        # 内置 Skill 是按需读取的文本资源；PyInstaller 不会仅凭 Python import 收集。
+        "--add-data",
+        f"{PROJECT_ROOT / 'agent' / 'skills'}:agent/skills",
+        # jsonschema 的 URL 格式校验依赖 rfc3987_syntax 的 Lark 语法文件。
+        "--collect-data",
+        "rfc3987_syntax",
+        "--hidden-import",
+        "langchain_deepseek",
+        "--hidden-import",
+        "langchain_openai",
+        "--copy-metadata",
+        "langchain-deepseek",
+        "--copy-metadata",
+        "langchain-openai",
+        "--distpath",
+        str(OUTPUT_DIR),
+        "--workpath",
+        str(BUILD_DIR / "work"),
+        "--specpath",
+        str(BUILD_DIR / "spec"),
+    ]
+    for module in EXCLUDED_MODULES:
+        args.extend(["--exclude-module", module])
+    args.append(str(ENTRY_POINT))
+    return args
 
 
 def main() -> None:
@@ -78,40 +133,7 @@ def main() -> None:
         fail(f"暂不支持当前 Rust 构建目标：{target}")
 
     output_binary = OUTPUT_DIR / "automation-agent-runtime"
-    args = [
-        str(python),
-        "-m",
-        "PyInstaller",
-        "--noconfirm",
-        "--clean",
-        "--onefile",
-        "--name",
-        "automation-agent-runtime",
-        "--paths",
-        str(PROJECT_ROOT),
-        # 内置 Skill 是按需读取的文本资源；PyInstaller 不会仅凭 Python import 收集。
-        "--add-data",
-        f"{PROJECT_ROOT / 'agent' / 'skills'}:agent/skills",
-        # jsonschema 的 URL 格式校验依赖 rfc3987_syntax 的 Lark 语法文件。
-        "--collect-data",
-        "rfc3987_syntax",
-        "--hidden-import",
-        "langchain_deepseek",
-        "--hidden-import",
-        "langchain_openai",
-        "--copy-metadata",
-        "langchain-deepseek",
-        "--copy-metadata",
-        "langchain-openai",
-        "--distpath",
-        str(OUTPUT_DIR),
-        "--workpath",
-        str(BUILD_DIR / "work"),
-        "--specpath",
-        str(BUILD_DIR / "spec"),
-        str(ENTRY_POINT),
-    ]
-    subprocess.run(args, cwd=PROJECT_ROOT, check=True)
+    subprocess.run(build_pyinstaller_args(python), cwd=PROJECT_ROOT, check=True)
 
     TARGET_DIR.mkdir(parents=True, exist_ok=True)
     target_binary = TARGET_DIR / f"automation-agent-runtime-{target}"

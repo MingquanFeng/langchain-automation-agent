@@ -673,7 +673,7 @@
           showSettings(true);
           return;
         }
-        await new Promise((resolve) => { runtimePollTimer = setTimeout(resolve, 300); });
+        await new Promise((resolve) => { runtimePollTimer = setTimeout(resolve, 75); });
       }
       if (!pageActive) return;
       setStatus("error", "等待本机 Agent 服务启动超时。可查看启动日志后重试。");

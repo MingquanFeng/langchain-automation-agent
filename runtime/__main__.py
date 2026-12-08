@@ -27,6 +27,7 @@ import argparse
 
 # logging：标准库的日志模块。
 import logging
+import sys
 
 # uvicorn：ASGI 服务器，用来承载 FastAPI 应用。
 import uvicorn
@@ -149,9 +150,12 @@ def main(*, desktop_credentials: tuple[str, str] | None = None) -> None:
     #
     # 放在 reload(agent.config) 之后，
     # 保证 server 绑定到的是开关生效后的 RUNTIME。
+    # 仅在进程内已提前导入过 runtime.server（如测试复用）时才 reload，避免冷启动重复加载。
+    server_already_loaded = "runtime.server" in sys.modules
     from runtime import server
 
-    importlib.reload(server)
+    if server_already_loaded:
+        importlib.reload(server)
     if desktop_credentials is not None:
         server.app.state.desktop_access = server.DesktopAccess(*desktop_credentials)
 

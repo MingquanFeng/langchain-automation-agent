@@ -367,6 +367,138 @@ def _serialize_checkpoint_messages(thread_id: str) -> dict:
     }
 
 
+def _summarize_thread_checkpoint(channel_values: dict) -> dict | None:
+    """从 Checkpointer channel_values 提取轻量化会话摘要。"""
+    messages = _serialize_checkpoint_message_list(channel_values.get("messages", []))
+    user_messages = [message for message in messages if message["role"] == "user"]
+    if not user_messages:
+        return None
+    latest_message = next(
+        (message for message in reversed(messages) if message["role"] in ("user", "assistant")),
+        user_messages[-1],
+    )
+    return {
+        "title": user_messages[0]["content"],
+        "preview": latest_message["content"],
+        "message_count": len(messages),
+    }
+
+
+def _list_sqlite_thread_heads(
+    checkpointer,
+    *,
+    allowed_thread_ids: list[str] | None = None,
+) -> list[tuple[str, str]]:
+    """只通过主键索引读取每个会话的最新 checkpoint_id，避免反序列化全库 BLOB。"""
+    with checkpointer.cursor(transaction=False) as cur:
+        if allowed_thread_ids is not None:
+            if not allowed_thread_ids:
+                return []
+            if len(allowed_thread_ids) <= 400:
+                placeholders = ",".join("?" for _ in allowed_thread_ids)
+                cur.execute(
+                    f"SELECT thread_id, MAX(checkpoint_id) AS latest_id "
+                    f"FROM checkpoints WHERE checkpoint_ns = '' AND thread_id IN ({placeholders}) "
+                    f"GROUP BY thread_id ORDER BY latest_id DESC",
+                    allowed_thread_ids,
+                )
+                return [(row[0], row[1]) for row in cur.fetchall() if row[0] and row[1]]
+        cur.execute(
+            "SELECT thread_id, MAX(checkpoint_id) AS latest_id "
+            "FROM checkpoints WHERE checkpoint_ns = '' "
+            "GROUP BY thread_id ORDER BY latest_id DESC"
+        )
+        return [(row[0], row[1]) for row in cur.fetchall() if row[0] and row[1]]
+
+
+def _list_sqlite_checkpoint_threads(
+    checkpointer,
+    runtime_store,
+    *,
+    workspace: str | None,
+    owners: dict[str, str],
+    limit: int,
+    offset: int,
+) -> tuple[list[dict], bool]:
+    """结合轻量化元数据缓存与有限检查点读取，按需返回分页会话列表。"""
+    allowed_ids = (
+        [tid for tid, owner in owners.items() if owner == workspace]
+        if workspace
+        else None
+    )
+    heads = _list_sqlite_thread_heads(checkpointer, allowed_thread_ids=allowed_ids)
+    if workspace is not None:
+        heads = [
+            (tid, cid)
+            for tid, cid in heads
+            if owners.get(tid, "") == workspace
+        ]
+
+    # 限制单次扫描/缓存预热范围：只处理到满足 offset + limit + 1（判定 has_more）为止。
+    cached = runtime_store.get_thread_index([tid for tid, _ in heads])
+    threads: list[dict] = []
+    to_upsert: list[dict] = []
+    matched = 0
+    has_more = False
+
+    try:
+        for thread_id, checkpoint_id in heads:
+            entry = cached.get(thread_id)
+            if entry is not None and entry["checkpoint_id"] == checkpoint_id:
+                summary = (
+                    {
+                        "title": entry["title"],
+                        "preview": entry["preview"],
+                        "message_count": entry["message_count"],
+                    }
+                    if entry["has_user_message"]
+                    else None
+                )
+            else:
+                checkpoint_tuple = checkpointer.get_tuple(
+                    {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+                )
+                if checkpoint_tuple is None:
+                    continue
+                checkpoint = checkpoint_tuple.checkpoint or {}
+                summary = _summarize_thread_checkpoint(checkpoint.get("channel_values", {}))
+                latest_id = (
+                    (checkpoint_tuple.config or {}).get("configurable", {}).get("checkpoint_id")
+                    or checkpoint_id
+                )
+                if summary is None:
+                    to_upsert.append({
+                        "thread_id": thread_id,
+                        "checkpoint_id": latest_id,
+                        "title": "",
+                        "preview": "",
+                        "message_count": 0,
+                        "has_user_message": False,
+                    })
+                else:
+                    to_upsert.append({
+                        "thread_id": thread_id,
+                        "checkpoint_id": latest_id,
+                        **summary,
+                        "has_user_message": True,
+                    })
+
+            if summary is None:
+                continue
+            if matched < offset:
+                matched += 1
+                continue
+            if len(threads) >= limit:
+                has_more = True
+                break
+            threads.append({"thread_id": thread_id, **summary})
+    finally:
+        if to_upsert:
+            runtime_store.upsert_thread_index(to_upsert)
+
+    return threads, has_more
+
+
 @router.get("/threads")
 def list_checkpoint_threads(
     limit: int = Query(50, ge=1, le=100),
@@ -374,11 +506,13 @@ def list_checkpoint_threads(
     scope: HistoryScope = "current",
 ) -> dict:
     """分页列出已保存的会话，支持运行记录表尚无条目的旧会话。"""
+    from langgraph.checkpoint.sqlite import SqliteSaver
     from runtime import server as server_mod
 
     try:
         workspace = _history_workspace(scope)
-        owners = server_mod.app.state.runtime_store.thread_workspaces() if workspace is not None else {}
+        runtime_store = server_mod.app.state.runtime_store
+        owners = runtime_store.thread_workspaces() if workspace is not None else {}
         if workspace and workspace not in owners.values():
             return {"threads": [], "limit": limit, "offset": offset, "has_more": False}
         agent = server_mod.get_agent()
@@ -386,6 +520,22 @@ def list_checkpoint_threads(
         list_checkpoints = getattr(checkpointer, "list", None)
         if not callable(list_checkpoints):
             raise HTTPException(status_code=501, detail="当前 Checkpointer 不支持列出会话")
+
+        if isinstance(checkpointer, SqliteSaver) and callable(getattr(checkpointer, "cursor", None)):
+            threads, has_more = _list_sqlite_checkpoint_threads(
+                checkpointer,
+                runtime_store,
+                workspace=workspace,
+                owners=owners,
+                limit=limit,
+                offset=offset,
+            )
+            return {
+                "threads": threads,
+                "limit": limit,
+                "offset": offset,
+                "has_more": has_more,
+            }
 
         threads: list[dict] = []
         seen_thread_ids: set[str] = set()
@@ -401,10 +551,8 @@ def list_checkpoint_threads(
                 continue
 
             checkpoint = checkpoint_tuple.checkpoint or {}
-            channel_values = checkpoint.get("channel_values", {})
-            messages = _serialize_checkpoint_message_list(channel_values.get("messages", []))
-            user_messages = [message for message in messages if message["role"] == "user"]
-            if not user_messages:
+            summary = _summarize_thread_checkpoint(checkpoint.get("channel_values", {}))
+            if summary is None:
                 continue
 
             if matched < offset:
@@ -414,16 +562,7 @@ def list_checkpoint_threads(
                 has_more = True
                 break
 
-            latest_message = next(
-                (message for message in reversed(messages) if message["role"] in ("user", "assistant")),
-                user_messages[-1],
-            )
-            threads.append({
-                "thread_id": thread_id,
-                "title": user_messages[0]["content"],
-                "preview": latest_message["content"],
-                "message_count": len(messages),
-            })
+            threads.append({"thread_id": thread_id, **summary})
 
         return {
             "threads": threads,

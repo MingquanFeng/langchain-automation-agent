@@ -1,0 +1,716 @@
+{
+  "date": "2026-12-08",
+  "machine": "macOS arm64 (Apple Silicon)",
+  "app_path": "~/Desktop/阿序 · Axu.app",
+  "optimizations": [
+    "desktop/scripts/build_runtime.py: prefer repository .venv/bin/python and add --exclude-module for torch/cv2/transformers/scipy/numpy/pandas/pytest etc.",
+    "runtime/__main__.py: avoid redundant importlib.reload(server) on cold launch when runtime.server is freshly imported",
+    "desktop/web/index.html: reduce waitForManagedRuntime health poll interval from 300ms to 75ms"
+  ],
+  "decision": "adopted",
+  "comparison": {
+    "binary_bytes": {
+      "before": 283908992,
+      "after": 32674880,
+      "change_pct": -88.5
+    },
+    "total_to_health_median_ms": {
+      "before": 9207.1,
+      "after": 5901.2,
+      "change_pct": -35.9
+    },
+    "total_to_ws_median_ms": {
+      "before": 9258.0,
+      "after": 5973.1,
+      "change_pct": -35.5
+    },
+    "total_to_workbench_median_ms": {
+      "before": 14111.4,
+      "after": 10634.2,
+      "change_pct": -24.6
+    },
+    "exit_cleanup_median_ms": {
+      "before": 686.5,
+      "after": 356.4,
+      "change_pct": -48.1
+    },
+    "segments_median_ms": {
+      "host_to_sidecar_spawn": {
+        "before": 249.7,
+        "after": 279.2,
+        "change_pct": 11.8
+      },
+      "pyinstaller_unpack": {
+        "before": 2075.6,
+        "after": 210.8,
+        "change_pct": -89.8
+      },
+      "python_and_uvicorn_init": {
+        "before": 6711.4,
+        "after": 5363.6,
+        "change_pct": -20.1
+      },
+      "health_poll_wait": {
+        "before": 211.2,
+        "after": 56.1,
+        "change_pct": -73.4
+      },
+      "frontend_ws_connect": {
+        "before": 51.8,
+        "after": 56.9,
+        "change_pct": 9.8
+      },
+      "workbench_first_fetch": {
+        "before": 4678.9,
+        "after": 4661.0,
+        "change_pct": -0.4
+      }
+    }
+  },
+  "before": {
+    "label": "before",
+    "sidecar_first_turn": {
+      "binary_bytes": 283908992,
+      "sidecar_health_ms": 9374.3,
+      "first_threads_ms": 2.2,
+      "first_artifacts_ms": 1.6,
+      "first_recover_ms": 1.3,
+      "ws_first_turn": {
+        "ws_open_ms": 13.1,
+        "first_turn_ms": 4336.8,
+        "terminal_type": "run.end"
+      },
+      "sigterm_exit_ms": 499.5,
+      "sigterm_returncode": -15,
+      "residual_count": 0
+    },
+    "cold_launches": [
+      {
+        "run": 1,
+        "timestamps_ms": {
+          "sidecar_spawn_ms": 297.6,
+          "sidecar_proc_ms": 310.1,
+          "unpack_done_ms": 2505.2,
+          "uvicorn_ready_ms": 9116.1,
+          "health_ok_ms": 9191.3,
+          "ws_connected_ms": 9241.0,
+          "workbench_ready_ms": 14752.5
+        },
+        "segments_ms": {
+          "host_to_sidecar_spawn": 310.1,
+          "pyinstaller_unpack": 2195.1,
+          "python_and_uvicorn_init": 6610.9,
+          "health_poll_wait": 75.2,
+          "frontend_ws_connect": 49.7,
+          "workbench_first_fetch": 5511.5
+        },
+        "total_to_health_ms": 9191.3,
+        "total_to_ws_ms": 9241.0,
+        "total_to_workbench_ms": 14752.5,
+        "exit_cleanup_ms": 728.8,
+        "clean_exit": true,
+        "sigterm_logged": true,
+        "residual_count": 0
+      },
+      {
+        "run": 2,
+        "timestamps_ms": {
+          "sidecar_proc_ms": 289.5,
+          "sidecar_spawn_ms": 342.8,
+          "unpack_done_ms": 2527.3,
+          "uvicorn_ready_ms": 9182.6,
+          "health_ok_ms": 9223.0,
+          "ws_connected_ms": 9274.9,
+          "workbench_ready_ms": 14576.0
+        },
+        "segments_ms": {
+          "host_to_sidecar_spawn": 289.5,
+          "pyinstaller_unpack": 2237.8,
+          "python_and_uvicorn_init": 6655.4,
+          "health_poll_wait": 40.3,
+          "frontend_ws_connect": 52.0,
+          "workbench_first_fetch": 5301.1
+        },
+        "total_to_health_ms": 9223.0,
+        "total_to_ws_ms": 9274.9,
+        "total_to_workbench_ms": 14576.0,
+        "exit_cleanup_ms": 684.4,
+        "clean_exit": true,
+        "sigterm_logged": true,
+        "residual_count": 0
+      },
+      {
+        "run": 3,
+        "timestamps_ms": {
+          "sidecar_spawn_ms": 239.4,
+          "sidecar_proc_ms": 251.9,
+          "unpack_done_ms": 2432.6,
+          "uvicorn_ready_ms": 9200.0,
+          "health_ok_ms": 9431.4,
+          "ws_connected_ms": 9489.7,
+          "workbench_ready_ms": 14343.7
+        },
+        "segments_ms": {
+          "host_to_sidecar_spawn": 251.9,
+          "pyinstaller_unpack": 2180.7,
+          "python_and_uvicorn_init": 6767.4,
+          "health_poll_wait": 231.4,
+          "frontend_ws_connect": 58.2,
+          "workbench_first_fetch": 4854.0
+        },
+        "total_to_health_ms": 9431.4,
+        "total_to_ws_ms": 9489.7,
+        "total_to_workbench_ms": 14343.7,
+        "exit_cleanup_ms": 613.0,
+        "clean_exit": true,
+        "sigterm_logged": true,
+        "residual_count": 0
+      },
+      {
+        "run": 4,
+        "timestamps_ms": {
+          "sidecar_spawn_ms": 215.1,
+          "sidecar_proc_ms": 227.4,
+          "unpack_done_ms": 2249.6,
+          "uvicorn_ready_ms": 9054.1,
+          "health_ok_ms": 9092.8,
+          "ws_connected_ms": 9141.8,
+          "workbench_ready_ms": 13745.4
+        },
+        "segments_ms": {
+          "host_to_sidecar_spawn": 227.4,
+          "pyinstaller_unpack": 2022.2,
+          "python_and_uvicorn_init": 6804.5,
+          "health_poll_wait": 38.7,
+          "frontend_ws_connect": 49.0,
+          "workbench_first_fetch": 4603.6
+        },
+        "total_to_health_ms": 9092.8,
+        "total_to_ws_ms": 9141.8,
+        "total_to_workbench_ms": 13745.4,
+        "exit_cleanup_ms": 693.7,
+        "clean_exit": true,
+        "sigterm_logged": true,
+        "residual_count": 0
+      },
+      {
+        "run": 5,
+        "timestamps_ms": {
+          "sidecar_spawn_ms": 247.0,
+          "sidecar_proc_ms": 258.3,
+          "unpack_done_ms": 2332.7,
+          "uvicorn_ready_ms": 8864.3,
+          "health_ok_ms": 9112.6,
+          "ws_connected_ms": 9194.0,
+          "workbench_ready_ms": 13421.0
+        },
+        "segments_ms": {
+          "host_to_sidecar_spawn": 258.3,
+          "pyinstaller_unpack": 2074.3,
+          "python_and_uvicorn_init": 6531.6,
+          "health_poll_wait": 248.3,
+          "frontend_ws_connect": 81.4,
+          "workbench_first_fetch": 4226.9
+        },
+        "total_to_health_ms": 9112.6,
+        "total_to_ws_ms": 9194.0,
+        "total_to_workbench_ms": 13421.0,
+        "exit_cleanup_ms": 684.6,
+        "clean_exit": true,
+        "sigterm_logged": true,
+        "residual_count": 0
+      },
+      {
+        "run": 6,
+        "timestamps_ms": {
+          "sidecar_spawn_ms": 207.2,
+          "sidecar_proc_ms": 219.7,
+          "unpack_done_ms": 2245.2,
+          "uvicorn_ready_ms": 8798.0,
+          "health_ok_ms": 8871.7,
+          "ws_connected_ms": 8918.3,
+          "workbench_ready_ms": 13277.4
+        },
+        "segments_ms": {
+          "host_to_sidecar_spawn": 219.7,
+          "pyinstaller_unpack": 2025.5,
+          "python_and_uvicorn_init": 6552.8,
+          "health_poll_wait": 73.7,
+          "frontend_ws_connect": 46.6,
+          "workbench_first_fetch": 4359.1
+        },
+        "total_to_health_ms": 8871.7,
+        "total_to_ws_ms": 8918.3,
+        "total_to_workbench_ms": 13277.4,
+        "exit_cleanup_ms": 684.0,
+        "clean_exit": true,
+        "sigterm_logged": true,
+        "residual_count": 0
+      },
+      {
+        "run": 7,
+        "timestamps_ms": {
+          "sidecar_proc_ms": 224.3,
+          "sidecar_spawn_ms": 277.7,
+          "unpack_done_ms": 2301.0,
+          "uvicorn_ready_ms": 9710.8,
+          "health_ok_ms": 10000.9,
+          "ws_connected_ms": 10086.1,
+          "workbench_ready_ms": 14314.5
+        },
+        "segments_ms": {
+          "host_to_sidecar_spawn": 224.3,
+          "pyinstaller_unpack": 2076.8,
+          "python_and_uvicorn_init": 7409.8,
+          "health_poll_wait": 290.1,
+          "frontend_ws_connect": 85.2,
+          "workbench_first_fetch": 4228.4
+        },
+        "total_to_health_ms": 10000.9,
+        "total_to_ws_ms": 10086.1,
+        "total_to_workbench_ms": 14314.5,
+        "exit_cleanup_ms": 679.3,
+        "clean_exit": true,
+        "sigterm_logged": true,
+        "residual_count": 0
+      },
+      {
+        "run": 8,
+        "timestamps_ms": {
+          "sidecar_proc_ms": 187.2,
+          "sidecar_spawn_ms": 236.2,
+          "unpack_done_ms": 2285.1,
+          "uvicorn_ready_ms": 9108.3,
+          "health_ok_ms": 9396.9,
+          "ws_connected_ms": 9447.2,
+          "workbench_ready_ms": 13560.2
+        },
+        "segments_ms": {
+          "host_to_sidecar_spawn": 187.2,
+          "pyinstaller_unpack": 2097.9,
+          "python_and_uvicorn_init": 6823.2,
+          "health_poll_wait": 288.6,
+          "frontend_ws_connect": 50.3,
+          "workbench_first_fetch": 4113.1
+        },
+        "total_to_health_ms": 9396.9,
+        "total_to_ws_ms": 9447.2,
+        "total_to_workbench_ms": 13560.2,
+        "exit_cleanup_ms": 710.5,
+        "clean_exit": true,
+        "sigterm_logged": true,
+        "residual_count": 0
+      },
+      {
+        "run": 9,
+        "timestamps_ms": {
+          "sidecar_spawn_ms": 237.1,
+          "sidecar_proc_ms": 247.5,
+          "unpack_done_ms": 2240.5,
+          "uvicorn_ready_ms": 8797.4,
+          "health_ok_ms": 9082.1,
+          "ws_connected_ms": 9164.6,
+          "workbench_ready_ms": 13918.7
+        },
+        "segments_ms": {
+          "host_to_sidecar_spawn": 247.5,
+          "pyinstaller_unpack": 1993.1,
+          "python_and_uvicorn_init": 6556.9,
+          "health_poll_wait": 284.7,
+          "frontend_ws_connect": 82.5,
+          "workbench_first_fetch": 4754.1
+        },
+        "total_to_health_ms": 9082.1,
+        "total_to_ws_ms": 9164.6,
+        "total_to_workbench_ms": 13918.7,
+        "exit_cleanup_ms": 688.4,
+        "clean_exit": true,
+        "sigterm_logged": true,
+        "residual_count": 0
+      },
+      {
+        "run": 10,
+        "timestamps_ms": {
+          "sidecar_spawn_ms": 242.2,
+          "sidecar_proc_ms": 254.8,
+          "unpack_done_ms": 2284.1,
+          "uvicorn_ready_ms": 9206.5,
+          "health_ok_ms": 9397.6,
+          "ws_connected_ms": 9449.2,
+          "workbench_ready_ms": 14304.0
+        },
+        "segments_ms": {
+          "host_to_sidecar_spawn": 254.8,
+          "pyinstaller_unpack": 2029.4,
+          "python_and_uvicorn_init": 6922.3,
+          "health_poll_wait": 191.1,
+          "frontend_ws_connect": 51.6,
+          "workbench_first_fetch": 4854.8
+        },
+        "total_to_health_ms": 9397.6,
+        "total_to_ws_ms": 9449.2,
+        "total_to_workbench_ms": 14304.0,
+        "exit_cleanup_ms": 717.0,
+        "clean_exit": true,
+        "sigterm_logged": true,
+        "residual_count": 0
+      }
+    ],
+    "summary": {
+      "count": 10,
+      "all_clean_exit": true,
+      "all_sigterm_logged": true,
+      "total_to_health_ms": {
+        "median": 9207.1,
+        "min": 8871.7,
+        "max": 10000.9
+      },
+      "total_to_ws_ms": {
+        "median": 9258.0,
+        "min": 8918.3,
+        "max": 10086.1
+      },
+      "total_to_workbench_ms": {
+        "median": 14111.4,
+        "min": 13277.4,
+        "max": 14752.5
+      },
+      "exit_cleanup_ms": {
+        "median": 686.5,
+        "min": 613.0,
+        "max": 728.8
+      },
+      "segments_median_ms": {
+        "host_to_sidecar_spawn": 249.7,
+        "pyinstaller_unpack": 2075.6,
+        "python_and_uvicorn_init": 6711.4,
+        "health_poll_wait": 211.2,
+        "frontend_ws_connect": 51.8,
+        "workbench_first_fetch": 4678.9
+      }
+    }
+  },
+  "after": {
+    "label": "after",
+    "sidecar_first_turn": {
+      "binary_bytes": 32674880,
+      "sidecar_health_ms": 8209.5,
+      "first_threads_ms": 9.6,
+      "first_artifacts_ms": 1.7,
+      "first_recover_ms": 1.3,
+      "ws_first_turn": {
+        "ws_open_ms": 13.4,
+        "first_turn_ms": 4417.6,
+        "terminal_type": "run.end"
+      },
+      "sigterm_exit_ms": 231.5,
+      "sigterm_returncode": -15,
+      "residual_count": 0
+    },
+    "cold_launches": [
+      {
+        "run": 1,
+        "timestamps_ms": {
+          "sidecar_spawn_ms": 236.7,
+          "sidecar_proc_ms": 247.6,
+          "unpack_done_ms": 452.6,
+          "uvicorn_ready_ms": 12005.0,
+          "health_ok_ms": 12081.6,
+          "ws_connected_ms": 12142.1,
+          "workbench_ready_ms": 17296.2
+        },
+        "segments_ms": {
+          "host_to_sidecar_spawn": 247.6,
+          "pyinstaller_unpack": 205.0,
+          "python_and_uvicorn_init": 11552.3,
+          "health_poll_wait": 76.6,
+          "frontend_ws_connect": 60.5,
+          "workbench_first_fetch": 5154.0
+        },
+        "total_to_health_ms": 12081.6,
+        "total_to_ws_ms": 12142.1,
+        "total_to_workbench_ms": 17296.2,
+        "exit_cleanup_ms": 300.3,
+        "clean_exit": true,
+        "sigterm_logged": true,
+        "residual_count": 0
+      },
+      {
+        "run": 2,
+        "timestamps_ms": {
+          "sidecar_proc_ms": 289.6,
+          "sidecar_spawn_ms": 345.4,
+          "unpack_done_ms": 515.1,
+          "uvicorn_ready_ms": 8038.0,
+          "health_ok_ms": 8083.0,
+          "ws_connected_ms": 8140.4,
+          "workbench_ready_ms": 13388.2
+        },
+        "segments_ms": {
+          "host_to_sidecar_spawn": 289.6,
+          "pyinstaller_unpack": 225.5,
+          "python_and_uvicorn_init": 7522.8,
+          "health_poll_wait": 45.1,
+          "frontend_ws_connect": 57.3,
+          "workbench_first_fetch": 5247.8
+        },
+        "total_to_health_ms": 8083.0,
+        "total_to_ws_ms": 8140.4,
+        "total_to_workbench_ms": 13388.2,
+        "exit_cleanup_ms": 375.6,
+        "clean_exit": true,
+        "sigterm_logged": true,
+        "residual_count": 0
+      },
+      {
+        "run": 3,
+        "timestamps_ms": {
+          "sidecar_proc_ms": 293.7,
+          "sidecar_spawn_ms": 345.9,
+          "unpack_done_ms": 653.2,
+          "uvicorn_ready_ms": 6326.9,
+          "health_ok_ms": 6397.7,
+          "ws_connected_ms": 6439.9,
+          "workbench_ready_ms": 11022.6
+        },
+        "segments_ms": {
+          "host_to_sidecar_spawn": 293.7,
+          "pyinstaller_unpack": 359.6,
+          "python_and_uvicorn_init": 5673.7,
+          "health_poll_wait": 70.7,
+          "frontend_ws_connect": 42.2,
+          "workbench_first_fetch": 4582.7
+        },
+        "total_to_health_ms": 6397.7,
+        "total_to_ws_ms": 6439.9,
+        "total_to_workbench_ms": 11022.6,
+        "exit_cleanup_ms": 380.4,
+        "clean_exit": true,
+        "sigterm_logged": true,
+        "residual_count": 0
+      },
+      {
+        "run": 4,
+        "timestamps_ms": {
+          "sidecar_proc_ms": 268.9,
+          "sidecar_spawn_ms": 324.5,
+          "unpack_done_ms": 494.7,
+          "uvicorn_ready_ms": 5816.7,
+          "health_ok_ms": 5859.6,
+          "ws_connected_ms": 5944.7,
+          "workbench_ready_ms": 10619.4
+        },
+        "segments_ms": {
+          "host_to_sidecar_spawn": 268.9,
+          "pyinstaller_unpack": 225.8,
+          "python_and_uvicorn_init": 5322.0,
+          "health_poll_wait": 42.9,
+          "frontend_ws_connect": 85.1,
+          "workbench_first_fetch": 4674.7
+        },
+        "total_to_health_ms": 5859.6,
+        "total_to_ws_ms": 5944.7,
+        "total_to_workbench_ms": 10619.4,
+        "exit_cleanup_ms": 428.4,
+        "clean_exit": true,
+        "sigterm_logged": true,
+        "residual_count": 0
+      },
+      {
+        "run": 5,
+        "timestamps_ms": {
+          "sidecar_spawn_ms": 316.9,
+          "sidecar_proc_ms": 327.2,
+          "unpack_done_ms": 525.1,
+          "uvicorn_ready_ms": 5840.8,
+          "health_ok_ms": 5885.9,
+          "ws_connected_ms": 5942.3,
+          "workbench_ready_ms": 11553.9
+        },
+        "segments_ms": {
+          "host_to_sidecar_spawn": 327.2,
+          "pyinstaller_unpack": 197.9,
+          "python_and_uvicorn_init": 5315.7,
+          "health_poll_wait": 45.1,
+          "frontend_ws_connect": 56.5,
+          "workbench_first_fetch": 5611.6
+        },
+        "total_to_health_ms": 5885.9,
+        "total_to_ws_ms": 5942.3,
+        "total_to_workbench_ms": 11553.9,
+        "exit_cleanup_ms": 396.5,
+        "clean_exit": true,
+        "sigterm_logged": true,
+        "residual_count": 0
+      },
+      {
+        "run": 6,
+        "timestamps_ms": {
+          "sidecar_spawn_ms": 342.6,
+          "sidecar_proc_ms": 355.2,
+          "unpack_done_ms": 573.2,
+          "uvicorn_ready_ms": 5744.7,
+          "health_ok_ms": 5820.7,
+          "ws_connected_ms": 5870.3,
+          "workbench_ready_ms": 10597.8
+        },
+        "segments_ms": {
+          "host_to_sidecar_spawn": 355.2,
+          "pyinstaller_unpack": 218.0,
+          "python_and_uvicorn_init": 5171.4,
+          "health_poll_wait": 76.0,
+          "frontend_ws_connect": 49.6,
+          "workbench_first_fetch": 4727.6
+        },
+        "total_to_health_ms": 5820.7,
+        "total_to_ws_ms": 5870.3,
+        "total_to_workbench_ms": 10597.8,
+        "exit_cleanup_ms": 268.1,
+        "clean_exit": true,
+        "sigterm_logged": true,
+        "residual_count": 0
+      },
+      {
+        "run": 7,
+        "timestamps_ms": {
+          "sidecar_proc_ms": 230.5,
+          "sidecar_spawn_ms": 275.8,
+          "unpack_done_ms": 444.4,
+          "uvicorn_ready_ms": 5849.5,
+          "health_ok_ms": 5916.6,
+          "ws_connected_ms": 6001.6,
+          "workbench_ready_ms": 10649.0
+        },
+        "segments_ms": {
+          "host_to_sidecar_spawn": 230.5,
+          "pyinstaller_unpack": 214.0,
+          "python_and_uvicorn_init": 5405.1,
+          "health_poll_wait": 67.1,
+          "frontend_ws_connect": 85.0,
+          "workbench_first_fetch": 4647.4
+        },
+        "total_to_health_ms": 5916.6,
+        "total_to_ws_ms": 6001.6,
+        "total_to_workbench_ms": 10649.0,
+        "exit_cleanup_ms": 355.1,
+        "clean_exit": true,
+        "sigterm_logged": true,
+        "residual_count": 0
+      },
+      {
+        "run": 8,
+        "timestamps_ms": {
+          "sidecar_spawn_ms": 295.4,
+          "sidecar_proc_ms": 307.6,
+          "unpack_done_ms": 461.1,
+          "uvicorn_ready_ms": 6300.7,
+          "health_ok_ms": 6338.1,
+          "ws_connected_ms": 6387.3,
+          "workbench_ready_ms": 10450.9
+        },
+        "segments_ms": {
+          "host_to_sidecar_spawn": 307.6,
+          "pyinstaller_unpack": 153.5,
+          "python_and_uvicorn_init": 5839.6,
+          "health_poll_wait": 37.4,
+          "frontend_ws_connect": 49.1,
+          "workbench_first_fetch": 4063.6
+        },
+        "total_to_health_ms": 6338.1,
+        "total_to_ws_ms": 6387.3,
+        "total_to_workbench_ms": 10450.9,
+        "exit_cleanup_ms": 283.1,
+        "clean_exit": true,
+        "sigterm_logged": true,
+        "residual_count": 0
+      },
+      {
+        "run": 9,
+        "timestamps_ms": {
+          "sidecar_spawn_ms": 213.9,
+          "sidecar_proc_ms": 224.7,
+          "unpack_done_ms": 385.8,
+          "uvicorn_ready_ms": 5706.4,
+          "health_ok_ms": 5745.3,
+          "ws_connected_ms": 5792.9,
+          "workbench_ready_ms": 9855.3
+        },
+        "segments_ms": {
+          "host_to_sidecar_spawn": 224.7,
+          "pyinstaller_unpack": 161.1,
+          "python_and_uvicorn_init": 5320.6,
+          "health_poll_wait": 39.0,
+          "frontend_ws_connect": 47.6,
+          "workbench_first_fetch": 4062.4
+        },
+        "total_to_health_ms": 5745.3,
+        "total_to_ws_ms": 5792.9,
+        "total_to_workbench_ms": 9855.3,
+        "exit_cleanup_ms": 284.2,
+        "clean_exit": true,
+        "sigterm_logged": true,
+        "residual_count": 0
+      },
+      {
+        "run": 10,
+        "timestamps_ms": {
+          "sidecar_spawn_ms": 238.4,
+          "sidecar_proc_ms": 249.4,
+          "unpack_done_ms": 456.9,
+          "uvicorn_ready_ms": 5566.2,
+          "health_ok_ms": 5640.5,
+          "ws_connected_ms": 5727.3,
+          "workbench_ready_ms": 10117.9
+        },
+        "segments_ms": {
+          "host_to_sidecar_spawn": 249.4,
+          "pyinstaller_unpack": 207.5,
+          "python_and_uvicorn_init": 5109.3,
+          "health_poll_wait": 74.3,
+          "frontend_ws_connect": 86.8,
+          "workbench_first_fetch": 4390.6
+        },
+        "total_to_health_ms": 5640.5,
+        "total_to_ws_ms": 5727.3,
+        "total_to_workbench_ms": 10117.9,
+        "exit_cleanup_ms": 357.6,
+        "clean_exit": true,
+        "sigterm_logged": true,
+        "residual_count": 0
+      }
+    ],
+    "summary": {
+      "count": 10,
+      "all_clean_exit": true,
+      "all_sigterm_logged": true,
+      "total_to_health_ms": {
+        "median": 5901.2,
+        "min": 5640.5,
+        "max": 12081.6
+      },
+      "total_to_ws_ms": {
+        "median": 5973.1,
+        "min": 5727.3,
+        "max": 12142.1
+      },
+      "total_to_workbench_ms": {
+        "median": 10634.2,
+        "min": 9855.3,
+        "max": 17296.2
+      },
+      "exit_cleanup_ms": {
+        "median": 356.4,
+        "min": 268.1,
+        "max": 428.4
+      },
+      "segments_median_ms": {
+        "host_to_sidecar_spawn": 279.2,
+        "pyinstaller_unpack": 210.8,
+        "python_and_uvicorn_init": 5363.6,
+        "health_poll_wait": 56.1,
+        "frontend_ws_connect": 56.9,
+        "workbench_first_fetch": 4661.0
+      }
+    }
+  }
+}
