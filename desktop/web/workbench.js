@@ -69,6 +69,19 @@ const mcpEnvInput = $("#mcpEnvInput");
 const mcpEnabledInput = $("#mcpEnabledInput");
 const cancelMcpFormButton = $("#cancelMcpFormButton");
 const mcpList = $("#mcpList");
+const sidebarTasksButton = $("#sidebarTasksButton");
+const tasksDialog = $("#tasksDialog");
+const closeTasksDialogButton = $("#closeTasksDialog");
+const tasksAuthHint = $("#tasksAuthHint");
+const tasksStatus = $("#tasksStatus");
+const newTaskButton = $("#newTaskButton");
+const taskForm = $("#taskForm");
+const taskNameInput = $("#taskNameInput");
+const taskCronInput = $("#taskCronInput");
+const taskInstructionInput = $("#taskInstructionInput");
+const taskAllowWriteInput = $("#taskAllowWriteInput");
+const cancelTaskFormButton = $("#cancelTaskFormButton");
+const tasksList = $("#tasksList");
 const openHistorySettingsButton = $("#openHistorySettingsButton");
 const closeMemoryDialogButton = $("#closeMemoryDialog");
 const newMemoryButton = $("#newMemoryButton");
@@ -2563,6 +2576,132 @@ mcpForm.addEventListener("submit", async (event) => {
     await loadMcpServers();
   } catch (err) {
     mcpStatus.textContent = err instanceof Error ? err.message : "保存 MCP 服务失败";
+  }
+});
+
+let desktopSchedulerEnabled = false;
+
+function renderTasksList(tasks, jobs, missed) {
+  tasksList.innerHTML = "";
+  const nextByName = new Map((jobs || []).map((j) => [j.id || j.name, j.next_run_time]));
+  if (!tasks.length) {
+    tasksList.innerHTML = '<div class="memory-empty">暂无定时任务。</div>';
+  } else {
+    for (const item of tasks) {
+      const card = document.createElement("article");
+      card.className = "memory-item";
+      const head = document.createElement("div");
+      head.className = "memory-item-head";
+      const badge = document.createElement("span");
+      badge.className = "memory-badge";
+      badge.textContent = `${item.cron} · ${item.enabled ? "已启用" : "已停用"}`;
+      const nameEl = document.createElement("span");
+      nameEl.className = "memory-item-time";
+      nameEl.textContent = item.name;
+      head.append(badge, nameEl);
+
+      const body = document.createElement("p");
+      body.className = "memory-item-content";
+      body.textContent = item.instruction;
+
+      const meta = document.createElement("div");
+      meta.className = "memory-item-meta";
+      const nextRun = nextByName.get(item.name);
+      meta.textContent = nextRun ? `下次运行：${nextRun}` : "调度器未激活或未安排下次运行";
+
+      const actions = document.createElement("div");
+      actions.className = "memory-item-actions";
+      if (desktopSchedulerEnabled) {
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "memory-action danger";
+        delBtn.textContent = "删除";
+        delBtn.addEventListener("click", async () => {
+          tasksStatus.textContent = "删除中…";
+          try {
+            const resp = await serviceFetch(`/tasks/${encodeURIComponent(item.name)}`, { method: "DELETE" });
+            const data = await resp.json();
+            if (!resp.ok) throw new Error(data.detail || "删除任务失败");
+            await loadTasks();
+          } catch (err) {
+            tasksStatus.textContent = err instanceof Error ? err.message : "删除任务失败";
+          }
+        });
+        actions.append(delBtn);
+      }
+
+      card.append(head, body, meta, actions);
+      tasksList.append(card);
+    }
+  }
+  if (missed && missed.length) {
+    const missedCard = document.createElement("article");
+    missedCard.className = "memory-item";
+    missedCard.innerHTML = `<div class="memory-item-head"><span class="memory-badge">错过触发记录（只读不补跑）</span><span class="memory-item-time">${missed.length} 条</span></div>`;
+    const body = document.createElement("p");
+    body.className = "memory-item-content";
+    body.textContent = missed.slice(0, 5).map((m) => `${m.job_id || m.name || "job"} @ ${m.scheduled_run_time || m.missed_at || ""}`).join("\n");
+    missedCard.append(body);
+    tasksList.append(missedCard);
+  }
+}
+
+async function loadTasks() {
+  tasksStatus.textContent = "加载中…";
+  try {
+    const [healthResp, tasksResp, jobsResp, missedResp] = await Promise.all([
+      serviceFetch("/health"),
+      serviceFetch("/tasks"),
+      serviceFetch("/jobs"),
+      serviceFetch("/jobs/missed"),
+    ]);
+    const health = await healthResp.json();
+    desktopSchedulerEnabled = Boolean(health?.scheduler);
+    newTaskButton.disabled = !desktopSchedulerEnabled;
+    tasksAuthHint.textContent = desktopSchedulerEnabled
+      ? "后台保活与定时调度已授权：关闭窗口将隐藏至托盘继续运行。"
+      : "当前未授权后台定时调度；请在「服务设置」开启后台保活与定时调度。";
+    const tasks = tasksResp.ok ? await tasksResp.json() : [];
+    const jobs = jobsResp.ok ? await jobsResp.json() : [];
+    const missed = missedResp.ok ? await missedResp.json() : [];
+    renderTasksList(Array.isArray(tasks) ? tasks : [], Array.isArray(jobs) ? jobs : [], Array.isArray(missed) ? missed : []);
+    tasksStatus.textContent = `调度器：${desktopSchedulerEnabled ? "运行中" : "未启用"} · 共 ${Array.isArray(tasks) ? tasks.length : 0} 项`;
+  } catch (err) {
+    tasksStatus.textContent = err instanceof Error ? err.message : "加载定时任务失败";
+  }
+}
+
+sidebarTasksButton.addEventListener("click", () => {
+  taskForm.hidden = true;
+  tasksDialog.showModal();
+  void loadTasks();
+});
+closeTasksDialogButton.addEventListener("click", () => tasksDialog.close());
+newTaskButton.addEventListener("click", () => {
+  taskForm.reset();
+  taskForm.hidden = false;
+  taskNameInput.focus();
+});
+cancelTaskFormButton.addEventListener("click", () => { taskForm.hidden = true; });
+taskForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  tasksStatus.textContent = "保存中…";
+  try {
+    const resp = await serviceFetch("/tasks", {
+      method: "POST",
+      body: {
+        name: taskNameInput.value.trim(),
+        cron: taskCronInput.value.trim(),
+        instruction: taskInstructionInput.value.trim(),
+        allow_write: taskAllowWriteInput.checked,
+      },
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "保存任务失败");
+    taskForm.hidden = true;
+    await loadTasks();
+  } catch (err) {
+    tasksStatus.textContent = err instanceof Error ? err.message : "保存任务失败";
   }
 });
 openHistorySettingsButton.addEventListener("click", () => {

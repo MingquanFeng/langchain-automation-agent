@@ -227,6 +227,10 @@
         <button class="secondary-button" id="restartRuntime" type="button">重启本机服务</button>
         <button class="secondary-button" id="toggleRuntimeLog" type="button">查看启动日志</button>
       </div>
+      <label class="runtime-details" id="backgroundSchedulerWrap" hidden style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:13px;color:#35435c;cursor:pointer;">
+        <input id="backgroundSchedulerToggle" type="checkbox">
+        <span>允许关闭窗口后在托盘后台保活并运行定时调度（更改后自动重启本机服务）</span>
+      </label>
       <p class="runtime-details" id="runtimeDetails" hidden></p>
       <pre class="runtime-log" id="runtimeLog" hidden></pre>
       <p class="scope-note">桌面服务只监听本机地址。模型与服务选项统一从工作台侧栏“设置”进入；API Key 保存后重启桌面应用生效。连接或重试不会重发 Agent 命令。</p>
@@ -309,6 +313,8 @@
     const runtimeActions = $("#runtimeActions");
     const restartRuntimeButton = $("#restartRuntime");
     const toggleRuntimeLogButton = $("#toggleRuntimeLog");
+    const backgroundSchedulerWrap = $("#backgroundSchedulerWrap");
+    const backgroundSchedulerToggle = $("#backgroundSchedulerToggle");
     const runtimeDetails = $("#runtimeDetails");
     const runtimeLog = $("#runtimeLog");
     const STORAGE_KEY = "automation-agent.desktop.service-url";
@@ -832,6 +838,34 @@
       }
     });
 
+    async function loadDesktopSettings() {
+      if (!nativeInvoke) return;
+      try {
+        const cfg = await nativeInvoke("get_desktop_settings");
+        backgroundSchedulerToggle.checked = Boolean(cfg?.backgroundSchedulerEnabled);
+        backgroundSchedulerWrap.hidden = false;
+      } catch {
+        backgroundSchedulerWrap.hidden = true;
+      }
+    }
+
+    backgroundSchedulerToggle.addEventListener("change", async () => {
+      if (!nativeInvoke) return;
+      const enabled = backgroundSchedulerToggle.checked;
+      backgroundSchedulerToggle.disabled = true;
+      setStatus("connecting", enabled ? "正在开启后台保活与定时调度并重启服务…" : "正在关闭后台定时调度并重启服务…");
+      try {
+        await nativeInvoke("save_desktop_settings", { backgroundSchedulerEnabled: enabled });
+        await nativeInvoke("restart_runtime");
+        await waitForManagedRuntime();
+      } catch (error) {
+        backgroundSchedulerToggle.checked = !enabled;
+        setStatus("error", `保存后台调度设置失败：${error.message || error}`);
+      } finally {
+        backgroundSchedulerToggle.disabled = false;
+      }
+    });
+
     settingsToggle.addEventListener("click", () => {
       const open = card.dataset.open !== "true";
       showSettings(open);
@@ -842,6 +876,7 @@
       if (nativeInvoke) {
         runtimeActions.hidden = false;
         restartRuntimeButton.hidden = true;
+        void loadDesktopSettings();
         addressInput.value = "";
         addressInput.placeholder = "正在等待本机服务分配端口…";
         addressInput.disabled = true;

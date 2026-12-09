@@ -35,8 +35,8 @@
         <button class="nav-item active" type="button" data-nav-target="chat" aria-label="首页" title="首页" aria-current="page">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3.5 10 8.5-7 8.5 7v9.5a1 1 0 0 1-1 1h-15a1 1 0 0 1-1-1V10Z"/><path d="M9 20.5v-7h6v7"/></svg><span>首页</span>
         </button>
-        <button class="nav-item nav-coming" type="button" aria-label="任务中心即将推出" title="任务中心即将推出" disabled>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="m8 5 1-2M16 5l-1-2M8 12l2 2 5-5"/></svg><span>任务中心</span><em>即将推出</em>
+        <button class="nav-item" id="sidebarTasksButton" type="button" aria-label="定时任务" title="定时任务">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="m8 5 1-2M16 5l-1-2M8 12l2 2 5-5"/></svg><span>定时任务</span>
         </button>
         <button class="nav-item" type="button" id="sidebarSettingsButton" aria-label="设置" title="设置">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="m19.4 15 .1.1 1.1.9-1.2 2.1-1.4-.5a7.8 7.8 0 0 1-1.6.9l-.3 1.5h-2.4l-.3-1.5a7.8 7.8 0 0 1-1.6-.9l-1.4.5-1.2-2.1 1.1-.9a7 7 0 0 1 0-1.8l-1.1-.9 1.2-2.1 1.4.5a7.8 7.8 0 0 1 1.6-.9l.3-1.5h2.4l.3 1.5a7.8 7.8 0 0 1 1.6.9l1.4-.5 1.2 2.1-1.1.9a7 7 0 0 1 0 1.8Z" transform="translate(-1 -1)"/></svg><span>设置</span>
@@ -399,6 +399,47 @@
           </div>
         </form>
         <div class="memory-list" id="mcpList"></div>
+      </div>
+    </section>
+  </dialog>
+
+  <dialog class="memory-dialog" id="tasksDialog" aria-labelledby="tasksTitle">
+    <section class="memory-panel">
+      <header class="memory-head">
+        <div>
+          <h2 id="tasksTitle">定时任务调度</h2>
+          <p id="tasksAuthHint">管理本机定时任务；桌面端需在「服务设置」开启后台保活与定时调度授权。</p>
+        </div>
+        <button class="memory-close" id="closeTasksDialog" type="button" aria-label="关闭定时任务">×</button>
+      </header>
+      <div class="memory-toolbar">
+        <span class="memory-status" id="tasksStatus" role="status" aria-live="polite"></span>
+        <button id="newTaskButton" type="button">新增任务</button>
+      </div>
+      <div class="memory-content">
+        <form class="memory-form" id="taskForm" hidden>
+          <label>
+            <span>任务名称</span>
+            <input id="taskNameInput" type="text" required placeholder="例如：daily_digest">
+          </label>
+          <label>
+            <span>Cron 表达式（5 段格式：分 时 日 月 周）</span>
+            <input id="taskCronInput" type="text" required placeholder="0 9 * * *">
+          </label>
+          <label>
+            <span>执行指令</span>
+            <textarea id="taskInstructionInput" rows="3" required placeholder="例如：整理工作区今日待办摘要。"></textarea>
+          </label>
+          <label style="display:flex;align-items:center;gap:6px;">
+            <input id="taskAllowWriteInput" type="checkbox">
+            <span>允许写工作区文件（命令与联网仍受拦截）</span>
+          </label>
+          <div class="memory-form-actions">
+            <button id="cancelTaskFormButton" type="button">取消</button>
+            <button class="memory-save" type="submit">保存任务</button>
+          </div>
+        </form>
+        <div class="memory-list" id="tasksList"></div>
       </div>
     </section>
   </dialog>

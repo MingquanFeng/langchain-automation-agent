@@ -13,7 +13,11 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tauri::{Manager, State};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::TrayIconBuilder,
+    Manager, State,
+};
 use tauri_plugin_shell::{
     process::{CommandChild, CommandEvent},
     ShellExt,
@@ -47,6 +51,7 @@ struct RuntimeState {
     started_at: Mutex<Instant>,
     exited: AtomicBool,
     stopping: AtomicBool,
+    background_scheduler_enabled: AtomicBool,
 }
 
 impl RuntimeState {
@@ -328,6 +333,21 @@ mod workspace_tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn desktop_settings_default_false_and_round_trip() {
+        let base = std::env::temp_dir().join(format!("axu-desktop-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        assert!(!read_desktop_settings_file(&base).background_scheduler_enabled);
+        write_desktop_settings_file(&base, true).unwrap();
+        assert!(read_desktop_settings_file(&base).background_scheduler_enabled);
+        write_desktop_settings_file(&base, false).unwrap();
+        assert!(!read_desktop_settings_file(&base).background_scheduler_enabled);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
 }
 
 #[tauri::command]
@@ -419,6 +439,59 @@ fn reveal_workspace_file(path: String, state: State<'_, Arc<RuntimeState>>) -> R
         let _ = target;
         Err("当前仅支持在 macOS Finder 中定位文件。".into())
     }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopSettings {
+    background_scheduler_enabled: bool,
+}
+
+fn desktop_settings_path(app_home: &std::path::Path) -> PathBuf {
+    app_home.join("desktop-settings.json")
+}
+
+fn read_desktop_settings_file(app_home: &std::path::Path) -> DesktopSettings {
+    let path = desktop_settings_path(app_home);
+    let Ok(contents) = fs::read_to_string(path) else {
+        return DesktopSettings { background_scheduler_enabled: false };
+    };
+    let enabled = contents.contains("\"backgroundSchedulerEnabled\":true")
+        || contents.contains("\"backgroundSchedulerEnabled\": true");
+    DesktopSettings {
+        background_scheduler_enabled: enabled,
+    }
+}
+
+fn write_desktop_settings_file(app_home: &std::path::Path, enabled: bool) -> Result<(), String> {
+    let path = desktop_settings_path(app_home);
+    let body = format!("{{\n  \"backgroundSchedulerEnabled\": {enabled}\n}}\n");
+    write_private_config(&path, &body)
+}
+
+#[tauri::command]
+fn get_desktop_settings(state: State<'_, Arc<RuntimeState>>) -> DesktopSettings {
+    DesktopSettings {
+        background_scheduler_enabled: state.background_scheduler_enabled.load(Ordering::Acquire),
+    }
+}
+
+#[tauri::command]
+fn save_desktop_settings(
+    background_scheduler_enabled: bool,
+    state: State<'_, Arc<RuntimeState>>,
+) -> Result<DesktopSettings, String> {
+    write_desktop_settings_file(&state.app_home, background_scheduler_enabled)?;
+    state
+        .background_scheduler_enabled
+        .store(background_scheduler_enabled, Ordering::Release);
+    state.log(&format!(
+        "已更新桌面后台保活与定时调度授权：{}",
+        if background_scheduler_enabled { "开启" } else { "关闭" }
+    ));
+    Ok(DesktopSettings {
+        background_scheduler_enabled,
+    })
 }
 
 #[derive(Clone, Serialize)]
@@ -643,10 +716,13 @@ fn create_runtime_state(app: &tauri::AppHandle) -> Result<Arc<RuntimeState>, Str
         }),
         child: Mutex::new(None),
         log_file: Mutex::new(log_file),
-        app_home,
+        app_home: app_home.clone(),
         started_at: Mutex::new(Instant::now()),
         exited: AtomicBool::new(false),
         stopping: AtomicBool::new(false),
+        background_scheduler_enabled: AtomicBool::new(
+            read_desktop_settings_file(&app_home).background_scheduler_enabled,
+        ),
     }))
 }
 
@@ -683,17 +759,25 @@ fn start_runtime(app: &tauri::AppHandle, state: &Arc<RuntimeState>) -> Result<()
         .working_directory
         .clone();
 
-    let command = app
+    let allow_schedule = state.background_scheduler_enabled.load(Ordering::Acquire);
+    let mut args = vec!["--host".to_string(), "127.0.0.1".to_string(), "--port".to_string(), port_arg];
+    if !allow_schedule {
+        args.push("--no-schedule".to_string());
+    }
+    let mut command = app
         .shell()
         .sidecar(SIDECAR_NAME)
         .map_err(|error| format!("找不到已打包的 Python sidecar：{error}"))?
-        .args(["--host", "127.0.0.1", "--port", &port_arg, "--no-schedule"])
+        .args(args)
         .env("AUTOMATION_AGENT_HOME", &state.app_home)
         .env("__CLI_DATA_DIR__", &working_directory)
         .env("AUTOMATION_AGENT_SIDECAR_TOKEN", &access_token)
         .env("AUTOMATION_AGENT_SIDECAR_READINESS", &readiness)
         .set_process_group(true)
         .kill_on_drop(true);
+    if allow_schedule {
+        command = command.env("AUTOMATION_AGENT_DESKTOP_SCHEDULE", "1");
+    }
     let (mut receiver, child) = command
         .spawn()
         .map_err(|error| format!("无法启动 Python sidecar：{error}"))?;
@@ -865,6 +949,8 @@ pub fn run() {
             restart_runtime,
             get_model_settings,
             save_model_settings,
+            get_desktop_settings,
+            save_desktop_settings,
             set_working_directory,
             remove_working_directory,
             reveal_workspace_file
@@ -873,15 +959,46 @@ pub fn run() {
             let state = create_runtime_state(app.handle())
                 .map_err(std::io::Error::other)?;
             app.manage(Arc::clone(&state));
+            let show_item = MenuItem::with_id(app, "show_window", "显示阿序窗口", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit_app", "退出阿序（停止后台服务）", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&tray_menu)
+                .tooltip("阿序 · Axu")
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "show_window" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    "quit_app" => {
+                        if let Some(state) = app.try_state::<Arc<RuntimeState>>() {
+                            stop_runtime(state.inner());
+                        }
+                        app.exit(0);
+                    }
+                    _ => {}
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            tray_builder.build(app)?;
             if let Err(error) = start_runtime(app.handle(), &state) {
                 state.fail(error);
             }
             Ok(())
         })
         .on_window_event(|window, event| {
-            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if let Some(state) = window.try_state::<Arc<RuntimeState>>() {
-                    stop_runtime(state.inner());
+                    if state.background_scheduler_enabled.load(Ordering::Acquire) {
+                        api.prevent_close();
+                        let _ = window.hide();
+                        state.log("窗口已隐藏至系统托盘，后台定时调度保持运行。");
+                    } else {
+                        stop_runtime(state.inner());
+                    }
                 }
             }
         })

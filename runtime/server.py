@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from secrets import compare_digest
@@ -79,7 +80,7 @@ async def lifespan(app: FastAPI):
     configure_persistence(store)
     app.state.runtime_store = store
 
-    if RUNTIME.scheduler_enabled and getattr(app.state, "desktop_access", None) is None:
+    if RUNTIME.scheduler_enabled and desktop_schedule_authorized(app):
         start_scheduler()
         logger.info("定时任务已启动")
 
@@ -110,6 +111,14 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="阿序 · Axu", version="0.1.0", lifespan=lifespan)
 app.state.desktop_access = None
+
+
+def desktop_schedule_authorized(app_obj: FastAPI) -> bool:
+    """独立服务默认允许调度；桌面托管服务需经显式后台调度授权。"""
+    return (
+        getattr(app_obj.state, "desktop_access", None) is None
+        or os.getenv("AUTOMATION_AGENT_DESKTOP_SCHEDULE") == "1"
+    )
 
 
 @app.middleware("http")
@@ -153,7 +162,11 @@ def health(request: Request) -> dict:
     """健康检查：桌面托管模式下附带本次启动 readiness 标记。"""
     access = getattr(request.app.state, "desktop_access", None)
     if access is not None:
-        return {"status": "ok", "scheduler": False, "readiness": access.readiness}
+        return {
+            "status": "ok",
+            "scheduler": bool(RUNTIME.scheduler_enabled and desktop_schedule_authorized(request.app)),
+            "readiness": access.readiness,
+        }
     return {"status": "ok", "scheduler": RUNTIME.scheduler_enabled}
 
 

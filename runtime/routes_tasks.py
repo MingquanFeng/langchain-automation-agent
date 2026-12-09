@@ -53,7 +53,7 @@ def create_task(req: ScheduledTaskRequest, request: Request) -> dict:
     """动态添加一个定时任务。"""
     from runtime import server as server_mod
 
-    if getattr(request.app.state, "desktop_access", None) is not None:
+    if not server_mod.desktop_schedule_authorized(request.app):
         raise HTTPException(status_code=403, detail="桌面托管服务未启用定时任务管理")
     try:
         CronTrigger.from_crontab(req.cron, timezone=server_mod.RUNTIME.timezone)
@@ -78,7 +78,7 @@ def delete_task(name: str, request: Request) -> dict:
     """删除一个定时任务。"""
     from runtime import server as server_mod
 
-    if getattr(request.app.state, "desktop_access", None) is not None:
+    if not server_mod.desktop_schedule_authorized(request.app):
         raise HTTPException(status_code=403, detail="桌面托管服务未启用定时任务管理")
     removed = server_mod.remove_task(name)
     if server_mod.RUNTIME.scheduler_enabled:

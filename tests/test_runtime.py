@@ -353,3 +353,53 @@ def test_scheduler_records_missed_jobs_without_replaying():
     _on_scheduler_event(fake_event)
     missed = list_missed_jobs()
     assert missed == [{"id": "daily_digest", "scheduled_run_time": "2026-12-09 09:00:00"}]
+
+
+def test_desktop_scheduler_requires_explicit_authorization(tmp_path, monkeypatch):
+    """桌面托管模式默认禁用调度与 /tasks 变更；显式授权后才允许启用。"""
+    from dataclasses import replace
+    from fastapi.testclient import TestClient
+    from runtime import server as server_mod
+    from runtime import storage as storage_mod
+    from runtime import tasks as tasks_mod
+
+    store = storage_mod.RuntimeStore(tmp_path / "runtime.sqlite3")
+    store.initialize()
+    monkeypatch.setattr(server_mod, "get_runtime_store", lambda: store)
+    monkeypatch.setattr(server_mod, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(server_mod, "RUNTIME", replace(server_mod.RUNTIME, scheduler_enabled=True))
+    monkeypatch.setattr(tasks_mod, "TASKS", [])
+    monkeypatch.setattr(server_mod, "start_scheduler", lambda: None)
+    monkeypatch.setattr(server_mod, "stop_scheduler", lambda: None)
+    monkeypatch.setattr(server_mod, "resolve_workspace", lambda *_args, **_kwargs: tmp_path)
+
+    access = server_mod.DesktopAccess(token="test-desktop-token", readiness="ready-123")
+    headers = {"Authorization": "Bearer test-desktop-token", "X-Agent-Workspace": str(tmp_path)}
+
+    monkeypatch.delenv("AUTOMATION_AGENT_DESKTOP_SCHEDULE", raising=False)
+    server_mod.app.state.desktop_access = access
+    try:
+        with TestClient(server_mod.app) as client:
+            assert client.get("/health").json()["scheduler"] is False
+            denied = client.post(
+                "/tasks",
+                headers=headers,
+                json={"name": "t1", "cron": "0 9 * * *", "instruction": "hi"},
+            )
+            assert denied.status_code == 403
+
+        monkeypatch.setenv("AUTOMATION_AGENT_DESKTOP_SCHEDULE", "1")
+        server_mod.app.state.desktop_access = access
+        with TestClient(server_mod.app) as client:
+            assert client.get("/health").json()["scheduler"] is True
+            created = client.post(
+                "/tasks",
+                headers=headers,
+                json={"name": "t1", "cron": "0 9 * * *", "instruction": "hi"},
+            )
+            assert created.status_code == 200
+            removed = client.delete("/tasks/t1", headers=headers)
+            assert removed.status_code == 200
+    finally:
+        server_mod.app.state.desktop_access = None
+
