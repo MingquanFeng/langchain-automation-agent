@@ -75,6 +75,9 @@ class BaseEvent(BaseModel):
     # 事件产生时刻，秒级浮点。
     timestamp: float = Field(default_factory=time.time)
 
+    # 单次运行内单调递增的事件序号；重连补发与去重使用，旧路径可为 None。
+    sequence: int | None = None
+
     # 判别字段，各子类覆盖成 Literal。
     type: str
 
@@ -192,6 +195,12 @@ class ApprovalRequest(BaseEvent):
 
     # 工具风险等级，便于客户端按风险展示确认提示。
     risk_level: str
+
+    # 是否允许在当前活跃连接与会话内对该工具授予同类放行。
+    allow_session: bool = False
+
+    # 是否允许用户在审批卡片中直接微调参数后放行。
+    editable_args: bool = False
 
 
 class ApprovalExpired(BaseEvent):

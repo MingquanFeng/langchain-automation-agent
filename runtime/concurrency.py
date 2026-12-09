@@ -11,6 +11,8 @@ from __future__ import annotations
 # threading：同步任务与事件循环共用同一张占用表。
 import threading
 
+from agent.config import RUNTIME
+
 
 # ============================================================
 # 1. 占用异常与可释放的会话凭据
@@ -45,17 +47,21 @@ class ThreadLease:
 # ============================================================
 
 class ThreadRegistry:
-    """按 thread_id 原子申请占用，锁只保护登记，不包住实际任务。"""
+    """按 thread_id 原子申请占用并限制进程内最大并发数，锁只保护登记，不包住实际任务。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_concurrent: int | None = None) -> None:
         self._lock = threading.Lock()
         self._leases: dict[str, ThreadLease] = {}
+        self.max_concurrent = max_concurrent
 
     def claim(self, thread_id: str) -> ThreadLease:
-        """取得会话凭据；会话正忙时抛 RunBusyError，不创建运行记录。"""
+        """取得会话凭据；会话正忙或达到全局并发上限时抛 RunBusyError，不创建运行记录。"""
         with self._lock:
             if thread_id in self._leases:
                 raise RunBusyError("该会话仍有任务运行或正在取消，请等待结束后再试")
+            limit = self.max_concurrent if self.max_concurrent is not None else RUNTIME.max_concurrent_runs
+            if limit > 0 and len(self._leases) >= limit:
+                raise RunBusyError(f"当前并发运行数已达上限（{limit}），请稍后再试")
             lease = ThreadLease(self, thread_id)
             self._leases[thread_id] = lease
             return lease

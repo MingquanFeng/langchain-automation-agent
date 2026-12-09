@@ -242,3 +242,93 @@ def test_baseline_warning_blocks_blind_auto_resume_after_external_edit(
             err = ws.receive_json()
         assert err["type"] == "run.error"
         assert "外部被修改" in err["message"]
+
+
+def test_cross_restart_interrupted_model_node_resumes_safely(isolated_store, monkeypatch, tmp_path):
+    """服务重启把停在 model 节点的运行标为 interrupted 后，可直接安全续跑且不重放旧工具。"""
+    from langchain_core.messages import HumanMessage, ToolMessage
+    from runtime.ws import _resume_checkpoint_error
+
+    (tmp_path / "note.txt").write_text("hello", encoding="utf-8")
+    agent = build_agent(
+        model=FakeModel(messages=iter([AIMessage(content="已根据读取结果完成总结。")])),
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": "thread-interrupted-model"}}
+    agent.update_state(
+        config,
+        {
+            "messages": [
+                HumanMessage(content="读取 note.txt 并总结"),
+                AIMessage(content="", tool_calls=[{
+                    "name": "read_file", "args": {"path": "note.txt"}, "id": "r1", "type": "tool_call",
+                }]),
+                ToolMessage(content="hello", name="read_file", tool_call_id="r1"),
+            ],
+        },
+        as_node="tools",
+    )
+    isolated_store.start_run(
+        run_id="run-int-model",
+        thread_id="thread-interrupted-model",
+        task_name="总结",
+        trigger="api",
+        instruction="读取 note.txt 并总结",
+    )
+    assert isolated_store.mark_interrupted_runs() == 1
+    run = isolated_store.get_run("run-int-model")
+    assert run is not None
+    assert _resume_checkpoint_error(agent, "thread-interrupted-model", run["finished_at"]) is None
+
+    monkeypatch.setattr(server_mod, "get_agent", lambda: agent)
+    with TestClient(server_mod.app) as client:
+        takeover = client.get("/runs/run-int-model/takeover").json()
+        assert takeover["can_auto_resume"] is True
+
+        resumed_events = []
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({
+                "type": "run.resume",
+                "source_run_id": "run-int-model",
+                "thread_id": "thread-interrupted-model",
+            })
+            while True:
+                event = ws.receive_json()
+                resumed_events.append(event)
+                if event["type"] in {"run.end", "run.error"}:
+                    break
+
+        assert resumed_events[-1]["type"] == "run.end"
+        assert "完成总结" in resumed_events[-1]["output"]
+        assert not any(e["type"] == "tool.start" for e in resumed_events)
+
+
+def test_seal_paused_tool_calls_closes_partial_multi_tool_calls_on_takeover():
+    """多工具调用中仅部分回执落库时，接管前仍须闭合剩余未执行的 tool_call_id。"""
+    from langchain_core.messages import HumanMessage, ToolMessage
+    from runtime.ws import _seal_paused_tool_calls, _unanswered_tool_calls
+
+    agent = build_agent(
+        model=FakeModel(messages=iter([AIMessage(content="ok")])),
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": "thread-partial-tools"}}
+    agent.update_state(
+        config,
+        {
+            "messages": [
+                HumanMessage(content="读并写"),
+                AIMessage(content="", tool_calls=[
+                    {"name": "read_file", "args": {"path": "a.txt"}, "id": "c1", "type": "tool_call"},
+                    {"name": "write_file", "args": {"path": "b.txt", "content": "x"}, "id": "c2", "type": "tool_call"},
+                ]),
+                ToolMessage(content="a", name="read_file", tool_call_id="c1"),
+            ],
+        },
+        as_node="tools",
+    )
+
+    _seal_paused_tool_calls(agent, "thread-partial-tools")
+    msgs = agent.get_state(config).values["messages"]
+    assert _unanswered_tool_calls(msgs) == []
+    assert any(isinstance(m, ToolMessage) and m.tool_call_id == "c2" and m.status == "error" for m in msgs)

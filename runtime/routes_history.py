@@ -114,6 +114,80 @@ def list_artifacts() -> list[dict]:
     return artifacts
 
 
+@router.get("/capabilities")
+def list_capabilities() -> dict:
+    """只读返回当前已登记的工具、已启用 Skills 与受控 MCP 服务能力。"""
+    from agent.mcp import list_mcp_servers
+    from agent.skills import list_skills
+    from agent.tools import ALL_TOOLS, TOOL_RISK_LEVELS
+    from agent.tools.deepwiki import _SERVER_URL, DEEPWIKI_TOOLS
+    from runtime import server as server_mod
+
+    workspace = current_workspace(server_mod.DATA_DIR)
+    skills = [
+        {
+            "name": skill.id,
+            "title": skill.name,
+            "description": skill.description,
+            "source": skill.source,
+            "enabled": skill.enabled,
+        }
+        for skill in list_skills(workspace=workspace)
+        if skill.enabled and skill.valid
+    ]
+    mcp_servers = [
+        {
+            "name": "deepwiki",
+            "transport": "streamable_http",
+            "url": _SERVER_URL,
+            "enabled": True,
+            "source": "builtin",
+            "tools": [t.name for t in DEEPWIKI_TOOLS],
+        },
+        *[
+            {
+                "name": cfg.name,
+                "transport": cfg.transport,
+                "url": cfg.url,
+                "enabled": cfg.enabled,
+                "source": "configured",
+                "tools": [t.name for t in cfg.cached_tools],
+                "last_probe_status": cfg.last_probe_status,
+            }
+            for cfg in list_mcp_servers()
+        ],
+    ]
+    return {
+        "tools": [
+            {
+                "name": tool.name,
+                "risk_level": TOOL_RISK_LEVELS.get(tool.name, "unknown"),
+                "description": (tool.description or "").splitlines()[0].strip(),
+            }
+            for tool in ALL_TOOLS
+        ],
+        "skills": skills,
+        "mcp_servers": mcp_servers,
+    }
+
+
+@router.get("/runs/{run_id}/events")
+def get_run_events(
+    run_id: str,
+    after_sequence: int = Query(default=0, ge=0),
+    scope: HistoryScope = "current",
+) -> dict:
+    """按序号增量读取一次运行的持久化事件，供重连补发与去重。"""
+    from runtime import server as server_mod
+
+    events = server_mod.app.state.runtime_store.list_run_events(
+        run_id, after_sequence=after_sequence, workspace=_history_workspace(scope),
+    )
+    if events is None:
+        raise HTTPException(status_code=404, detail="此范围内没有该运行记录")
+    return {"run_id": run_id, "after_sequence": after_sequence, "events": events}
+
+
 @router.get("/runs/{run_id}/checks")
 def list_run_checks(run_id: str, scope: HistoryScope = "current") -> list[dict]:
     """读取一次运行的脱敏检查与修复记录。"""
@@ -182,7 +256,7 @@ def get_run_trace(run_id: str, scope: HistoryScope = "current") -> dict:
 def get_run_takeover(run_id: str, scope: HistoryScope = "current") -> dict:
     """组装暂停或中断运行的人工接管摘要与恢复前置校验结果。"""
     from runtime import server as server_mod
-    from runtime.report_verification import is_markdown_report_request
+    from runtime.report_verification import has_report_verification_request
     from runtime.ws import _resume_checkpoint_error
 
     workspace = _history_workspace(scope)
@@ -232,7 +306,7 @@ def get_run_takeover(run_id: str, scope: HistoryScope = "current") -> dict:
         can_takeover_resume
         and not baseline_warnings
         and not store.has_repair_session(run_id)
-        and not is_markdown_report_request(run["instruction"])
+        and not has_report_verification_request(run["instruction"])
         and checkpoint_auto_error is None
     )
 

@@ -24,7 +24,7 @@
 | edit_file | 修改文件 |
 | search_files | 搜索文件 |
 | search_content | 搜索文件内容 |
-| create_directory | 创建目录 |
+| create_directory | 创建工作区内目录（已实现，逐次审批） |
 | move_file | 移动或重命名工作区内单个普通文件（已实现，逐次审批） |
 | copy_file | 复制工作区内单个普通文件（已实现，逐次审批，10 MiB 上限） |
 | delete_file | 删除工作区内单个普通文件（已实现，逐次审批） |

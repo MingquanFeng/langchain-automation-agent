@@ -96,9 +96,15 @@
               <summary id="approvalSummary">查看本次调用参数</summary>
               <pre id="approvalArgs"></pre>
             </details>
+            <div class="approval-edit-wrap" id="approvalEditWrap" hidden>
+              <label for="approvalEditArgs">修改参数（JSON 对象，点击「仅允许本次」后按新参数执行）</label>
+              <textarea id="approvalEditArgs" rows="4" spellcheck="false"></textarea>
+            </div>
           </div>
           <div class="approval-actions">
+            <button class="approval-edit-toggle" id="approvalEditToggle" type="button" value="toggle-edit" hidden>修改参数</button>
             <button class="approval-reject" type="button" value="reject">拒绝本次</button>
+            <button class="approval-session" id="approvalSessionButton" type="button" value="session" hidden>本会话允许同类</button>
             <button class="approval-allow" type="button" value="allow">仅允许本次</button>
           </div>
         </section>
@@ -222,6 +228,30 @@
         <button id="openMemorySettingsButton" type="button">管理记忆</button>
       </div>
       <div class="settings-option">
+        <span class="settings-option-icon" aria-hidden="true">▤</span>
+        <div class="settings-option-copy">
+          <strong>工作区规则</strong>
+          <span>配置当前目录的禁止访问路径、只读路径与项目说明。</span>
+        </div>
+        <button id="openWorkspaceRulesButton" type="button">管理规则</button>
+      </div>
+      <div class="settings-option">
+        <span class="settings-option-icon" aria-hidden="true">❖</span>
+        <div class="settings-option-copy">
+          <strong>Skills 技能</strong>
+          <span>管理内置、用户与工作区自定义 SKILL.md 技能的启停与创建。</span>
+        </div>
+        <button id="openSkillsSettingsButton" type="button">管理技能</button>
+      </div>
+      <div class="settings-option">
+        <span class="settings-option-icon" aria-hidden="true">⇄</span>
+        <div class="settings-option-copy">
+          <strong>MCP 服务</strong>
+          <span>配置、启停与探测外部 Streamable HTTP / Stdio MCP Server。</span>
+        </div>
+        <button id="openMcpSettingsButton" type="button">管理 MCP</button>
+      </div>
+      <div class="settings-option">
         <span class="settings-option-icon" aria-hidden="true">◷</span>
         <div class="settings-option-copy">
           <strong>运行历史</strong>
@@ -230,6 +260,146 @@
         <button id="openHistorySettingsButton" type="button">查看历史</button>
       </div>
       <p class="settings-panel-foot">当前连接地址显示在左侧栏底部。API Key 保存在本机配置文件中。</p>
+    </section>
+  </dialog>
+
+  <dialog class="memory-dialog" id="workspaceRulesDialog" aria-labelledby="workspaceRulesTitle">
+    <section class="memory-panel">
+      <header class="memory-head">
+        <div>
+          <h2 id="workspaceRulesTitle">工作区规则</h2>
+          <p id="workspaceRulesPath">仅作用于当前工作目录，保存在本机应用数据目录。</p>
+        </div>
+        <button class="memory-close" id="closeWorkspaceRulesDialog" type="button" aria-label="关闭工作区规则">×</button>
+      </header>
+      <div class="memory-toolbar">
+        <span class="memory-status" id="workspaceRulesStatus" role="status" aria-live="polite"></span>
+      </div>
+      <form class="memory-form" id="workspaceRulesForm">
+        <label>
+          <span>禁止访问路径（每行一个相对路径，如 secrets 或 private/keys）</span>
+          <textarea id="workspaceBlockedPaths" rows="3" placeholder="secrets&#10;private/keys"></textarea>
+        </label>
+        <label>
+          <span>只读路径（每行一个相对路径，允许读取但禁止写入与删除）</span>
+          <textarea id="workspaceReadOnlyPaths" rows="3" placeholder="docs/frozen&#10;vendor"></textarea>
+        </label>
+        <label>
+          <span>项目规则说明（最多 1200 字）</span>
+          <textarea id="workspaceInstructions" rows="3" maxlength="1200" placeholder="例如：优先修改 src/，不要改动历史归档目录。"></textarea>
+        </label>
+        <div class="memory-form-actions">
+          <button class="memory-save" type="submit">保存规则</button>
+        </div>
+      </form>
+    </section>
+  </dialog>
+
+  <dialog class="memory-dialog" id="skillsDialog" aria-labelledby="skillsTitle">
+    <section class="memory-panel">
+      <header class="memory-head">
+        <div>
+          <h2 id="skillsTitle">Skills 技能管理</h2>
+          <p>仅加载经显式启用的 SKILL.md；普通文件与工具结果不能注入系统指令。</p>
+        </div>
+        <button class="memory-close" id="closeSkillsDialog" type="button" aria-label="关闭技能管理">×</button>
+      </header>
+      <div class="memory-toolbar">
+        <span class="memory-status" id="skillsStatus" role="status" aria-live="polite"></span>
+        <button id="newSkillButton" type="button">新增技能</button>
+      </div>
+      <div class="memory-content">
+        <form class="memory-form" id="skillForm" hidden>
+          <label>
+            <span>来源作用域</span>
+            <select id="skillSourceInput">
+              <option value="workspace">当前工作区（.axu/skills）</option>
+              <option value="user">用户全局（skills）</option>
+            </select>
+          </label>
+          <label>
+            <span>Skill ID（字母、数字、下划线或连字符）</span>
+            <input id="skillIdInput" type="text" required placeholder="例如：weekly_report">
+          </label>
+          <label>
+            <span>SKILL.md 内容（支持 frontmatter triggers，不执行任意脚本）</span>
+            <textarea id="skillContentInput" rows="6" required placeholder="---&#10;name: 周报整理&#10;description: 按固定模板整理本周工作总结&#10;triggers: 周报, weekly report&#10;---&#10;# 周报整理&#10;1. 先读取相关文档，再按要点汇总。"></textarea>
+          </label>
+          <label style="display:flex;align-items:center;gap:6px;">
+            <input id="skillEnabledInput" type="checkbox">
+            <span>保存后立即启用</span>
+          </label>
+          <div class="memory-form-actions">
+            <button id="cancelSkillFormButton" type="button">取消</button>
+            <button class="memory-save" type="submit">保存技能</button>
+          </div>
+        </form>
+        <div class="memory-list" id="skillsList"></div>
+      </div>
+    </section>
+  </dialog>
+
+  <dialog class="memory-dialog" id="mcpDialog" aria-labelledby="mcpTitle">
+    <section class="memory-panel">
+      <header class="memory-head">
+        <div>
+          <h2 id="mcpTitle">MCP 服务管理</h2>
+          <p>敏感凭据请使用 ${ENV_VAR} 引用环境变量；外部 MCP 工具默认逐次审批。</p>
+        </div>
+        <button class="memory-close" id="closeMcpDialog" type="button" aria-label="关闭 MCP 管理">×</button>
+      </header>
+      <div class="memory-toolbar">
+        <span class="memory-status" id="mcpStatus" role="status" aria-live="polite"></span>
+        <button id="newMcpButton" type="button">新增服务</button>
+      </div>
+      <div class="memory-content">
+        <form class="memory-form" id="mcpForm" hidden>
+          <label>
+            <span>服务名称（字母、数字、下划线或连字符）</span>
+            <input id="mcpNameInput" type="text" required placeholder="例如：docs_mcp">
+          </label>
+          <label>
+            <span>传输方式</span>
+            <select id="mcpTransportInput">
+              <option value="streamable_http">Streamable HTTP</option>
+              <option value="stdio">Stdio 本地进程</option>
+            </select>
+          </label>
+          <div id="mcpHttpFields">
+            <label>
+              <span>服务 URL（http:// 或 https://）</span>
+              <input id="mcpUrlInput" type="url" placeholder="https://example.com/mcp">
+            </label>
+            <label>
+              <span>请求头（每行 Key=Value，敏感值请用 ${ENV_VAR}）</span>
+              <textarea id="mcpHeadersInput" rows="2" placeholder="Authorization=${MCP_AUTH_HEADER}"></textarea>
+            </label>
+          </div>
+          <div id="mcpStdioFields" hidden>
+            <label>
+              <span>命令（Executable）</span>
+              <input id="mcpCommandInput" type="text" placeholder="例如：npx 或 python3">
+            </label>
+            <label>
+              <span>参数（每行一个参数）</span>
+              <textarea id="mcpArgsInput" rows="2" placeholder="-y&#10;@modelcontextprotocol/server-everything"></textarea>
+            </label>
+            <label>
+              <span>环境变量（每行 Key=${ENV_VAR}）</span>
+              <textarea id="mcpEnvInput" rows="2" placeholder="API_TOKEN=${MY_MCP_TOKEN}"></textarea>
+            </label>
+          </div>
+          <label style="display:flex;align-items:center;gap:6px;">
+            <input id="mcpEnabledInput" type="checkbox">
+            <span>保存后立即启用</span>
+          </label>
+          <div class="memory-form-actions">
+            <button id="cancelMcpFormButton" type="button">取消</button>
+            <button class="memory-save" type="submit">保存服务</button>
+          </div>
+        </form>
+        <div class="memory-list" id="mcpList"></div>
+      </div>
     </section>
   </dialog>
 

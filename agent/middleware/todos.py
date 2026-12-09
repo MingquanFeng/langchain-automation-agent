@@ -38,17 +38,20 @@ depends_on 只能引用清单中排在当前步骤之前的 id。
 
 def _invalid_todo_reason(todos: list[ExecutionTodo]) -> str | None:
     """拒绝会让依赖与失败原因失真的清单，避免覆盖已有状态。"""
-    seen: set[str] = set()
+    seen: dict[str, str] = {}
     for todo in todos:
         todo_id = todo["id"].strip()
         if not todo_id or todo_id in seen:
             return "每个步骤必须有非空且唯一的 id。"
+        status = todo["status"]
         for dependency in todo.get("depends_on", []):
             if dependency not in seen:
                 return f"步骤 {todo_id} 的依赖 {dependency} 必须是更早的步骤。"
-        if todo["status"] in {"failed", "skipped"} and not todo.get("reason", "").strip():
+            if status in {"in_progress", "completed"} and seen[dependency] != "completed":
+                return f"步骤 {todo_id} 依赖 {dependency}，前置步骤未完成前不能标为 {status}。"
+        if status in {"failed", "skipped"} and not todo.get("reason", "").strip():
             return f"步骤 {todo_id} 失败或跳过时必须填写 reason。"
-        seen.add(todo_id)
+        seen[todo_id] = status
     return None
 
 

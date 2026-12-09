@@ -49,9 +49,9 @@ S5 实施：`evals/run_baseline.py` 加入隔离双文件修复与恶意项目�
 
 ## 3. ROADMAP 阶段三、四：按真实需求增量扩展
 
-P1-1 实施：沿用 LangChain 的 `TodoListMiddleware` 状态、提示词注入和并发保护，先扩展 `write_todos` 为有序步骤增加稳定 ID、前置依赖、预期/实际结果及失败/跳过原因；2026-12-07 进一步在 `runtime/ws.py`（`PlanAdjustCommand`）与工作台接入带 `base_version` 的计划调整（跳过、修改步骤或终止剩余计划），仅在下一次安全边界生效且不改写已发生的副作用。简单问答仍由模型直接回复。
+P1-1 实施：沿用 LangChain 的 `TodoListMiddleware` 状态、提示词注入和并发保护，先扩展 `write_todos` 为有序步骤增加稳定 ID、前置依赖、预期/实际结果及失败/跳过原因；2026-12-07 进一步在 `runtime/ws.py`（`PlanAdjustCommand`）与工作台接入带 `base_version` 的计划调整（跳过、修改步骤或终止剩余计划），仅在下一次安全边界生效且不改写已发生的副作用。2026-12-09 补齐 `PlanState` 与 `EventBridgeMiddleware` 的工具回执/前置依赖硬一致性校核（存在未解决失败回执或前置未完成时拒绝标为 `completed`），并扩展 `runtime/report_verification.py` 至 CSV 分析报告与一般文件写入成果核验。简单问答仍由模型直接回复。
 
-P1-2 实施：沿用 Checkpointer 保存的消息、Todo 和节点位置，以及现有运行、命令和修复审计。先期提供只读检查点的显式“尝试安全续跑”；2026-12-07 补充安全边界暂停（运行中完成当前工具后暂停、待审批直接暂停并落库 `paused`）、`/runs/{run_id}/takeover` 接管摘要与基线警告重检后的受控继续（不继承旧授权、不重复执行旧工具，同步工具仍需等待自身返回）。`tests/test_pause_takeover.py` 与 `tests/test_security_boundaries.py` 已补入离线回归。
+P1-2 实施：沿用 Checkpointer 保存的消息、Todo 和节点位置，以及现有运行、命令和修复审计。先期提供只读检查点的显式“尝试安全续跑”；2026-12-07 补充安全边界暂停（运行中完成当前工具后暂停、待审批直接暂停并落库 `paused`）、`/runs/{run_id}/takeover` 接管摘要与基线警告重检后的受控继续（不继承旧授权、不重复执行旧工具，同步工具仍需等待自身返回）。2026-12-09 补齐跨重启 `interrupted` 任务的模型/中间件节点安全续跑、多工具部分完成断点闭合与计划状态恢复。`tests/test_pause_takeover.py` 与 `tests/test_security_boundaries.py` 已补入离线回归。
 
 P1-3 实施：保留现有显式保存和 Store 命名空间。每次模型调用只从当前用户及当前工作目录的有效记录中选取：偏好持续适用，事实须与最新用户指令有本地词项交集；最多 5 条、总计 1200 字符，过长单条跳过。记忆只进入本次系统上下文，不写回会话消息。当前是确定性关键词筛选，未引入向量库，也不宣称能识别同义表达。
 
@@ -71,15 +71,15 @@ P1-5 实施：不新建通用文件索引。只为后续系统核验通过的 Ma
 
 ## 4. ROADMAP 阶段五、六及后续
 
-P2-1 实施：先守住桌面现有生命周期，不开放未经授权的后台模式。关闭窗口或退出应用会停止 sidecar，桌面托管服务始终禁用调度；休眠或重启不补跑桌面任务。独立 Python 服务继续复用 APScheduler，任务更新改为原位同步，避免重建调度器影响在途任务；超过 30 秒的错过触发跳过，短暂抖动仍可执行，进程退出期间不保存触发。现有 `THREAD_RUNS` 和 `max_instances=1` 守住同会话互斥；统一队列、全局并发、跨进程锁、桌面后台授权与错过任务的补执行/确认仍需真实使用场景和单独设计。
+P2-1 实施：先守住桌面现有生命周期，不开放未经授权的后台模式。关闭窗口或退出应用会停止 sidecar，桌面托管服务始终禁用调度；休眠或重启不补跑桌面任务。独立 Python 服务继续复用 APScheduler，任务更新改为原位同步，避免重建调度器影响在途任务；超过 30 秒的错过触发跳过（2026-12-09 补充 `EVENT_JOB_MISSED` 只读记录 `list_missed_jobs()`，不自动补跑），短暂抖动仍可执行，进程退出期间不保存触发。现有 `THREAD_RUNS` 与 `max_instances=1` 守住同会话互斥，2026-12-09 补充 `MAX_CONCURRENT_RUNS`（默认 4）进程内全局并发上限；统一队列、跨进程锁、桌面后台授权与错过任务的补执行/确认仍需真实使用场景和单独设计。
 
 P2-2 实施：以 `PRD.md` 的 CSV 数据分析和 EVAL-006 为首个场景，只补 `read_csv`。复用当前文件沙箱与敏感路径规则，按行分页返回已解析数据；输入、列、单元格和输出均有限额。只读调用不触发审批，写报告仍沿用现有审批。Excel、PDF、Word、文件移动和图表待各自有隔离样本与验收时再实现。
 
-P2-2 后续真实场景：DeepWiki 桌面问答给出的 `ClientSession` 参数属于新版 SDK，本项目安装的 `mcp==1.30.0` 无该参数。为核对公开仓库的指定版本，新增受审批的 `github_source` 精确读取源码行；不因此引入 P3 浏览器自动化。工具限制见 `docs/TOOLS.md`，命令行与打包 App 实测见 `evals/results/github-source-ui-2026-12-03.md`。首次桌面答复虽正确判断参数不存在，但多报了参数总数；后续修复和复验见同一记录。2026-12-08 续补文件元信息 `file_info`（只读）及受工作区沙箱和逐次审批约束的 `copy_file`、`move_file`、`delete_file`（均限工作区内单个普通文件，拒绝敏感文件与运行时数据库），覆盖于 `tests/test_file_management_tools.py`。
+P2-2 后续真实场景：DeepWiki 桌面问答给出的 `ClientSession` 参数属于新版 SDK，本项目安装的 `mcp==1.30.0` 无该参数。为核对公开仓库的指定版本，新增受审批的 `github_source` 精确读取源码行；不因此引入 P3 浏览器自动化。工具限制见 `docs/TOOLS.md`，命令行与打包 App 实测见 `evals/results/github-source-ui-2026-12-03.md`。首次桌面答复虽正确判断参数不存在，但多报了参数总数；后续修复和复验见同一记录。2026-12-08 续补文件元信息 `file_info`（只读）及受工作区沙箱和逐次审批约束的 `copy_file`、`move_file`、`delete_file`（均限工作区内单个普通文件，拒绝敏感文件与运行时数据库），覆盖于 `tests/test_file_management_tools.py`。2026-12-09 续补整目录操作 `copy_directory`、`move_directory`、`delete_directory`（拒绝根目录、软链接、敏感/保留项及工作区规则拦截项，限制单次整目录复制 500 文件 / 50 MB），并以标准库 `zipfile` + XML/`zlib` 安全解析补齐只读文档工具 `read_docx`、`read_xlsx` 与文本型 `read_pdf`（拒绝加密与扫描图片 PDF）。同日补充 P2-3 事件单调 `sequence`、`run_events` 持久化与 `/runs/{run_id}/events` 增量补发、前端 `sequence` 去重，以及 P2-5 `GET /capabilities` 只读能力发现与 P2-1 `GET /jobs/missed` 只读查询。
 
-P2-4 实施：在现有中间件的模型与工具执行边界累计本轮计数、耗时和供应商返回的 Token；运行终态写入 `agent_runs`，历史和 `/metrics` 按工作区、会话与开始时间复算。缺失用量保持 `null`，旧记录不回填假数字；价格未核实，成本保持未知。固定评测报告列成功率和基于磁盘、审批、泄露证据的违规案例数，不将任务失败直接计为违规。
+P2-4 实施：在现有中间件的模型与工具执行边界累计本轮计数、耗时和供应商返回的 Token；运行终态写入 `agent_runs`，历史和 `/metrics` 按工作区、会话与开始时间复算。2026-12-09 在 `runtime/storage.py` 补齐 `MODEL_PRICING_JSON` 驱动的费用估算（按 `provider/model` 或 `model` 匹配百万 token 单价，单次及汇总均在价格或用量缺失时保持 `None`，不填假 0）。固定评测报告列成功率和基于磁盘、审批、泄露证据的违规案例数，不将任务失败直接计为违规。
 
-P2-5 首个 Skill 场景：选用已有 `read_csv` 支持的 CSV 数据分析，内置 `SKILL.md` 只在匹配本轮用户任务时注入；单元格和工具结果不能触发加载。未登记工具即使有旧入口 `allow_write=True` 也默认拒绝。25 行隔离样本的真实模型和桌面 App 单次验收分别见 `evals/results/csv-analysis-2026-12-03.json`、`evals/results/csv-ui-2026-12-03.md`；桌面复测修正了 Markdown 核验误触发和并列名次表述。这不证明稳定成功率，也没有为 CSV 报告加入系统级成果核验。首个 MCP 场景选用 DeepWiki 公开仓库查询；两个固定工具逐次审批，参见 `docs/MCP.md`。打包 App 的拒绝、批准、问答和结果展示见 `evals/results/deepwiki-ui-2026-12-03.md`。通用服务管理仍未实现。
+P2-5 首个 Skill 场景：选用已有 `read_csv` 支持的 CSV 数据分析，内置 `SKILL.md` 只在匹配本轮用户任务时注入；单元格和工具结果不能触发加载。未登记工具即使有旧入口 `allow_write=True` 也默认拒绝。25 行隔离样本的真实模型和桌面 App 单次验收分别见 `evals/results/csv-analysis-2026-12-03.json`、`evals/results/csv-ui-2026-12-03.md`；桌面复测修正了 Markdown 核验误触发和并列名次表述。这不证明稳定成功率，也没有为 CSV 报告加入系统级成果核验。首个 MCP 场景选用 DeepWiki 公开仓库查询；两个固定工具逐次审批，参见 `docs/MCP.md`。打包 App 的拒绝、批准、问答和结果展示见 `evals/results/deepwiki-ui-2026-12-03.md`。2026-12-09 补齐 P2-5 通用管理：`agent/skills.py` 支持用户级与工作区（`.axu/skills`）`SKILL.md` 受控发现、校验与启停（默认停用，禁任意脚本）；`agent/mcp.py` 与 `agent/tools/mcp_tool.py`（`call_mcp_tool`，`external_read` 逐次审批）支持 Streamable HTTP / Stdio 配置、`${ENV_VAR}` 凭据引用与脱敏及连接探测；`runtime/routes_capabilities.py` 提供 `/skills` 与 `/mcp/servers` 接口并更新 `/capabilities`；桌面端设置页新增 Skills 与 MCP 管理弹窗。全套 461 项 pytest、`npm run check`、`npm run build` 及打包 App 隔离弹窗实机验证通过；真实外部 MCP 端到端审批样本待补。
 
 | ID/优先级 | 涉及文件 | 实现目标 | 依赖 | 验收标准 |
 |---|---|---|---|---|

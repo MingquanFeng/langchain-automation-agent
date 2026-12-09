@@ -7,7 +7,7 @@ Agent 启动阶段尽早报错，不会因为漏改另一份写工具名单而�
 
 from __future__ import annotations
 
-from typing import Iterable, Literal
+from typing import Any, Iterable, Literal
 
 
 # Literal 把合法的风险等级写进类型提示：编辑器和静态类型检查器可以
@@ -56,6 +56,9 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     "read_file": "read_only",
     "read_json": "read_only",
     "read_csv": "read_only",
+    "read_docx": "read_only",
+    "read_xlsx": "read_only",
+    "read_pdf": "read_only",
     "file_info": "read_only",
     "list_file_backups": "read_only",
     "list_memories": "read_only",
@@ -68,9 +71,13 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     "write_file": "workspace_write",
     "append_file": "workspace_write",
     "save_json": "workspace_write",
+    "create_directory": "workspace_write",
     "copy_file": "workspace_write",
     "move_file": "workspace_write",
     "delete_file": "workspace_write",
+    "copy_directory": "workspace_write",
+    "move_directory": "workspace_write",
+    "delete_directory": "workspace_write",
     "edit_file": "workspace_write",
     "edit_files": "workspace_write",
     "restore_file_backup": "workspace_write",
@@ -86,6 +93,7 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     "deepwiki_structure": "external_read",
     "deepwiki_question": "external_read",
     "github_source": "external_read",
+    "call_mcp_tool": "external_read",
 }
 
 # 中间件提供的内部状态工具不属于 Agent 的业务工具清单，单独登记，
@@ -93,6 +101,72 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
 INTERNAL_TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     "write_todos": "internal_state",
 }
+
+
+# 仅本地工作区写入与持久记忆写入允许在交互会话内由用户显式选择“本会话允许同类”。
+# 命令执行、外部通知和联网读取即使在交互模式也必须保持逐次审批。
+SESSION_APPROVABLE_RISK_LEVELS: frozenset[str] = frozenset({
+    "workspace_write",
+    "persistent_state_write",
+})
+
+
+def supports_session_approval(tool_name: str | None) -> bool:
+    """判断工具是否允许在交互会话内授予同类放行。"""
+    if not tool_name:
+        return False
+    return TOOL_RISK_LEVELS.get(tool_name) in SESSION_APPROVABLE_RISK_LEVELS
+
+
+# 仅对标量路径/文本/通知/记忆工具开放审批时修改参数；
+# 差异编辑快照工具、命令工具与联网工具保持不可改，避免预览与实际执行脱节。
+EDITABLE_APPROVAL_FIELDS: dict[str, frozenset[str]] = {
+    "write_file": frozenset({"path", "content"}),
+    "append_file": frozenset({"path", "content"}),
+    "save_json": frozenset({"path", "data_json"}),
+    "create_directory": frozenset({"path"}),
+    "copy_file": frozenset({"source", "destination", "overwrite"}),
+    "move_file": frozenset({"source", "destination", "overwrite"}),
+    "delete_file": frozenset({"path"}),
+    "copy_directory": frozenset({"source", "destination", "overwrite"}),
+    "move_directory": frozenset({"source", "destination", "overwrite"}),
+    "delete_directory": frozenset({"path", "recursive"}),
+    "save_memory": frozenset({"content", "scope", "kind", "ttl_days"}),
+    "notify": frozenset({"title", "message", "channel"}),
+    "notify_summary": frozenset({"title", "summary", "channel"}),
+}
+
+
+def supports_approval_arg_edit(tool_name: str | None) -> bool:
+    """判断工具是否允许在审批卡片中微调参数。"""
+    return bool(tool_name and tool_name in EDITABLE_APPROVAL_FIELDS)
+
+
+def sanitize_modified_approval_args(
+    tool_name: str | None,
+    modified_args: object,
+) -> dict[str, Any] | None:
+    """校验并过滤审批时提交的修改参数；非法工具、字段或类型抛 ValueError。"""
+    if not tool_name or tool_name not in EDITABLE_APPROVAL_FIELDS:
+        raise ValueError("该工具不支持在审批时修改参数")
+    if not isinstance(modified_args, dict) or not modified_args:
+        raise ValueError("modified_args 必须是非空对象")
+    allowed = EDITABLE_APPROVAL_FIELDS[tool_name]
+    cleaned: dict[str, Any] = {}
+    for key, value in modified_args.items():
+        if key not in allowed:
+            raise ValueError(f"参数 {key} 不允许在审批时修改")
+        if key == "overwrite":
+            if type(value) is not bool:
+                raise ValueError("overwrite 必须是布尔值")
+        elif key == "ttl_days":
+            if value is not None and type(value) is not int:
+                raise ValueError("ttl_days 必须是整数或 null")
+        else:
+            if not isinstance(value, str):
+                raise ValueError(f"参数 {key} 必须是字符串")
+        cleaned[key] = value
+    return cleaned
 
 
 def decide_tool_permission(

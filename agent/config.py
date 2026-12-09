@@ -333,6 +333,11 @@ class RuntimeConfig:
         )
     )
 
+    # 进程内最大并发运行数（0 表示不限，默认 4）。
+    max_concurrent_runs: int = field(
+        default_factory=lambda: max(int(_env("MAX_CONCURRENT_RUNS", "4") or "4"), 0)
+    )
+
     # ------------------------
     # HTTP 服务配置
     # ------------------------

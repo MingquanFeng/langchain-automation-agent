@@ -458,3 +458,76 @@ def test_write_todos_emits_plan_updated_event():
     assert plan_events[0].plan_version == 1
     assert plan_events[0].actor == "model"
     assert [t["id"] for t in plan_events[0].todos] == ["s1", "s2"]
+
+
+def test_write_todos_blocks_completed_after_rejected_tool_until_acknowledged(tmp_path):
+    """写工具被拒绝或失败后，模型不得将对应步骤直接标为 completed。"""
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    plan_start = [{"id": "write", "content": "写入报告", "status": "in_progress"}]
+    fake_complete = [{"id": "write", "content": "写入报告", "status": "completed", "actual_result": "已写入"}]
+    ack_skipped = [{"id": "write", "content": "写入报告", "status": "skipped", "reason": "用户拒绝写入"}]
+
+    model = FakeModel(messages=iter([
+        AIMessage(content="", tool_calls=[{
+            "name": "write_todos", "args": {"todos": plan_start}, "id": "t1", "type": "tool_call",
+        }]),
+        AIMessage(content="", tool_calls=[{
+            "name": "write_file", "args": {"path": "out.md", "content": "hi"}, "id": "w1", "type": "tool_call",
+        }]),
+        AIMessage(content="", tool_calls=[{
+            "name": "write_todos", "args": {"todos": fake_complete}, "id": "t2", "type": "tool_call",
+        }]),
+        AIMessage(content="", tool_calls=[{
+            "name": "write_todos", "args": {"todos": ack_skipped}, "id": "t3", "type": "tool_call",
+        }]),
+        AIMessage(content="写入已跳过。"),
+    ]))
+    agent = build_agent(model=model, checkpointer=InMemorySaver())
+    ctx = AgentContext(
+        task_name="t", trigger="api", workspace=str(tmp_path), allow_write=False,
+        approval_handler=lambda *_args: False,
+    )
+    result = agent.invoke(
+        {"messages": [HumanMessage(content="写一份报告")]},
+        {"configurable": {"thread_id": "todo-hard-check"}},
+        context=ctx,
+    )
+
+    assert result["todos"] == ack_skipped
+    error_msgs = [
+        m for m in result["messages"]
+        if getattr(m, "tool_call_id", None) == "t2" and getattr(m, "status", None) == "error"
+    ]
+    assert len(error_msgs) == 1
+    assert "write_file" in str(error_msgs[0].content)
+
+
+def test_write_todos_rejects_completed_when_dependency_is_not_completed():
+    """前置依赖未完成时，后续步骤不得标为 in_progress 或 completed。"""
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    invalid = [
+        {"id": "s1", "content": "读取", "status": "failed", "reason": "文件不存在"},
+        {"id": "s2", "content": "汇总", "status": "completed", "depends_on": ["s1"]},
+    ]
+    model = FakeModel(messages=iter([
+        AIMessage(content="", tool_calls=[{
+            "name": "write_todos", "args": {"todos": invalid}, "id": "t-dep", "type": "tool_call",
+        }]),
+        AIMessage(content="无法完成"),
+    ]))
+    agent = build_agent(model=model, checkpointer=InMemorySaver())
+    result = agent.invoke(
+        {"messages": [HumanMessage(content="执行两步")]},
+        {"configurable": {"thread_id": "todo-dep-check"}},
+        context=AgentContext(task_name="t", trigger="cli", allow_write=False),
+    )
+
+    assert not result.get("todos")
+    error_msgs = [
+        m for m in result["messages"]
+        if getattr(m, "tool_call_id", None) == "t-dep" and getattr(m, "status", None) == "error"
+    ]
+    assert len(error_msgs) == 1
+    assert "前置步骤未完成" in str(error_msgs[0].content)

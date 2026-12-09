@@ -49,7 +49,15 @@
 指定版本的公开源码可用单独的 `github_source` 工具核对；它不是 MCP 工具，
 也需逐次联网审批。DeepWiki 本身目前不能接收 tag 或 commit 参数。
 
-通用 MCP 配置管理、任意服务接入、资源列表、启停状态和审计界面仍未实现；
-本阶段只交付上述真实工作流，不把它描述为完整 MCP 平台。
+通用资源/提示模板列表与真实外部 MCP 端到端对话审批样本仍待补充。
+
+### 9.6 受控通用 MCP 管理（2026-12-09）
+
+`agent/mcp.py` 与 `agent/tools/mcp_tool.py` 在保留内置 DeepWiki 的基础上，补齐受控 Streamable HTTP / Stdio MCP Server 的通用管理：
+
+- 配置持久化在 `mcp-servers.json`（优先 `APP_HOME`），支持增删、启停与连通性/工具清单探测（`GET/POST /mcp/servers`、`PUT/DELETE /mcp/servers/{name}`、`POST /mcp/servers/{name}/probe` 及 `/capabilities`）。
+- 敏感凭据（`headers` / `env`）禁止明文落盘与 URL 内嵌用户名密码，仅支持 `${ENV_VAR}` 引用并在内存调用瞬间解析；配置、模型上下文与错误输出均经脱敏处理。
+- 所有已启用外部 MCP Server 统一通过静态注册的 `call_mcp_tool`（风险等级 `external_read`）调用，由 `EventBridgeMiddleware` 与 `TaskGateMiddleware` 强制逐次审批，不开放自动放行或会话级同类授权。
+- 桌面端“设置 -> MCP 服务”弹窗提供列表、启停、新增、删除与工具探测界面。
 
 ---

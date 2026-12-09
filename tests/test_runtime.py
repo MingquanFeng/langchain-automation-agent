@@ -323,3 +323,33 @@ def test_sidecar_entrypoint_validates_and_strips_credentials(monkeypatch):
         "token_in_env": False,
         "readiness_in_env": False,
     }
+
+
+def test_thread_registry_enforces_global_max_concurrent():
+    """全局并发上限生效时，不同会话超限必须立即报忙而不静默排队。"""
+    import pytest
+    from runtime.concurrency import RunBusyError, ThreadRegistry
+
+    registry = ThreadRegistry(max_concurrent=1)
+    lease = registry.claim("thread-a")
+    with pytest.raises(RunBusyError, match="并发运行数已达上限"):
+        registry.claim("thread-b")
+    lease.release()
+    lease_b = registry.claim("thread-b")
+    lease_b.release()
+
+
+def test_scheduler_records_missed_jobs_without_replaying():
+    """调度器收到 EVENT_JOB_MISSED 时只记录不补跑。"""
+    from apscheduler.events import EVENT_JOB_MISSED
+    from runtime.scheduler import _MISSED_JOBS, _on_scheduler_event, list_missed_jobs
+
+    _MISSED_JOBS.clear()
+    fake_event = type("Missed", (), {
+        "code": EVENT_JOB_MISSED,
+        "job_id": "daily_digest",
+        "scheduled_run_time": "2026-12-09 09:00:00",
+    })()
+    _on_scheduler_event(fake_event)
+    missed = list_missed_jobs()
+    assert missed == [{"id": "daily_digest", "scheduled_run_time": "2026-12-09 09:00:00"}]

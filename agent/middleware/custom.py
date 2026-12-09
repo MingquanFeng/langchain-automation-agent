@@ -46,8 +46,9 @@ from langgraph.runtime import Runtime
 from ..context import AgentContext, check_paused
 from ..memory import relevant_memory_context
 from ..tools.risk import TOOL_RISK_LEVELS, decide_tool_permission
+from ..mcp import mcp_context_for
 from ..skills import skill_context_for
-from ..workspace import workspace_scope
+from ..workspace import current_workspace_rules, workspace_scope
 
 logger = logging.getLogger(__name__)
 
@@ -301,15 +302,27 @@ class ContextInjectionMiddleware(AgentMiddleware):
         )
         latest = next((message for message in reversed(request.messages)
                        if isinstance(message, HumanMessage) and isinstance(message.content, str)), None)
-        # 只按本轮用户指令选择内置 Skill。CSV 工具结果与单元格内容
+        # 只按本轮用户指令选择已启用 Skill。工具结果与普通文件
         # 都不能决定加载什么系统级说明，也不会写入会话历史。
         if latest is not None:
-            extra += skill_context_for(latest.content)
+            extra += skill_context_for(latest.content, workspace=ctx.workspace)
+        extra += mcp_context_for()
         if ctx.single_install:
             extra += (
                 "\n本轮只调用一次 install_python_dependency。该工具会先展示实际解释器、"
                 "安装命令和版本供审批；不要用 run_command 探测解释器或复查安装。"
             )
+        with workspace_scope(ctx.workspace):
+            rules = current_workspace_rules()
+            if rules.blocked_paths or rules.read_only_paths or rules.instructions:
+                rule_lines = ["\n\n[工作区规则]"]
+                if rules.blocked_paths:
+                    rule_lines.append("禁止访问路径：" + "、".join(rules.blocked_paths))
+                if rules.read_only_paths:
+                    rule_lines.append("只读路径：" + "、".join(rules.read_only_paths))
+                if rules.instructions:
+                    rule_lines.append("项目说明：" + rules.instructions)
+                extra += "\n".join(rule_lines)
         if request.runtime.store is not None and latest is not None:
             try:
                 with workspace_scope(ctx.workspace):

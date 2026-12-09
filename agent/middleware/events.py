@@ -67,7 +67,7 @@ from ..tools.edits import (
     prepare_approval_preview,
 )
 from ..context import TaskCancelledError, TaskPausedError, check_cancelled, check_paused, resolve_runtime_store
-from ..redaction import redact_sensitive_text
+from ..redaction import redact_sensitive_text, redact_value
 from ..workspace import workspace_scope
 
 
@@ -226,24 +226,33 @@ class EventBridgeMiddleware(AgentMiddleware):
         check_cancelled(ctx)
 
         if blocked := self._check_single_attempt_quota(ctx, name, call_id):
+            self._record_plan_receipt(ctx, name, ok=False, message=str(blocked.content))
             return blocked
 
         decision = decide_tool_permission(name, allow_write=bool(getattr(ctx, "allow_write", False)))
         session, repair_blocked = self._check_repair_policy(ctx, name, args, call_id)
         if repair_blocked is not None:
+            self._record_plan_receipt(ctx, name, ok=False, message=str(repair_blocked.content))
             return repair_blocked
 
         entered_pending = session is not None and name in {"edit_file", "edit_files"}
         try:
             event_args, preview_error = self._prepare_preview(ctx, name, call_id, args)
             if preview_error:
+                self._record_plan_receipt(ctx, name, ok=False, message=preview_error)
                 self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": preview_error})
                 return ToolMessage(content=preview_error, name=name, tool_call_id=call_id, status="error")
 
             if decision != "allow":
                 rejected = self._await_approval(ctx, decision, name, call_id, event_args, session)
                 if rejected is not None:
+                    self._record_plan_receipt(ctx, name, ok=False, message=str(rejected.content))
                     return rejected
+                modified = getattr(ctx, "approval_modified_args", {}).pop(call_id, None)
+                if isinstance(modified, dict) and modified:
+                    updated_args = {**args, **modified}
+                    request = request.override(tool_call={**call, "args": updated_args})
+                    event_args = redact_value(updated_args)
 
             self._emit({"type": "tool.start", "name": name, "call_id": call_id, "args": event_args})
             started = time.perf_counter()
@@ -257,6 +266,7 @@ class EventBridgeMiddleware(AgentMiddleware):
                     and ctx.cancel_event.is_set()
                 ):
                     _close_repair(session, "cancelled", "修复已停止：用户取消了任务。")
+                self._record_plan_receipt(ctx, name, ok=False, message=f"{type(exc).__name__}: {exc}")
                 self._emit({
                     "type": "tool.error",
                     "name": name,
@@ -276,6 +286,7 @@ class EventBridgeMiddleware(AgentMiddleware):
 
         backup_ids = getattr(ctx, "edit_backup_ids", {}).pop(call_id, None)
         if getattr(result, "status", None) == "error":
+            self._record_plan_receipt(ctx, name, ok=False, message=str(getattr(result, "content", "")))
             self._emit({
                 "type": "tool.error",
                 "name": name,
@@ -287,6 +298,8 @@ class EventBridgeMiddleware(AgentMiddleware):
             })
             return result
 
+        cmd_ok = command_result is None or command_result.get("status") == "succeeded"
+        self._record_plan_receipt(ctx, name, ok=cmd_ok)
         self._emit({
             "type": "tool.end",
             "name": name,
@@ -463,6 +476,13 @@ class EventBridgeMiddleware(AgentMiddleware):
                 )
             except Exception:
                 logger.exception("无法保存修复检查状态：%s", ctx.run_id)
+
+    @staticmethod
+    def _record_plan_receipt(ctx: object | None, name: str, *, ok: bool, message: str = "") -> None:
+        """同步非清单工具的真实回执到计划状态，供 write_todos 校核一致性。"""
+        plan_state = getattr(ctx, "plan_state", None)
+        if plan_state is not None and hasattr(plan_state, "record_tool_receipt"):
+            plan_state.record_tool_receipt(name, ok=ok, message=message)
 
     # ---------- 发事件 ----------
 

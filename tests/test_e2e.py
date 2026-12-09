@@ -186,6 +186,8 @@ def test_tool_is_callable(tool, tmp_path, monkeypatch):
         if tool.name == "deepwiki_question":
             call_args["question"] = "工具如何注册？"
         result = tool.invoke(call_args)
+    elif tool.name == "call_mcp_tool":
+        result = tool.invoke({"server_name": "unconfigured_probe", "tool_name": "ping", "arguments_json": "{}"})
     elif tool.name in {"edit_file", "edit_files", "restore_file_backup"}:
         if tool.name == "edit_files":
             args["edits"] = [{"path": "probe.txt", "old_text": "hello", "new_text": "world"}]

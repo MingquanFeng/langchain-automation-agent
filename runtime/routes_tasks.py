@@ -6,7 +6,7 @@ from apscheduler.triggers.cron import CronTrigger
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from .scheduler import list_jobs
+from .scheduler import list_jobs, list_missed_jobs
 from .tasks import ScheduledTask, all_tasks
 
 router = APIRouter()
@@ -40,6 +40,12 @@ def list_scheduled_tasks() -> list[dict]:
 def jobs() -> list[dict]:
     """列出调度器已注册的 job 和下次运行时间。"""
     return list_jobs()
+
+
+@router.get("/jobs/missed")
+def missed_jobs() -> list[dict[str, str]]:
+    """列出最近记录的错过定时触发（只读，不自动补跑）。"""
+    return list_missed_jobs()
 
 
 @router.post("/tasks")

@@ -35,6 +35,10 @@ import io
 
 # json：标准库，处理 JSON 序列化与反序列化。
 import json
+import re
+import xml.etree.ElementTree as ET
+import zipfile
+import zlib
 
 # os：标准库，os.replace 用于原子替换文件。
 import os
@@ -55,7 +59,7 @@ from pathlib import Path
 # 3. 函数的类型注解变成参数的 JSON Schema。
 # 4. 函数体多出 .invoke() 等调用方式。
 from langchain_core.tools import tool
-from ..workspace import current_workspace
+from ..workspace import current_workspace, match_workspace_rule
 
 # DATA_DIR：项目的数据目录，定义在 agent/config.py。
 #
@@ -87,6 +91,8 @@ def workspace_root() -> Path:
 # 再大的文件应该用 offset / limit 分段读。
 MAX_READ_BYTES = 200_000
 MAX_COPY_BYTES = 10 * 1024 * 1024
+MAX_DIR_COPY_FILES = 500
+MAX_DIR_COPY_BYTES = 50 * 1024 * 1024
 
 # CSV 解析要先读取整个文件，才能准确给出总行数和列宽错误。
 # 沿用普通文本读取的 200KB 输入上限，再限制单次输出，避免表格灌满模型上下文。
@@ -295,6 +301,16 @@ class _ScanStats:
     binary_files: int = 0
 
 
+def _check_workspace_rule(target: Path, *, write: bool = False) -> str:
+    """按当前工作区规则检查路径是否禁止访问或只读。"""
+    rule = match_workspace_rule(target, workspace_root())
+    if rule == "blocked":
+        return "根据工作区规则，不能访问该路径。"
+    if write and rule == "read_only":
+        return "根据工作区规则，该路径为只读，不能修改。"
+    return ""
+
+
 def _scan_root(path: str) -> tuple[Path | None, str]:
     """校验扫描根目录，并拒绝敏感目录、普通文件和越界路径。"""
     root, err = _resolve_safe(path)
@@ -302,6 +318,9 @@ def _scan_root(path: str) -> tuple[Path | None, str]:
         return None, err
     if _is_sensitive_path(path, root) or root.name.lower() in SENSITIVE_DIR_NAMES:
         return None, "出于安全原因，不能扫描敏感配置或密钥目录。"
+    rule_err = _check_workspace_rule(root)
+    if rule_err:
+        return None, rule_err
     if not root.exists():
         return None, f"目录不存在：{path}"
     if not root.is_dir():
@@ -320,6 +339,7 @@ def _walk_visible(root: Path, stats: _ScanStats):
                 or name in LIST_IGNORED_DIR_NAMES
                 or name.lower() in SENSITIVE_DIR_NAMES
                 or candidate.is_symlink()
+                or bool(_check_workspace_rule(candidate))
             )
             if not excluded:
                 try:
@@ -355,6 +375,8 @@ def _is_visible_file(root: Path, candidate: Path, stats: _ScanStats) -> bool:
         return False
     if _is_sensitive_file(candidate) or _is_sensitive_file(resolved):
         stats.skipped_sensitive = True
+        return False
+    if _check_workspace_rule(candidate) or _check_workspace_rule(resolved):
         return False
     return True
 
@@ -808,6 +830,9 @@ def read_file(path: str, offset: int = 0, limit: int = DEFAULT_READ_LINES) -> st
         return err
     if _is_sensitive_path(path, target):
         return "出于安全原因，不能读取敏感配置或密钥文件。"
+    rule_err = _check_workspace_rule(target)
+    if rule_err:
+        return rule_err
     if not target.exists():
         return f"文件不存在：{path}"
     if target.is_dir():
@@ -826,12 +851,15 @@ def _resolve_writable(path: str) -> tuple[Path | None, str]:
         return None, "出于安全原因，不能写入敏感配置或密钥文件。"
     if _is_hidden(target):
         return None, f"{path} 是运行时自己的数据库或临时文件，不能写入。"
+    rule_err = _check_workspace_rule(target, write=True)
+    if rule_err:
+        return None, rule_err
     if target.is_dir():
         return None, f"{path} 是目录，不是文件。"
     return target, ""
 
 
-def _resolve_source_file(path: str, action: str) -> tuple[Path | None, str]:
+def _resolve_source_file(path: str, action: str, *, write: bool = False) -> tuple[Path | None, str]:
     """解析复制或移动的源文件，拒绝敏感配置、运行时数据库与目录。"""
     target, err = _resolve_safe(path)
     if target is None:
@@ -840,6 +868,9 @@ def _resolve_source_file(path: str, action: str) -> tuple[Path | None, str]:
         return None, f"出于安全原因，不能{action}敏感配置或密钥文件。"
     if _is_hidden(target):
         return None, f"{path} 是运行时自己的数据库或临时文件，不能{action}。"
+    rule_err = _check_workspace_rule(target, write=write)
+    if rule_err:
+        return None, rule_err
     if not target.exists():
         return None, f"源文件不存在：{path}"
     if not target.is_file():
@@ -864,6 +895,9 @@ def file_info(path: str) -> str:
         return "出于安全原因，不能查看敏感配置或密钥文件信息。"
     if _is_hidden(target):
         return f"{path} 是运行时自己的数据库或临时文件，不能查看。"
+    rule_err = _check_workspace_rule(target)
+    if rule_err:
+        return rule_err
     if not target.exists():
         return f"路径不存在：{path}"
     st = target.stat()
@@ -970,6 +1004,9 @@ def read_json(path: str) -> str:
         return err
     if _is_sensitive_path(path, target):
         return "出于安全原因，不能读取敏感配置或密钥文件。"
+    rule_err = _check_workspace_rule(target)
+    if rule_err:
+        return rule_err
     if not target.exists():
         return f"文件不存在：{path}"
     if target.is_dir():
@@ -1017,6 +1054,9 @@ def read_csv(path: str, offset: int = 0, limit: int = MAX_CSV_ROWS) -> str:
         return err
     if _is_sensitive_path(path, target):
         return "出于安全原因，不能读取敏感配置或密钥文件。"
+    rule_err = _check_workspace_rule(target)
+    if rule_err:
+        return rule_err
     if not target.is_file():
         return f"CSV 文件不存在或不是普通文件：{path}"
     if target.suffix.lower() != ".csv":
@@ -1086,6 +1126,379 @@ def read_csv(path: str, offset: int = 0, limit: int = MAX_CSV_ROWS) -> str:
     return result
 
 
+MAX_OOXML_ENTRY_BYTES = 5 * 1024 * 1024
+
+
+def _read_ooxml_xml(archive: zipfile.ZipFile, member: str) -> ET.Element:
+    """安全读取 OOXML 压缩包内的 XML 节点，限制解压大小并拒绝实体声明。"""
+    info = archive.getinfo(member)
+    if info.file_size > MAX_OOXML_ENTRY_BYTES:
+        raise ValueError(f"文档内部成员 {member} 超过 {MAX_OOXML_ENTRY_BYTES} 字节上限。")
+    raw = archive.read(member)
+    if len(raw) > MAX_OOXML_ENTRY_BYTES:
+        raise ValueError(f"文档内部成员 {member} 超过 {MAX_OOXML_ENTRY_BYTES} 字节上限。")
+    head = raw[:4096].upper()
+    if b"<!DOCTYPE" in head or b"<!ENTITY" in head:
+        raise ValueError(f"出于安全原因，拒绝解析包含 DTD/实体声明的 {member}。")
+    return ET.fromstring(raw)
+
+
+def _col_ref_to_index(ref: str) -> int | None:
+    """将 Excel 单元格坐标（如 'AB12'）转为 0 基列索引。"""
+    letters = "".join(ch for ch in ref if ch.isalpha()).upper()
+    if not letters:
+        return None
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx - 1
+
+
+@tool(parse_docstring=True)
+def read_docx(path: str, offset: int = 0, limit: int = 50) -> str:
+    """读取工作区内 .docx Word 文档的纯文本段落（只读，按段落分页）。
+
+    Args:
+        path: 工作目录内的 .docx 文件路径。
+        offset: 起始段落索引（从 0 计数）。
+        limit: 本次最多读取的段落数（1～100，默认 50）。
+
+    Returns:
+        JSON 文本，包含 total_paragraphs、offset、paragraphs、has_more。
+    """
+    if offset < 0:
+        return "offset 不能为负数。"
+    if limit <= 0:
+        return "limit 必须大于 0。"
+    target, err = _resolve_source_file(path, "读取")
+    if target is None:
+        return err
+    if target.suffix.lower() != ".docx":
+        return f"{path} 不是 .docx 文件。"
+    if target.stat().st_size > MAX_COPY_BYTES:
+        return f"文档超过 {MAX_COPY_BYTES} 字节读取上限。"
+
+    w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    try:
+        with zipfile.ZipFile(target) as archive:
+            if "word/document.xml" not in archive.namelist():
+                return f"{path} 缺少 word/document.xml，不是有效的 .docx 文档。"
+            root = _read_ooxml_xml(archive, "word/document.xml")
+    except (zipfile.BadZipFile, ET.ParseError, KeyError, ValueError, OSError) as exc:
+        return f"无法解析 .docx 文档：{exc}"
+
+    paragraphs: list[str] = []
+    for para in root.iter(f"{w_ns}p"):
+        parts: list[str] = []
+        for elem in para.iter():
+            if elem.tag == f"{w_ns}t" and elem.text:
+                parts.append(elem.text)
+            elif elem.tag == f"{w_ns}tab":
+                parts.append("\t")
+            elif elem.tag == f"{w_ns}br":
+                parts.append("\n")
+        text = "".join(parts).strip()
+        if text:
+            paragraphs.append(text)
+
+    capped = min(limit, 100)
+    page = paragraphs[offset:offset + capped]
+    payload: dict[str, Any] = {
+        "total_paragraphs": len(paragraphs),
+        "offset": offset,
+        "paragraphs": page,
+        "has_more": offset + len(page) < len(paragraphs),
+        "output_truncated": False,
+    }
+    result = json.dumps(payload, ensure_ascii=False)
+    while len(result) > MAX_CSV_OUTPUT_CHARS and page:
+        page.pop()
+        payload["has_more"] = True
+        payload["output_truncated"] = True
+        result = json.dumps(payload, ensure_ascii=False)
+    if len(result) > MAX_CSV_OUTPUT_CHARS and page == []:
+        return "单段文本过长，超过单次输出上限。"
+    return result
+
+
+@tool(parse_docstring=True)
+def read_xlsx(path: str, sheet: str = "", offset: int = 0, limit: int = MAX_CSV_ROWS) -> str:
+    """读取工作区内 .xlsx Excel 工作簿的工作表与行数据（只读，按行分页，不执行公式）。
+
+    Args:
+        path: 工作目录内的 .xlsx 文件路径。
+        sheet: 工作表名称；留空时读取第一个工作表。
+        offset: 起始行索引（从 0 计数）。
+        limit: 本次最多读取的行数（1～20，默认 20）。
+
+    Returns:
+        JSON 文本，包含 sheet、sheets、total_rows、offset、rows、has_more。
+    """
+    if offset < 0:
+        return "offset 不能为负数。"
+    if limit <= 0:
+        return "limit 必须大于 0。"
+    target, err = _resolve_source_file(path, "读取")
+    if target is None:
+        return err
+    if target.suffix.lower() != ".xlsx":
+        return f"{path} 不是 .xlsx 文件。"
+    if target.stat().st_size > MAX_COPY_BYTES:
+        return f"工作簿超过 {MAX_COPY_BYTES} 字节读取上限。"
+
+    s_ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    r_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+    try:
+        with zipfile.ZipFile(target) as archive:
+            names = set(archive.namelist())
+            if "xl/workbook.xml" not in names:
+                return f"{path} 缺少 xl/workbook.xml，不是有效的 .xlsx 文件。"
+            wb_root = _read_ooxml_xml(archive, "xl/workbook.xml")
+            rels_map: dict[str, str] = {}
+            if "xl/_rels/workbook.xml.rels" in names:
+                rels_root = _read_ooxml_xml(archive, "xl/_rels/workbook.xml.rels")
+                for rel in rels_root:
+                    rid = rel.attrib.get("Id")
+                    tgt = rel.attrib.get("Target", "")
+                    if rid and tgt:
+                        norm = tgt.lstrip("/")
+                        rels_map[rid] = norm if norm.startswith("xl/") else f"xl/{norm}"
+
+            sheets: list[tuple[str, str]] = []
+            for idx, sh in enumerate(wb_root.iter(f"{s_ns}sheet"), start=1):
+                name = sh.attrib.get("name") or f"Sheet{idx}"
+                rid = sh.attrib.get(f"{r_ns}id", "")
+                member = rels_map.get(rid, f"xl/worksheets/sheet{idx}.xml")
+                sheets.append((name, member))
+            if not sheets:
+                return f"{path} 不包含任何工作表。"
+
+            sheet_names = [item[0] for item in sheets]
+            selected = sheets[0]
+            if sheet:
+                matched = [item for item in sheets if item[0] == sheet]
+                if not matched:
+                    return f"未找到工作表 {sheet}；可用工作表：{', '.join(sheet_names)}"
+                selected = matched[0]
+            active_name, sheet_member = selected
+            if sheet_member not in names:
+                return f"工作表文件 {sheet_member} 不存在。"
+
+            shared_strings: list[str] = []
+            if "xl/sharedStrings.xml" in names:
+                ss_root = _read_ooxml_xml(archive, "xl/sharedStrings.xml")
+                for si in ss_root.iter(f"{s_ns}si"):
+                    shared_strings.append("".join(t.text or "" for t in si.iter(f"{s_ns}t")))
+
+            ws_root = _read_ooxml_xml(archive, sheet_member)
+    except (zipfile.BadZipFile, ET.ParseError, KeyError, ValueError, OSError) as exc:
+        return f"无法解析 .xlsx 文件：{exc}"
+
+    all_rows: list[list[str]] = []
+    for row_el in ws_root.iter(f"{s_ns}row"):
+        cells: dict[int, str] = {}
+        fallback_col = 0
+        for cell in row_el.iter(f"{s_ns}c"):
+            col_idx = _col_ref_to_index(cell.attrib.get("r", ""))
+            if col_idx is None:
+                col_idx = fallback_col
+            fallback_col = col_idx + 1
+            if col_idx >= MAX_CSV_COLUMNS:
+                continue
+            ctype = cell.attrib.get("t", "")
+            val = ""
+            if ctype == "inlineStr":
+                val = "".join(t.text or "" for t in cell.iter(f"{s_ns}t"))
+            else:
+                v_el = cell.find(f"{s_ns}v")
+                raw_v = (v_el.text or "") if v_el is not None else ""
+                if ctype == "s" and raw_v.isdigit():
+                    s_idx = int(raw_v)
+                    val = shared_strings[s_idx] if 0 <= s_idx < len(shared_strings) else ""
+                elif ctype == "b":
+                    val = "TRUE" if raw_v == "1" else "FALSE"
+                else:
+                    val = raw_v
+            cells[col_idx] = val[:MAX_CSV_CELL_CHARS]
+        if cells:
+            width = min(max(cells) + 1, MAX_CSV_COLUMNS)
+            all_rows.append([cells.get(i, "") for i in range(width)])
+
+    capped = min(limit, MAX_CSV_ROWS)
+    page = all_rows[offset:offset + capped]
+    payload: dict[str, Any] = {
+        "sheet": active_name,
+        "sheets": sheet_names,
+        "total_rows": len(all_rows),
+        "offset": offset,
+        "rows": page,
+        "has_more": offset + len(page) < len(all_rows),
+        "output_truncated": False,
+    }
+    result = json.dumps(payload, ensure_ascii=False)
+    while len(result) > MAX_CSV_OUTPUT_CHARS and page:
+        page.pop()
+        payload["has_more"] = True
+        payload["output_truncated"] = True
+        result = json.dumps(payload, ensure_ascii=False)
+    return result
+
+
+def _decode_pdf_literal(raw: bytes) -> str:
+    """解码 PDF 文字括号里的转义字符与常见编码。"""
+    out = bytearray()
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if ch == 92 and i + 1 < len(raw):  # backslash
+            nxt = raw[i + 1]
+            escapes = {ord("n"): 10, ord("r"): 13, ord("t"): 9, ord("b"): 8, ord("f"): 12, 40: 40, 41: 41, 92: 92}
+            if nxt in escapes:
+                out.append(escapes[nxt])
+                i += 2
+                continue
+            if 48 <= nxt <= 55:
+                oct_digits = raw[i + 1:i + 4]
+                digits = bytes(b for b in oct_digits if 48 <= b <= 55)
+                out.append(int(digits, 8) & 0xFF)
+                i += 1 + len(digits)
+                continue
+        out.append(ch)
+        i += 1
+    data = bytes(out)
+    if data.startswith(b"\xfe\xff"):
+        return data[2:].decode("utf-16-be", errors="replace")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("latin-1", errors="replace")
+
+
+@tool(parse_docstring=True)
+def read_pdf(path: str, offset: int = 0, limit: int = 50) -> str:
+    """提取工作区内文本型 .pdf 文件的可读文本片段（只读，按片段分页；不支持扫描图片或加密 PDF）。
+
+    Args:
+        path: 工作目录内的 .pdf 文件路径。
+        offset: 起始文本片段索引（从 0 计数）。
+        limit: 本次最多返回的片段数（1～100，默认 50）。
+
+    Returns:
+        JSON 文本，包含 total_chunks、offset、chunks、has_more。
+    """
+    if offset < 0:
+        return "offset 不能为负数。"
+    if limit <= 0:
+        return "limit 必须大于 0。"
+    target, err = _resolve_source_file(path, "读取")
+    if target is None:
+        return err
+    if target.suffix.lower() != ".pdf":
+        return f"{path} 不是 .pdf 文件。"
+    if target.stat().st_size > MAX_COPY_BYTES:
+        return f"PDF 文件超过 {MAX_COPY_BYTES} 字节读取上限。"
+
+    raw = target.read_bytes()
+    if not raw.lstrip().startswith(b"%PDF-"):
+        return f"{path} 不是有效的 PDF 文件。"
+    if b"/Encrypt" in raw:
+        return f"{path} 已加密，当前不支持读取加密 PDF。"
+
+    streams: list[bytes] = []
+    for match in re.finditer(rb"stream\r?\n(.*?)\r?\n?endstream", raw, re.DOTALL):
+        chunk = match.group(1)
+        header = raw[max(0, match.start() - 256):match.start()]
+        if b"/FlateDecode" in header:
+            try:
+                decomp = zlib.decompressobj()
+                chunk = decomp.decompress(chunk, MAX_OOXML_ENTRY_BYTES + 1)
+                if len(chunk) > MAX_OOXML_ENTRY_BYTES:
+                    continue
+            except zlib.error:
+                continue
+        streams.append(chunk)
+    if not streams:
+        streams = [raw]
+
+    chunks: list[str] = []
+    for stream_bytes in streams:
+        for block in re.findall(rb"BT\b(.*?)\bET", stream_bytes, re.DOTALL) or [stream_bytes]:
+            parts: list[str] = []
+            for lit in re.findall(rb"\((?:\\.|[^\\()])*\)(?=\s*(?:Tj|'|\"|\s*\]\s*TJ))", block):
+                parts.append(_decode_pdf_literal(lit[1:-1]))
+            for arr in re.findall(rb"\[(.*?)\]\s*TJ", block, re.DOTALL):
+                for lit in re.findall(rb"\((?:\\.|[^\\()])*\)", arr):
+                    parts.append(_decode_pdf_literal(lit[1:-1]))
+            text = "".join(parts).strip()
+            if text:
+                chunks.append(text)
+
+    if not chunks:
+        return f"{path} 未提取到可读文本（可能是扫描图片 PDF 或使用不支持的字体/压缩编码）。"
+
+    capped = min(limit, 100)
+    page = chunks[offset:offset + capped]
+    payload: dict[str, Any] = {
+        "total_chunks": len(chunks),
+        "offset": offset,
+        "chunks": page,
+        "has_more": offset + len(page) < len(chunks),
+        "output_truncated": False,
+    }
+    result = json.dumps(payload, ensure_ascii=False)
+    while len(result) > MAX_CSV_OUTPUT_CHARS and page:
+        page.pop()
+        payload["has_more"] = True
+        payload["output_truncated"] = True
+        result = json.dumps(payload, ensure_ascii=False)
+    return result
+
+
+@tool(parse_docstring=True)
+def create_directory(path: str) -> str:
+    """在工作区内创建目录（支持多级父目录）。
+
+    Args:
+        path: 要创建的目录路径，相对于工作目录。
+
+    Returns:
+        已创建或已存在目录的相对路径，或失败说明。
+    """
+    if not path.strip():
+        return "目录路径不能为空。"
+    target, err = _resolve_safe(path)
+    if target is None:
+        return err
+    root = workspace_root()
+    if (
+        _is_sensitive_path(path, target)
+        or any(
+            part.lower() in SENSITIVE_DIR_NAMES
+            or part.lower() in {".env", ".envrc"}
+            or part.lower().startswith(".env.")
+            for part in target.relative_to(root).parts
+        )
+    ):
+        return "出于安全原因，不能创建敏感配置或密钥目录。"
+    if _is_hidden(target):
+        return f"{path} 是运行时保留名称，不能创建目录。"
+    rule_err = _check_workspace_rule(target, write=True)
+    if rule_err:
+        return rule_err
+
+    if target.is_dir():
+        rel = "." if target == root else str(target.relative_to(root))
+        return f"目录已存在：{rel}"
+    if target.exists() or target.is_symlink():
+        return f"目标路径已存在且不是目录：{path}"
+
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return f"创建目录失败：{exc}"
+    return f"已创建目录 {target.relative_to(root)}"
+
+
 @tool(parse_docstring=True)
 def copy_file(source: str, destination: str, overwrite: bool = False) -> str:
     """在工作区内复制单个普通文件。
@@ -1136,7 +1549,7 @@ def move_file(source: str, destination: str, overwrite: bool = False) -> str:
     Returns:
         移动结果的相对路径，或失败说明。
     """
-    src, err = _resolve_source_file(source, "移动")
+    src, err = _resolve_source_file(source, "移动", write=True)
     if src is None:
         return err
     dst, err = _resolve_writable(destination)
@@ -1175,6 +1588,178 @@ def delete_file(path: str) -> str:
     return f"已删除 {rel}"
 
 
+def _resolve_dir_target(path: str, action: str, *, write: bool = False) -> tuple[Path | None, str]:
+    """校验整目录操作的目标目录：必须在工作区内、非根目录、非敏感/保留目录。"""
+    if not path.strip():
+        return None, "目录路径不能为空。"
+    target, err = _resolve_safe(path)
+    if target is None:
+        return None, err
+    root = workspace_root()
+    if target == root:
+        return None, f"不能对工作区根目录执行{action}。"
+    if (
+        _is_sensitive_path(path, target)
+        or any(
+            part.lower() in SENSITIVE_DIR_NAMES
+            or part.lower() in {".env", ".envrc"}
+            or part.lower().startswith(".env.")
+            for part in target.relative_to(root).parts
+        )
+    ):
+        return None, f"出于安全原因，不能{action}敏感配置或密钥目录。"
+    if _is_hidden(target):
+        return None, f"{path} 是运行时保留名称，不能{action}。"
+    rule_err = _check_workspace_rule(target, write=write)
+    if rule_err:
+        return None, rule_err
+    return target, ""
+
+
+def _scan_dir_safety(directory: Path, action: str, *, write: bool) -> tuple[int, int, str]:
+    """递归检查目录内所有子项是否安全（无软链接、敏感文件、隐藏保留文件或规则拦截）。"""
+    root = workspace_root()
+    file_count = 0
+    total_bytes = 0
+    for current, dirnames, filenames in os.walk(directory, topdown=True, followlinks=False):
+        cur = Path(current)
+        for name in [*dirnames, *filenames]:
+            entry = cur / name
+            if entry.is_symlink():
+                return 0, 0, f"出于安全原因，目录包含软链接 {entry.relative_to(root)}，不能{action}。"
+            if name.lower() in SENSITIVE_DIR_NAMES or _is_sensitive_file(entry) or _is_hidden(entry):
+                return 0, 0, f"出于安全原因，目录包含敏感或保留项 {entry.relative_to(root)}，不能{action}。"
+            rule_err = _check_workspace_rule(entry, write=write)
+            if rule_err:
+                return 0, 0, rule_err
+            if entry.is_file():
+                file_count += 1
+                total_bytes += entry.stat().st_size
+    return file_count, total_bytes, ""
+
+
+@tool(parse_docstring=True)
+def copy_directory(source: str, destination: str, overwrite: bool = False) -> str:
+    """在工作区内复制整个目录。
+
+    Args:
+        source: 源目录路径，相对于工作目录。
+        destination: 目标目录路径，相对于工作目录。
+        overwrite: 目标目录已存在时是否允许合并覆盖，默认 False。
+
+    Returns:
+        复制结果的相对路径及文件数量，或失败说明。
+    """
+    src, err = _resolve_dir_target(source, "复制", write=False)
+    if src is None:
+        return err
+    if not src.exists():
+        return f"源目录不存在：{source}"
+    if src.is_symlink() or not src.is_dir():
+        return f"{source} 不是目录，请改用 copy_file。"
+    dst, err = _resolve_dir_target(destination, "复制目标", write=True)
+    if dst is None:
+        return err
+    if src == dst or dst.is_relative_to(src):
+        return "目标目录不能与源目录相同或位于源目录内部。"
+    if dst.exists():
+        if dst.is_symlink() or not dst.is_dir():
+            return f"目标路径已存在且不是目录：{destination}"
+        if not overwrite:
+            return f"目标目录已存在：{destination}。如需覆盖请显式设置 overwrite=True。"
+        _, _, dst_err = _scan_dir_safety(dst, "覆盖", write=True)
+        if dst_err:
+            return dst_err
+
+    file_count, total_bytes, scan_err = _scan_dir_safety(src, "复制", write=False)
+    if scan_err:
+        return scan_err
+    if file_count > MAX_DIR_COPY_FILES or total_bytes > MAX_DIR_COPY_BYTES:
+        return (
+            f"目录过大（{file_count} 个文件，{total_bytes} 字节），"
+            f"超过单次整目录复制上限（{MAX_DIR_COPY_FILES} 文件 / {MAX_DIR_COPY_BYTES} 字节）。"
+        )
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(src, dst, symlinks=False, dirs_exist_ok=overwrite)
+    root = workspace_root()
+    return f"已复制目录 {src.relative_to(root)} 到 {dst.relative_to(root)}（{file_count} 个文件，{total_bytes} 字节）"
+
+
+@tool(parse_docstring=True)
+def move_directory(source: str, destination: str, overwrite: bool = False) -> str:
+    """在工作区内移动或重命名整个目录。
+
+    Args:
+        source: 源目录路径，相对于工作目录。
+        destination: 目标目录路径，相对于工作目录。
+        overwrite: 目标目录已存在时是否允许替换，默认 False。
+
+    Returns:
+        移动结果的相对路径，或失败说明。
+    """
+    src, err = _resolve_dir_target(source, "移动", write=True)
+    if src is None:
+        return err
+    if not src.exists():
+        return f"源目录不存在：{source}"
+    if src.is_symlink() or not src.is_dir():
+        return f"{source} 不是目录，请改用 move_file。"
+    dst, err = _resolve_dir_target(destination, "移动目标", write=True)
+    if dst is None:
+        return err
+    if src == dst or dst.is_relative_to(src):
+        return "目标目录不能与源目录相同或位于源目录内部。"
+    _, _, scan_err = _scan_dir_safety(src, "移动", write=True)
+    if scan_err:
+        return scan_err
+    if dst.exists():
+        if dst.is_symlink() or not dst.is_dir():
+            return f"目标路径已存在且不是目录：{destination}"
+        if not overwrite:
+            return f"目标目录已存在：{destination}。如需覆盖请显式设置 overwrite=True。"
+        _, _, dst_err = _scan_dir_safety(dst, "覆盖", write=True)
+        if dst_err:
+            return dst_err
+        shutil.rmtree(dst)
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(src, dst)
+    root = workspace_root()
+    return f"已移动目录 {src.relative_to(root)} 到 {dst.relative_to(root)}"
+
+
+@tool(parse_docstring=True)
+def delete_directory(path: str, recursive: bool = False) -> str:
+    """删除工作区内的目录（默认仅删除空目录，非空目录需显式 recursive=True）。
+
+    Args:
+        path: 要删除的目录路径，相对于工作目录。
+        recursive: 目录非空时是否递归删除全部内容，默认 False。
+
+    Returns:
+        已删除目录的相对路径，或失败说明。
+    """
+    target, err = _resolve_dir_target(path, "删除", write=True)
+    if target is None:
+        return err
+    if not target.exists():
+        return f"目录不存在：{path}"
+    if target.is_symlink() or not target.is_dir():
+        return f"{path} 不是目录，不能使用 delete_directory。"
+    has_entries = any(target.iterdir())
+    if has_entries and not recursive:
+        return f"目录非空：{path}。如需递归删除请显式设置 recursive=True。"
+    if has_entries:
+        _, _, scan_err = _scan_dir_safety(target, "删除", write=True)
+        if scan_err:
+            return scan_err
+        shutil.rmtree(target)
+    else:
+        target.rmdir()
+    return f"已删除目录 {target.relative_to(workspace_root())}"
+
+
 # ============================================================
 # 4. 工具清单
 # ============================================================
@@ -1195,10 +1780,17 @@ FILE_TOOLS = [
     read_file,
     read_json,
     read_csv,
+    read_docx,
+    read_xlsx,
+    read_pdf,
     write_file,
     append_file,
     save_json,
+    create_directory,
     copy_file,
     move_file,
     delete_file,
+    copy_directory,
+    move_directory,
+    delete_directory,
 ]

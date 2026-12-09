@@ -9,14 +9,22 @@ from dataclasses import dataclass
 from secrets import compare_digest
 from urllib.parse import unquote
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 from starlette.middleware.cors import CORSMiddleware
 
 from agent.config import DATA_DIR, MODEL, RUNTIME
 from agent.redaction import install_log_redaction
-from agent.workspace import workspace_scope
+from agent.workspace import (
+    current_workspace,
+    current_workspace_rules,
+    normalize_workspace_rules,
+    save_workspace_rules,
+    workspace_scope,
+)
 
+from .routes_capabilities import router as capabilities_router
 from .routes_history import (
     _serialize_checkpoint_message_list,
     router as history_router,
@@ -149,6 +157,44 @@ def health(request: Request) -> dict:
     return {"status": "ok", "scheduler": RUNTIME.scheduler_enabled}
 
 
+class WorkspaceRulesRequest(BaseModel):
+    """当前工作区的细粒度目录规则与项目说明请求体。"""
+
+    blocked_paths: list[str] = Field(default_factory=list)
+    read_only_paths: list[str] = Field(default_factory=list)
+    instructions: str = ""
+
+
+def _serialize_workspace_rules(rules) -> dict:
+    return {
+        "blocked_paths": list(rules.blocked_paths),
+        "read_only_paths": list(rules.read_only_paths),
+        "instructions": rules.instructions,
+    }
+
+
+@app.get("/workspaces/rules")
+def get_workspace_rules() -> dict:
+    """读取当前工作区的目录边界与项目规则。"""
+    return _serialize_workspace_rules(current_workspace_rules())
+
+
+@app.put("/workspaces/rules")
+def update_workspace_rules(payload: WorkspaceRulesRequest) -> dict:
+    """保存当前工作区的目录边界与项目规则。"""
+    workspace = current_workspace(DATA_DIR.resolve())
+    try:
+        normalized = normalize_workspace_rules(
+            blocked_paths=payload.blocked_paths,
+            read_only_paths=payload.read_only_paths,
+            instructions=payload.instructions,
+        )
+        saved = save_workspace_rules(workspace, normalized)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _serialize_workspace_rules(saved)
+
+
 @app.post("/model/check")
 async def check_active_model() -> dict[str, str]:
     """对当前运行中的模型做一次连接和工具调用探测；错误不含原始供应商响应。"""
@@ -158,6 +204,7 @@ async def check_active_model() -> dict[str, str]:
 app.include_router(tasks_router)
 app.include_router(memories_router)
 app.include_router(history_router)
+app.include_router(capabilities_router)
 app.include_router(ws_router)
 
 __all__ = [

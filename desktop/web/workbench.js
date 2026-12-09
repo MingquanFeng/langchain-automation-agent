@@ -30,6 +30,45 @@ const memoryType = $("#memoryType");
 const memoryExpirationPolicy = $("#memoryExpirationPolicy");
 const memoryContent = $("#memoryContent");
 const openMemorySettingsButton = $("#openMemorySettingsButton");
+const openWorkspaceRulesButton = $("#openWorkspaceRulesButton");
+const workspaceRulesDialog = $("#workspaceRulesDialog");
+const closeWorkspaceRulesDialogButton = $("#closeWorkspaceRulesDialog");
+const workspaceRulesPath = $("#workspaceRulesPath");
+const workspaceRulesStatus = $("#workspaceRulesStatus");
+const workspaceRulesForm = $("#workspaceRulesForm");
+const workspaceBlockedPaths = $("#workspaceBlockedPaths");
+const workspaceReadOnlyPaths = $("#workspaceReadOnlyPaths");
+const workspaceInstructions = $("#workspaceInstructions");
+const openSkillsSettingsButton = $("#openSkillsSettingsButton");
+const skillsDialog = $("#skillsDialog");
+const closeSkillsDialogButton = $("#closeSkillsDialog");
+const skillsStatus = $("#skillsStatus");
+const newSkillButton = $("#newSkillButton");
+const skillForm = $("#skillForm");
+const skillSourceInput = $("#skillSourceInput");
+const skillIdInput = $("#skillIdInput");
+const skillContentInput = $("#skillContentInput");
+const skillEnabledInput = $("#skillEnabledInput");
+const cancelSkillFormButton = $("#cancelSkillFormButton");
+const skillsList = $("#skillsList");
+const openMcpSettingsButton = $("#openMcpSettingsButton");
+const mcpDialog = $("#mcpDialog");
+const closeMcpDialogButton = $("#closeMcpDialog");
+const mcpStatus = $("#mcpStatus");
+const newMcpButton = $("#newMcpButton");
+const mcpForm = $("#mcpForm");
+const mcpNameInput = $("#mcpNameInput");
+const mcpTransportInput = $("#mcpTransportInput");
+const mcpHttpFields = $("#mcpHttpFields");
+const mcpUrlInput = $("#mcpUrlInput");
+const mcpHeadersInput = $("#mcpHeadersInput");
+const mcpStdioFields = $("#mcpStdioFields");
+const mcpCommandInput = $("#mcpCommandInput");
+const mcpArgsInput = $("#mcpArgsInput");
+const mcpEnvInput = $("#mcpEnvInput");
+const mcpEnabledInput = $("#mcpEnabledInput");
+const cancelMcpFormButton = $("#cancelMcpFormButton");
+const mcpList = $("#mcpList");
 const openHistorySettingsButton = $("#openHistorySettingsButton");
 const closeMemoryDialogButton = $("#closeMemoryDialog");
 const newMemoryButton = $("#newMemoryButton");
@@ -298,6 +337,7 @@ const toolDescriptions = {
   write_file: "将创建或覆盖数据目录中的文件。",
   append_file: "将内容追加到数据目录中的文件。",
   save_json: "将创建或覆盖数据目录中的 JSON 文件。",
+  create_directory: "将在工作目录中创建目录。",
   edit_file: "将按差异预览修改现有文本；批准后会先保存可恢复备份。",
   edit_files: "将一次预览并审批多个文件的完整差异；写入前保存整组恢复记录。",
   restore_file_backup: "将按反向差异恢复文件；恢复前的当前状态也会保存为备份。",
@@ -1634,6 +1674,17 @@ function renderNextApproval() {
   $("#approvalSummary").textContent = diff ? "查看变更差异" : "查看完整参数";
   $("#approvalArgs").textContent = diff || JSON.stringify(args, null, 2);
   $("#approvalArgs").classList.toggle("approval-diff", Boolean(diff));
+  const sessionButton = $("#approvalSessionButton");
+  if (sessionButton) sessionButton.hidden = !event.allow_session;
+  const editToggle = $("#approvalEditToggle");
+  const editWrap = $("#approvalEditWrap");
+  const editInput = $("#approvalEditArgs");
+  if (editToggle && editWrap && editInput) {
+    editToggle.hidden = !event.editable_args;
+    editWrap.hidden = true;
+    editToggle.textContent = "修改参数";
+    editInput.value = event.editable_args ? JSON.stringify(args, null, 2) : "";
+  }
   approvalPanel.hidden = false;
   $("#approvalAnnouncement").textContent = `等待审批：${event.name}。${groupPaths || args.path || ""}`;
   if (hadFocus) $("#approvalTitle").focus({ preventScroll: true });
@@ -1650,16 +1701,49 @@ approvalPanel.addEventListener("click", (click) => {
   const event = pendingApprovals.get(approvalPanel.dataset.callId);
   // 双击的第二下仍属于刚做完的决定，不能顺手批准接替它的新调用。
   if (!button || !event || click.detail > 1 || activeRunId !== event.run_id) return;
+  if (button.value === "toggle-edit") {
+    const editWrap = $("#approvalEditWrap");
+    if (editWrap) {
+      editWrap.hidden = !editWrap.hidden;
+      button.textContent = editWrap.hidden ? "修改参数" : "收起修改";
+      if (!editWrap.hidden) $("#approvalEditArgs")?.focus();
+    }
+    return;
+  }
   if (socket?.readyState !== WebSocket.OPEN) {
     closePendingApprovals();
     addNotice("连接已关闭，本次审批无法提交。", true);
     return;
   }
+  const approved = button.value === "allow" || button.value === "session";
+  let scope = button.value === "session" ? "session" : "once";
+  let modifiedArgs;
+  const editWrap = $("#approvalEditWrap");
+  const editInput = $("#approvalEditArgs");
+  if (approved && event.editable_args && editWrap && !editWrap.hidden && editInput) {
+    try {
+      const parsed = JSON.parse(editInput.value);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        addNotice("修改后的参数必须是 JSON 对象。", true);
+        return;
+      }
+      modifiedArgs = parsed;
+      scope = "once";
+    } catch {
+      addNotice("修改后的参数不是合法 JSON，请检查后再提交。", true);
+      return;
+    }
+  }
   try {
     socket.send(JSON.stringify({
       type: "approval.respond", run_id: event.run_id, call_id: event.call_id,
-      approved: button.value === "allow",
+      approved, scope, ...(modifiedArgs ? { modified_args: modifiedArgs } : {}),
     }));
+    if (approved && modifiedArgs) {
+      addNotice(`已按修改后的参数批准 ${event.name}。`);
+    } else if (approved && scope === "session") {
+      addNotice(`已在本会话允许同类工具 ${event.name}（切换工作区或断线后失效）。`);
+    }
   } catch {
     addNotice("审批决定未能送达，请检查连接状态。", true);
   }
@@ -1690,7 +1774,14 @@ function startRepair(source) {
   });
 }
 
+const seenEventSequenceByRun = new Map();
+
 function showEvent(event) {
+  if (event && event.run_id && typeof event.sequence === "number") {
+    const prevSeq = seenEventSequenceByRun.get(event.run_id) ?? 0;
+    if (event.sequence <= prevSeq) return;
+    seenEventSequenceByRun.set(event.run_id, event.sequence);
+  }
   if (event.type === "run.start") {
     activeRunId = event.run_id;
     threadId = event.thread_id || threadId;
@@ -2129,6 +2220,350 @@ openMemorySettingsButton.addEventListener("click", () => {
   resetMemoryForm();
   memoryDialog.showModal();
   void loadMemories();
+});
+async function loadWorkspaceRules() {
+  workspaceRulesStatus.textContent = "加载中…";
+  workspaceRulesPath.textContent = currentWorkingDirectory ? `当前工作目录：${currentWorkingDirectory}` : "当前工作目录";
+  try {
+    const response = await serviceFetch("/workspaces/rules");
+    if (!response.ok) throw new Error((await response.json()).detail || "加载工作区规则失败");
+    const data = await response.json();
+    workspaceBlockedPaths.value = (data.blocked_paths || []).join("\n");
+    workspaceReadOnlyPaths.value = (data.read_only_paths || []).join("\n");
+    workspaceInstructions.value = data.instructions || "";
+    workspaceRulesStatus.textContent = "已加载";
+  } catch (err) {
+    workspaceRulesStatus.textContent = err instanceof Error ? err.message : "加载工作区规则失败";
+  }
+}
+openWorkspaceRulesButton.addEventListener("click", () => {
+  settingsDialog.close();
+  workspaceRulesDialog.showModal();
+  void loadWorkspaceRules();
+});
+closeWorkspaceRulesDialogButton.addEventListener("click", () => workspaceRulesDialog.close());
+workspaceRulesForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const splitLines = (text) => text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  workspaceRulesStatus.textContent = "保存中…";
+  try {
+    const response = await serviceFetch("/workspaces/rules", {
+      method: "PUT",
+      body: {
+        blocked_paths: splitLines(workspaceBlockedPaths.value),
+        read_only_paths: splitLines(workspaceReadOnlyPaths.value),
+        instructions: workspaceInstructions.value.trim(),
+      },
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || "保存失败");
+    workspaceBlockedPaths.value = (data.blocked_paths || []).join("\n");
+    workspaceReadOnlyPaths.value = (data.read_only_paths || []).join("\n");
+    workspaceInstructions.value = data.instructions || "";
+    workspaceRulesStatus.textContent = "已保存";
+  } catch (err) {
+    workspaceRulesStatus.textContent = err instanceof Error ? err.message : "保存失败";
+  }
+});
+
+function parseKvLines(text) {
+  const result = {};
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) throw new Error(`格式应为 Key=Value：${line}`);
+    result[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+  }
+  return result;
+}
+
+function renderSkillsList(items) {
+  skillsList.innerHTML = "";
+  if (!items.length) {
+    skillsList.innerHTML = '<div class="memory-empty">当前没有已发现的 Skill。</div>';
+    return;
+  }
+  const sourceLabels = { builtin: "内置", user: "用户", workspace: "工作区" };
+  for (const item of items) {
+    const card = document.createElement("article");
+    card.className = "memory-item";
+    const head = document.createElement("div");
+    head.className = "memory-item-head";
+    const badge = document.createElement("span");
+    badge.className = "memory-badge";
+    badge.textContent = `${sourceLabels[item.source] || item.source} · ${item.enabled ? "已启用" : "已停用"}`;
+    const metaId = document.createElement("span");
+    metaId.className = "memory-item-time";
+    metaId.textContent = item.id;
+    head.append(badge, metaId);
+
+    const body = document.createElement("p");
+    body.className = "memory-item-content";
+    body.textContent = `${item.name}：${item.description}`;
+
+    const meta = document.createElement("div");
+    meta.className = "memory-item-meta";
+    meta.textContent = item.valid
+      ? `路径：${item.path}${item.triggers && item.triggers.length ? ` · 触发词：${item.triggers.join("、")}` : ""}`
+      : `校验失败：${item.error || "无效 SKILL.md"}`;
+
+    const actions = document.createElement("div");
+    actions.className = "memory-item-actions";
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "memory-action";
+    toggleBtn.textContent = item.enabled ? "停用" : "启用";
+    toggleBtn.disabled = !item.valid && !item.enabled;
+    toggleBtn.addEventListener("click", async () => {
+      skillsStatus.textContent = "更新中…";
+      try {
+        const resp = await serviceFetch(`/skills/${encodeURIComponent(item.source)}/${encodeURIComponent(item.id)}`, {
+          method: "PUT",
+          body: { enabled: !item.enabled },
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || "更新 Skill 失败");
+        await loadSkills();
+      } catch (err) {
+        skillsStatus.textContent = err instanceof Error ? err.message : "更新 Skill 失败";
+      }
+    });
+    actions.append(toggleBtn);
+
+    if (item.source !== "builtin") {
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "memory-action danger";
+      delBtn.textContent = "删除";
+      delBtn.addEventListener("click", async () => {
+        skillsStatus.textContent = "删除中…";
+        try {
+          const resp = await serviceFetch(`/skills/${encodeURIComponent(item.source)}/${encodeURIComponent(item.id)}`, {
+            method: "DELETE",
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.detail || "删除 Skill 失败");
+          await loadSkills();
+        } catch (err) {
+          skillsStatus.textContent = err instanceof Error ? err.message : "删除 Skill 失败";
+        }
+      });
+      actions.append(delBtn);
+    }
+
+    card.append(head, body, meta, actions);
+    skillsList.append(card);
+  }
+}
+
+async function loadSkills() {
+  skillsStatus.textContent = "加载中…";
+  try {
+    const resp = await serviceFetch("/skills");
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "加载 Skills 失败");
+    renderSkillsList(Array.isArray(data) ? data : []);
+    skillsStatus.textContent = `共 ${Array.isArray(data) ? data.length : 0} 项`;
+  } catch (err) {
+    skillsStatus.textContent = err instanceof Error ? err.message : "加载 Skills 失败";
+  }
+}
+
+openSkillsSettingsButton.addEventListener("click", () => {
+  settingsDialog.close();
+  skillForm.hidden = true;
+  skillsDialog.showModal();
+  void loadSkills();
+});
+closeSkillsDialogButton.addEventListener("click", () => skillsDialog.close());
+newSkillButton.addEventListener("click", () => {
+  skillForm.reset();
+  skillForm.hidden = false;
+  skillIdInput.focus();
+});
+cancelSkillFormButton.addEventListener("click", () => { skillForm.hidden = true; });
+skillForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  skillsStatus.textContent = "保存中…";
+  try {
+    const resp = await serviceFetch("/skills", {
+      method: "POST",
+      body: {
+        source: skillSourceInput.value,
+        id: skillIdInput.value.trim(),
+        content: skillContentInput.value,
+        enabled: skillEnabledInput.checked,
+      },
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "保存 Skill 失败");
+    skillForm.hidden = true;
+    await loadSkills();
+  } catch (err) {
+    skillsStatus.textContent = err instanceof Error ? err.message : "保存 Skill 失败";
+  }
+});
+
+function syncMcpTransportFields() {
+  const isStdio = mcpTransportInput.value === "stdio";
+  mcpHttpFields.hidden = isStdio;
+  mcpStdioFields.hidden = !isStdio;
+}
+mcpTransportInput.addEventListener("change", syncMcpTransportFields);
+
+function renderMcpList(items) {
+  mcpList.innerHTML = "";
+  if (!items.length) {
+    mcpList.innerHTML = '<div class="memory-empty">暂无已配置的 MCP 服务。</div>';
+    return;
+  }
+  for (const item of items) {
+    const card = document.createElement("article");
+    card.className = "memory-item";
+    const head = document.createElement("div");
+    head.className = "memory-item-head";
+    const badge = document.createElement("span");
+    badge.className = "memory-badge";
+    const origin = item.source === "builtin" ? "内置" : "受控配置";
+    badge.textContent = `${origin} · ${item.transport} · ${item.enabled ? "已启用" : "已停用"}`;
+    const title = document.createElement("span");
+    title.className = "memory-item-time";
+    title.textContent = item.name;
+    head.append(badge, title);
+
+    const body = document.createElement("p");
+    body.className = "memory-item-content";
+    body.textContent = item.transport === "streamable_http"
+      ? `URL：${item.url}`
+      : `命令：${item.command} ${(item.args || []).join(" ")}`.trim();
+
+    const meta = document.createElement("div");
+    meta.className = "memory-item-meta";
+    const tools = (item.cached_tools || []).map((t) => t.name).join("、");
+    const probeText = item.last_probe_status === "ok"
+      ? `探测成功（工具：${tools || "无"}）`
+      : item.last_probe_status === "error"
+        ? `探测失败：${item.last_probe_error || "连接异常"}`
+        : "尚未探测工具清单";
+    meta.textContent = probeText;
+
+    const actions = document.createElement("div");
+    actions.className = "memory-item-actions";
+    if (item.source !== "builtin") {
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "memory-action";
+      toggleBtn.textContent = item.enabled ? "停用" : "启用";
+      toggleBtn.addEventListener("click", async () => {
+        mcpStatus.textContent = "更新中…";
+        try {
+          const resp = await serviceFetch(`/mcp/servers/${encodeURIComponent(item.name)}`, {
+            method: "PUT",
+            body: { enabled: !item.enabled },
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.detail || "更新 MCP 失败");
+          await loadMcpServers();
+        } catch (err) {
+          mcpStatus.textContent = err instanceof Error ? err.message : "更新 MCP 失败";
+        }
+      });
+
+      const probeBtn = document.createElement("button");
+      probeBtn.type = "button";
+      probeBtn.className = "memory-action";
+      probeBtn.textContent = "探测工具";
+      probeBtn.addEventListener("click", async () => {
+        mcpStatus.textContent = `正在探测 ${item.name}…`;
+        try {
+          const resp = await serviceFetch(`/mcp/servers/${encodeURIComponent(item.name)}/probe`, {
+            method: "POST",
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.detail || "探测失败");
+          await loadMcpServers();
+        } catch (err) {
+          mcpStatus.textContent = err instanceof Error ? err.message : "探测失败";
+        }
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "memory-action danger";
+      delBtn.textContent = "删除";
+      delBtn.addEventListener("click", async () => {
+        mcpStatus.textContent = "删除中…";
+        try {
+          const resp = await serviceFetch(`/mcp/servers/${encodeURIComponent(item.name)}`, {
+            method: "DELETE",
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.detail || "删除 MCP 失败");
+          await loadMcpServers();
+        } catch (err) {
+          mcpStatus.textContent = err instanceof Error ? err.message : "删除 MCP 失败";
+        }
+      });
+      actions.append(toggleBtn, probeBtn, delBtn);
+    }
+
+    card.append(head, body, meta, actions);
+    mcpList.append(card);
+  }
+}
+
+async function loadMcpServers() {
+  mcpStatus.textContent = "加载中…";
+  try {
+    const resp = await serviceFetch("/mcp/servers");
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "加载 MCP 服务失败");
+    renderMcpList(Array.isArray(data) ? data : []);
+    mcpStatus.textContent = `共 ${Array.isArray(data) ? data.length : 0} 项`;
+  } catch (err) {
+    mcpStatus.textContent = err instanceof Error ? err.message : "加载 MCP 服务失败";
+  }
+}
+
+openMcpSettingsButton.addEventListener("click", () => {
+  settingsDialog.close();
+  mcpForm.hidden = true;
+  syncMcpTransportFields();
+  mcpDialog.showModal();
+  void loadMcpServers();
+});
+closeMcpDialogButton.addEventListener("click", () => mcpDialog.close());
+newMcpButton.addEventListener("click", () => {
+  mcpForm.reset();
+  syncMcpTransportFields();
+  mcpForm.hidden = false;
+  mcpNameInput.focus();
+});
+cancelMcpFormButton.addEventListener("click", () => { mcpForm.hidden = true; });
+mcpForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  mcpStatus.textContent = "保存中…";
+  try {
+    const transport = mcpTransportInput.value;
+    const body = {
+      name: mcpNameInput.value.trim(),
+      transport,
+      enabled: mcpEnabledInput.checked,
+      url: transport === "streamable_http" ? mcpUrlInput.value.trim() : "",
+      headers: transport === "streamable_http" ? parseKvLines(mcpHeadersInput.value) : {},
+      command: transport === "stdio" ? mcpCommandInput.value.trim() : "",
+      args: transport === "stdio" ? mcpArgsInput.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [],
+      env: transport === "stdio" ? parseKvLines(mcpEnvInput.value) : {},
+    };
+    const resp = await serviceFetch("/mcp/servers", { method: "POST", body });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "保存 MCP 服务失败");
+    mcpForm.hidden = true;
+    await loadMcpServers();
+  } catch (err) {
+    mcpStatus.textContent = err instanceof Error ? err.message : "保存 MCP 服务失败";
+  }
 });
 openHistorySettingsButton.addEventListener("click", () => {
   settingsDialog.close();

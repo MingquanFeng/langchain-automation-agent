@@ -22,8 +22,10 @@ cron 是 LangGraph Platform（云端）才有的能力。
 from __future__ import annotations
 
 # logging：标准库的日志模块。
+from collections import deque
 import logging
 
+from apscheduler.events import EVENT_JOB_MISSED
 # BackgroundScheduler：APScheduler 的后台调度器。
 # 线程池在后台跑任务，不阻塞主线程（HTTP 服务还能正常响应）。
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -48,6 +50,23 @@ logger = logging.getLogger(__name__)
 # 进程内唯一的调度器实例。
 # None 表示当前没有启动。
 _scheduler: BackgroundScheduler | None = None
+_MISSED_JOBS: deque[dict[str, str]] = deque(maxlen=50)
+
+
+def _on_scheduler_event(event) -> None:
+    """记录错过的定时触发，不自动补跑。"""
+    if event.code == EVENT_JOB_MISSED:
+        record = {
+            "id": str(getattr(event, "job_id", "")),
+            "scheduled_run_time": str(getattr(event, "scheduled_run_time", "")),
+        }
+        _MISSED_JOBS.append(record)
+        logger.warning("定时任务错过触发（已跳过，不自动补跑）：%s @ %s", record["id"], record["scheduled_run_time"])
+
+
+def list_missed_jobs() -> list[dict[str, str]]:
+    """返回最近记录的错过定时触发列表（只读）。"""
+    return list(_MISSED_JOBS)
 
 
 # ============================================================
@@ -167,6 +186,7 @@ def start_scheduler(tasks: list[ScheduledTask] | None = None) -> BackgroundSched
 
     # 首次创建才启动；更新已运行调度器时保留原有 executor 和在途任务。
     if created:
+        scheduler.add_listener(_on_scheduler_event, EVENT_JOB_MISSED)
         scheduler.start()
 
     # 保存实例，供 stop_scheduler() 和 list_jobs() 使用。

@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import json
 import hashlib
+import math
 
 # sqlite3：保存任务注册表与 Agent 执行记录。
 import sqlite3
@@ -40,13 +41,64 @@ from pathlib import Path
 from typing import Iterator
 
 # RUNTIME：运行配置提供 Checkpointer 路径；运行数据数据库放在同目录。
-from agent.config import RUNTIME
+from agent.config import RUNTIME, _env
 from runtime.redaction import redact_sensitive_text
 
 
 # ============================================================
 # 1. RuntimeStore：运行时数据访问层
 # ============================================================
+
+def _load_model_pricing() -> dict[str, tuple[float, float]]:
+    """读取 MODEL_PRICING_JSON；仅接受非负有限数字的价格表，不推测未配置价格。"""
+    raw = _env("MODEL_PRICING_JSON")
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    pricing: dict[str, tuple[float, float]] = {}
+    for key, value in parsed.items():
+        if not isinstance(key, str) or not isinstance(value, dict):
+            continue
+        in_price = value.get("input_per_1m")
+        out_price = value.get("output_per_1m")
+        if (
+            isinstance(in_price, (int, float)) and not isinstance(in_price, bool)
+            and isinstance(out_price, (int, float)) and not isinstance(out_price, bool)
+            and math.isfinite(in_price) and math.isfinite(out_price)
+            and in_price >= 0 and out_price >= 0
+        ):
+            pricing[key.strip().lower()] = (float(in_price), float(out_price))
+    return pricing
+
+
+def estimate_run_cost(
+    *,
+    provider: str | None,
+    model: str | None,
+    input_tokens: int | None,
+    output_tokens: int | None,
+) -> float | None:
+    """当用量与模型单价均已知时按百万 token 单价估算费用，否则返回 None。"""
+    if input_tokens is None or output_tokens is None or not model:
+        return None
+    pricing = _load_model_pricing()
+    if not pricing:
+        return None
+    candidates = []
+    if provider:
+        candidates.append(f"{provider.strip()}/{model.strip()}".lower())
+    candidates.append(model.strip().lower())
+    for key in candidates:
+        if key in pricing:
+            in_price, out_price = pricing[key]
+            return round((input_tokens * in_price + output_tokens * out_price) / 1_000_000, 6)
+    return None
+
 
 class ThreadWorkspaceConflict(ValueError):
     """会话已经归属于另一个工作目录。"""
@@ -303,6 +355,18 @@ class RuntimeStore:
                     "CREATE INDEX IF NOT EXISTS idx_run_call_records_run_id "
                     "ON run_call_records(run_id, id)"
                 )
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS run_events (
+                        run_id TEXT NOT NULL,
+                        sequence INTEGER NOT NULL,
+                        event_type TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        created_at REAL NOT NULL,
+                        PRIMARY KEY (run_id, sequence)
+                    )
+                    """
+                )
                 # 审批只保存决定和最小执行状态，不落完整参数或文件正文。
                 # 旧库增量建表；历史审批不回填为猜测的允许或拒绝。
                 connection.execute(
@@ -543,6 +607,41 @@ class RuntimeStore:
                     (run_id, repair_source_run_id, repair_source_call_id, thread_id, workspace,
                      started_at if started_at is not None else time.time()),
                 )
+
+    def record_run_event(self, run_id: str, sequence: int, event_type: str, payload: dict[str, Any]) -> None:
+        """持久化单次运行的关键事件（脱敏），供断线重连按序号补发。"""
+        if not run_id or sequence <= 0:
+            return
+        self.initialize()
+        serialized = redact_sensitive_text(json.dumps(payload, ensure_ascii=False, default=str))
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO run_events(run_id, sequence, event_type, payload_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (run_id, sequence, event_type, serialized, time.time()),
+            )
+
+    def list_run_events(
+        self, run_id: str, *, after_sequence: int = 0, workspace: str | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """按序号增量读取一次运行的持久化事件；无权限或不存在时返回 None。"""
+        if self.get_run(run_id, workspace=workspace) is None:
+            return None
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT payload_json FROM run_events "
+                "WHERE run_id = ? AND sequence > ? ORDER BY sequence ASC",
+                (run_id, max(after_sequence, 0)),
+            ).fetchall()
+        events: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                parsed = json.loads(row["payload_json"])
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                events.append(parsed)
+        return events
 
     def record_run_call(self, record: dict) -> None:
         """即时保存一次模型或工具调用的最小元数据。"""
@@ -1199,14 +1298,31 @@ class RuntimeStore:
                 f"{sums} FROM agent_runs WHERE {' AND '.join(conditions)}",
                 values,
             ).fetchone()
+            cost_rows = connection.execute(
+                "SELECT model_provider, model_name, input_tokens, output_tokens "
+                f"FROM agent_runs WHERE {' AND '.join(conditions)}",
+                values,
+            ).fetchall()
         count = row["runs"]
-        result: dict[str, int | None] = {
+        result: dict[str, int | float | None] = {
             "runs": count, "succeeded": row["succeeded"] or 0,
             "failed": row["failed"] or 0, "estimated_cost": None,
         }
         for field in fields:
             # 老记录或供应商缺用量时整组显示未知，不把部分已知值当作总数。
             result[field] = row[field] if count and row[f"{field}_known"] == count else None
+        if count and result["input_tokens"] is not None and result["output_tokens"] is not None:
+            costs = [
+                estimate_run_cost(
+                    provider=item["model_provider"],
+                    model=item["model_name"],
+                    input_tokens=item["input_tokens"],
+                    output_tokens=item["output_tokens"],
+                )
+                for item in cost_rows
+            ]
+            if all(cost is not None for cost in costs):
+                result["estimated_cost"] = round(sum(costs), 6)  # type: ignore[arg-type]
         return result
 
     def get_run(self, run_id: str, *, workspace: str | None = None) -> dict | None:
@@ -1338,6 +1454,9 @@ class RuntimeStore:
                 f"DELETE FROM run_call_records WHERE run_id IN ({placeholders})", batch,
             )
             connection.execute(
+                f"DELETE FROM run_events WHERE run_id IN ({placeholders})", batch,
+            )
+            connection.execute(
                 f"DELETE FROM repair_sessions WHERE repair_run_id IN ({placeholders}) OR source_run_id IN ({placeholders})",
                 (*batch, *batch),
             )
@@ -1438,7 +1557,12 @@ class RuntimeStore:
     def _serialize_run(row: sqlite3.Row) -> dict:
         """把 SQLite 行转成 API 可直接返回的字典。"""
         result = dict(row)
-        result["estimated_cost"] = None  # 没有经核实的价格表，不推测费用。
+        result["estimated_cost"] = estimate_run_cost(
+            provider=result.get("model_provider"),
+            model=result.get("model_name"),
+            input_tokens=result.get("input_tokens"),
+            output_tokens=result.get("output_tokens"),
+        )
 
         # 避免 API 字段名暴露数据库内部命名。
         result["trigger"] = result.pop("trigger_source")

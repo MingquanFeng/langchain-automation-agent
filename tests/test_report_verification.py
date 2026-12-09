@@ -8,7 +8,14 @@ from pathlib import Path
 import pytest
 
 from runtime.events import RunEnd, ReportVerification, ToolEnd, ToolStart
-from runtime.report_verification import MarkdownReportVerifier, is_markdown_report_request
+from runtime.report_verification import (
+    CsvReportVerifier,
+    GeneralWriteVerifier,
+    MarkdownReportVerifier,
+    create_output_verifier,
+    is_csv_report_request,
+    is_markdown_report_request,
+)
 from runtime.server import _record_terminal_event
 from runtime.storage import RuntimeStore
 
@@ -115,3 +122,95 @@ def test_markdown_report_verification_counts_save_json_as_extra_write(workspace)
     result = verifier.verify()
     assert result.status == "failed"
     assert result.checks["one_report_write"] is False
+
+
+def test_csv_report_verification_passes_and_rejects_missing_evidence(tmp_path):
+    workspace = tmp_path / "csv_ws"
+    workspace.mkdir()
+    csv_file = workspace / "sales.csv"
+    csv_file.write_text("category,amount\nHardware,100\n", encoding="utf-8")
+    instruction = "分析 sales.csv 全部数据行，按 category 汇总，写入 out/sales-analysis.md 报告"
+    assert is_csv_report_request(instruction)
+
+    verifier = create_output_verifier(str(workspace), instruction)
+    assert isinstance(verifier, CsvReportVerifier)
+    _observe(verifier, "read_csv", "sales.csv", "read-1")
+    out = workspace / "out/sales-analysis.md"
+    out.parent.mkdir()
+    out.write_text("# 销售分析\n\n来源：`sales.csv`\n\nHardware: 100\n", encoding="utf-8")
+    _observe(verifier, "write_file", "out/sales-analysis.md", "write-1")
+
+    passed = verifier.verify()
+    assert passed.status == "passed"
+    assert passed.path == str(out)
+    assert all(passed.checks.values())
+
+    # 未读取 CSV 或原件被篡改时必须判失败
+    unread = CsvReportVerifier(str(workspace), instruction)
+    _observe(unread, "write_file", "out/sales-analysis.md", "write-2")
+    assert unread.verify().status == "failed"
+    assert unread.verify().checks["sources_read"] is False
+
+    csv_file.write_text("category,amount\nHardware,999\n", encoding="utf-8")
+    assert verifier.verify().status == "failed"
+    assert verifier.verify().checks["originals_unchanged"] is False
+
+
+def test_general_write_verifier_skips_qa_and_enforces_disk_evidence(tmp_path):
+    workspace = tmp_path / "gen_ws"
+    workspace.mkdir()
+
+    qa = create_output_verifier(str(workspace), "读取 README.md 并回答一个问题")
+    assert isinstance(qa, GeneralWriteVerifier)
+    assert qa.verify() is None
+
+    # 明确要求写文件但未真正调用写工具：不能报成功
+    claimed = create_output_verifier(str(workspace), "把整理结果写入 out/result.txt")
+    assert claimed is not None
+    claimed_res = claimed.verify()
+    assert claimed_res is not None
+    assert claimed_res.status == "failed"
+    assert claimed_res.checks["write_executed"] is False
+
+    # 写工具调用成功且磁盘存在非空文件：通过；文件丢失则失败
+    real = create_output_verifier(str(workspace), "把整理结果写入 out/result.txt")
+    assert real is not None
+    target = workspace / "out/result.txt"
+    target.parent.mkdir()
+    target.write_text("done\n", encoding="utf-8")
+    _observe(real, "write_file", "out/result.txt", "w-1")
+    ok_res = real.verify()
+    assert ok_res is not None
+    assert ok_res.status == "passed"
+    assert ok_res.path == str(target)
+
+    target.unlink()
+    bad_res = real.verify()
+    assert bad_res is not None
+    assert bad_res.status == "failed"
+    assert bad_res.checks["targets_verified"] is False
+
+
+def test_general_write_verifier_checks_json_and_directory_and_delete(tmp_path):
+    workspace = tmp_path / "ops_ws"
+    workspace.mkdir()
+    verifier = GeneralWriteVerifier(str(workspace), "创建目录并保存 JSON 后删除临时文件")
+
+    (workspace / "sub").mkdir()
+    _observe(verifier, "create_directory", "sub", "d-1")
+
+    json_path = workspace / "sub/data.json"
+    json_path.write_text('{"ok": true}', encoding="utf-8")
+    _observe(verifier, "save_json", "sub/data.json", "j-1")
+
+    _observe(verifier, "delete_file", "sub/missing.tmp", "del-1")
+
+    res = verifier.verify()
+    assert res is not None
+    assert res.status == "passed"
+    assert res.path == str(json_path)
+
+    json_path.write_text("{broken json", encoding="utf-8")
+    bad = verifier.verify()
+    assert bad is not None
+    assert bad.status == "failed"

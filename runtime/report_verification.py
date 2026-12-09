@@ -1,10 +1,12 @@
-"""Markdown 报告任务的最小磁盘核验，不依赖模型的完成声明。"""
+"""工作区成果的最小磁盘核验，不依赖模型的完成声明。"""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from pathlib import Path
+from typing import Any
 
 from agent.tools import files as files_mod
 from agent.tools.risk import TOOL_RISK_LEVELS
@@ -29,6 +31,36 @@ def is_markdown_report_request(instruction: str) -> bool:
         and re.search(r"报告|总结|report|summary", instruction, re.I)
         and re.search(r"生成|保存|写入|create|save|write", instruction, re.I)
     )
+
+
+def is_csv_report_request(instruction: str) -> bool:
+    """对明确要求分析 CSV 并生成报告的任务启用 CSV 磁盘核验。"""
+    if is_markdown_report_request(instruction):
+        return False
+    return bool(
+        re.search(r"(?:\.csv\b|\bcsv\b)", instruction, re.I)
+        and re.search(r"报告|总结|分析|report|summary|analysis", instruction, re.I)
+        and re.search(r"生成|保存|写入|输出|create|save|write", instruction, re.I)
+    )
+
+
+def is_file_write_request(instruction: str) -> bool:
+    """判断指令是否明确要求在工作区创建、修改、移动或删除文件/目录。"""
+    if re.search(
+        r"(?:写入|保存|生成|创建|新建|修改|编辑|追加|删除|移动|复制|导出)\s*(?:到|为)?\s*(?:文件|目录|文件夹|报告|JSON|CSV|Markdown)"
+        r"|(?:write|save|create|edit|append|delete|move|copy)\s+(?:to\s+)?(?:a\s+|the\s+)?(?:file|directory|folder|report)\b",
+        instruction, re.I,
+    ):
+        return True
+    return bool(
+        re.search(r"[\w./-]+\.(?:md|txt|json|csv|py|js|ts|jsx|tsx|html|css|ya?ml|toml|xml|log)\b", instruction, re.I)
+        and re.search(r"写入|保存|生成|创建|新建|修改|编辑|追加|删除|移动|复制|导出|\b(?:write|save|create|edit|append|delete|move|copy)\b", instruction, re.I)
+    )
+
+
+def has_report_verification_request(instruction: str) -> bool:
+    """判断任务是否带全量报告核验状态（用于限制自动续跑）。"""
+    return is_markdown_report_request(instruction) or is_csv_report_request(instruction)
 
 
 class MarkdownReportVerifier:
@@ -127,6 +159,238 @@ class MarkdownReportVerifier:
             checks=checks,
             message=message,
         )
+
+
+class CsvReportVerifier:
+    """记录运行前 CSV 原件与实际工具调用，结束后核对分析报告及原件。"""
+
+    def __init__(self, workspace: str, instruction: str = "") -> None:
+        self.root = Path(workspace).resolve()
+        self.sources: dict[str, str] = {}
+        self.target_sources: dict[str, str] = {}
+        self.problem = ""
+        self.started: dict[str, tuple[str, str]] = {}
+        self.reads: set[str] = set()
+        self.writes: list[str] = []
+        try:
+            total_bytes = 0
+            with workspace_scope(self.root):
+                visible = files_mod._iter_visible_files(self.root, files_mod._ScanStats())
+                for path in visible:
+                    if path.suffix.lower() != ".csv":
+                        continue
+                    if len(self.sources) >= MAX_SOURCES:
+                        raise ValueError("CSV 文件超过 200 份，无法完整核验")
+                    total_bytes += path.stat().st_size
+                    if total_bytes > MAX_SOURCE_BYTES:
+                        raise ValueError("CSV 原件总大小超过 50 MB，无法完整核验")
+                    self.sources[path.relative_to(self.root).as_posix()] = _digest(path)
+            mentioned = {m.lower() for m in re.findall(r"[\w./-]+\.csv", instruction, re.I)}
+            if mentioned:
+                self.target_sources = {
+                    rel: digest for rel, digest in self.sources.items()
+                    if rel.lower() in mentioned or Path(rel).name.lower() in mentioned
+                }
+            if not self.target_sources:
+                self.target_sources = dict(self.sources)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.problem = str(exc)
+
+    def observe(self, event: ToolStart | ToolEnd) -> None:
+        if isinstance(event, ToolStart):
+            path = event.args.get("path")
+            self.started[event.call_id] = (event.name, path if isinstance(path, str) else "")
+            return
+        call = self.started.pop(event.call_id, None)
+        if call is None or not event.ok:
+            return
+        name, path = call
+        if name in {"read_csv", "read_file"} and path.lower().endswith(".csv"):
+            self.reads.add(self._relative(path))
+        elif TOOL_RISK_LEVELS.get(name) == "workspace_write":
+            self.writes.append(path)
+
+    def _relative(self, path: str) -> str:
+        target = (self.root / path).resolve()
+        return target.relative_to(self.root).as_posix() if target.is_relative_to(self.root) else path
+
+    def verify(self) -> ReportVerification:
+        checks = {
+            "baseline_available": not self.problem and bool(self.target_sources),
+            "one_report_write": len(self.writes) == 1,
+            "report_created": False,
+            "report_nonempty": False,
+            "sections_present": False,
+            "sources_referenced": False,
+            "sources_read": False,
+            "originals_unchanged": False,
+        }
+        path_text = ""
+        try:
+            if self.writes:
+                candidate = (self.root / self.writes[0]).resolve()
+                if candidate.is_relative_to(self.root):
+                    path_text = str(candidate)
+                    relative = candidate.relative_to(self.root).as_posix()
+                    checks["report_created"] = (
+                        relative not in self.sources and candidate.is_file()
+                    )
+                    if checks["report_created"]:
+                        text = candidate.read_text(encoding="utf-8")
+                        checks["report_nonempty"] = bool(text.strip())
+                        if candidate.suffix.lower() == ".md":
+                            checks["sections_present"] = bool(re.search(r"(?m)^#{1,2}\s+\S", text))
+                        elif candidate.suffix.lower() == ".json":
+                            json.loads(text)
+                            checks["sections_present"] = True
+                        else:
+                            checks["sections_present"] = bool(text.strip())
+                        checks["sources_referenced"] = all(
+                            source in text or Path(source).name in text
+                            for source in self.target_sources
+                        )
+            checks["sources_read"] = bool(self.target_sources) and all(
+                source in self.reads for source in self.target_sources
+            )
+            checks["originals_unchanged"] = bool(self.sources) and all(
+                (self.root / source).is_file() and _digest(self.root / source) == digest
+                for source, digest in self.sources.items()
+            )
+        except (OSError, UnicodeError, RuntimeError, ValueError) as exc:
+            self.problem = str(exc)
+        passed = all(checks.values()) and not self.problem
+        failed = [name for name, ok in checks.items() if not ok]
+        message = (
+            "CSV 分析报告已核验：文件存在且非空，已读取并引用原件，原件未变。"
+            if passed else "报告核验未通过：" + (self.problem or "、".join(failed))
+        )
+        return ReportVerification(
+            status="passed" if passed else "failed",
+            path=path_text or None,
+            checks=checks,
+            message=message,
+        )
+
+
+class GeneralWriteVerifier:
+    """一般文件写入成果核验：只在明确要求写入或实际发生写工具调用时启用。"""
+
+    def __init__(self, workspace: str, instruction: str = "") -> None:
+        self.root = Path(workspace).resolve()
+        self.explicit_request = is_file_write_request(instruction)
+        self.started: dict[str, tuple[str, dict[str, Any]]] = {}
+        self.attempted_writes = 0
+        self.succeeded_ops: list[tuple[str, dict[str, Any]]] = []
+
+    def observe(self, event: ToolStart | ToolEnd) -> None:
+        if isinstance(event, ToolStart):
+            if TOOL_RISK_LEVELS.get(event.name) == "workspace_write":
+                self.attempted_writes += 1
+                self.started[event.call_id] = (event.name, dict(event.args))
+            return
+        call = self.started.pop(event.call_id, None)
+        if call is None or not event.ok:
+            return
+        self.succeeded_ops.append(call)
+
+    def _resolve_in_workspace(self, raw: Any) -> Path | None:
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        candidate = (self.root / raw).resolve()
+        return candidate if candidate.is_relative_to(self.root) else None
+
+    def _verify_op(self, name: str, args: dict[str, Any]) -> tuple[bool, Path | None]:
+        if name == "create_directory":
+            target = self._resolve_in_workspace(args.get("path"))
+            return bool(target and target.is_dir()), None
+        if name in {"delete_file", "delete_directory"}:
+            target = self._resolve_in_workspace(args.get("path"))
+            return bool(target and not target.exists()), None
+        if name == "move_file":
+            src = self._resolve_in_workspace(args.get("source"))
+            dst = self._resolve_in_workspace(args.get("destination"))
+            ok = bool(src and dst and dst.is_file() and (src == dst or not src.exists()))
+            return ok, dst if ok else None
+        if name == "move_directory":
+            src = self._resolve_in_workspace(args.get("source"))
+            dst = self._resolve_in_workspace(args.get("destination"))
+            ok = bool(src and dst and dst.is_dir() and (src == dst or not src.exists()))
+            return ok, None
+        if name == "copy_file":
+            dst = self._resolve_in_workspace(args.get("destination"))
+            ok = bool(dst and dst.is_file())
+            return ok, dst if ok else None
+        if name == "copy_directory":
+            dst = self._resolve_in_workspace(args.get("destination"))
+            return bool(dst and dst.is_dir()), None
+        if name == "edit_files":
+            edits = args.get("edits")
+            if not isinstance(edits, list) or not edits:
+                return False, None
+            last_target = None
+            for item in edits:
+                target = self._resolve_in_workspace(item.get("path") if isinstance(item, dict) else None)
+                if not target or not target.is_file():
+                    return False, None
+                last_target = target
+            return True, last_target
+        target = self._resolve_in_workspace(args.get("path"))
+        if not target or not target.is_file():
+            return False, None
+        if name == "save_json":
+            try:
+                text = target.read_text(encoding="utf-8")
+                json.loads(text)
+                return bool(text.strip()), target
+            except (OSError, UnicodeError, ValueError):
+                return False, None
+        if name == "write_file" and args.get("content") == "":
+            return True, target
+        return target.stat().st_size > 0, target
+
+    def verify(self) -> ReportVerification | None:
+        if not self.explicit_request and self.attempted_writes == 0:
+            return None
+        checks = {
+            "write_executed": bool(self.succeeded_ops),
+            "targets_verified": False,
+        }
+        primary_path: Path | None = None
+        if self.succeeded_ops:
+            all_ok = True
+            for name, args in self.succeeded_ops:
+                ok, file_path = self._verify_op(name, args)
+                if not ok:
+                    all_ok = False
+                elif file_path is not None and file_path.is_file():
+                    primary_path = file_path
+            checks["targets_verified"] = all_ok
+        passed = checks["write_executed"] and checks["targets_verified"]
+        if passed:
+            message = "文件写入成果已核验：磁盘目标与预期一致。"
+        elif not checks["write_executed"]:
+            message = "文件写入核验未通过：未检测到成功执行的写入操作。"
+        else:
+            message = "文件写入核验未通过：磁盘目标不存在或内容校验失败。"
+        return ReportVerification(
+            status="passed" if passed else "failed",
+            path=str(primary_path) if primary_path is not None else None,
+            checks=checks,
+            message=message,
+        )
+
+
+def create_output_verifier(
+    workspace: str, instruction: str, *, has_repair_session: bool = False,
+) -> MarkdownReportVerifier | CsvReportVerifier | GeneralWriteVerifier | None:
+    """按任务类型选择最小客观结果核验器。"""
+    if is_markdown_report_request(instruction):
+        return MarkdownReportVerifier(workspace)
+    if is_csv_report_request(instruction):
+        return CsvReportVerifier(workspace, instruction)
+    if not has_repair_session:
+        return GeneralWriteVerifier(workspace, instruction)
+    return None
 
 
 def _digest(path: Path) -> str:

@@ -1525,3 +1525,45 @@ def test_clear_runs_preserves_active_repair_source_and_batches_large_deletes(tmp
     remaining = {row["run_id"] for row in store.list_runs(limit=100, workspace=workspace)}
     assert remaining == {"src-run", "repair-run"}
 
+
+def test_estimated_cost_uses_configured_pricing_and_keeps_unknown_none(tmp_path, monkeypatch):
+    """配置 MODEL_PRICING_JSON 且用量完整时计算估算费用；缺失价格或用量时保持 None。"""
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    ws = str((tmp_path / "proj").resolve())
+
+    def _seed(run_id: str, provider: str, model: str, in_tok: int | None, out_tok: int | None, started: float) -> None:
+        store.start_run(
+            run_id=run_id, thread_id="t-cost", task_name="cost", trigger="api",
+            instruction="hi", workspace=ws, model_provider=provider, model_name=model, started_at=started,
+        )
+        metrics = None if in_tok is None or out_tok is None else {
+            "model_calls": 1, "model_errors": 0, "model_duration_ms": 100,
+            "input_tokens": in_tok, "output_tokens": out_tok, "total_tokens": in_tok + out_tok,
+            "tool_calls": 0, "tool_errors": 0, "tool_duration_ms": 0,
+        }
+        store.finish_run(run_id, status="succeeded", output="ok", metrics=metrics)
+
+    _seed("r-known", "deepseek", "deepseek-chat", 100_000, 50_000, 10.0)
+    _seed("r-unknown-model", "openai", "unlisted-model", 10_000, 10_000, 20.0)
+
+    # 1. 未配置价格表时全部保持 None
+    monkeypatch.delenv("__CLI_MODEL_PRICING_JSON__", raising=False)
+    monkeypatch.delenv("MODEL_PRICING_JSON", raising=False)
+    assert store.get_run("r-known", workspace=ws)["estimated_cost"] is None
+    assert store.summarize_runs(workspace=ws)["estimated_cost"] is None
+
+    # 2. 配置价格表后：已知模型算精确费用，未登记模型仍为 None，混合汇总保持 None
+    monkeypatch.setenv(
+        "MODEL_PRICING_JSON",
+        '{"deepseek/deepseek-chat": {"input_per_1m": 2.0, "output_per_1m": 8.0}}',
+    )
+    known = store.get_run("r-known", workspace=ws)
+    assert known["estimated_cost"] == pytest.approx(0.6)
+    assert store.get_run("r-unknown-model", workspace=ws)["estimated_cost"] is None
+    assert store.summarize_runs(workspace=ws)["estimated_cost"] is None
+    assert store.summarize_runs(workspace=ws, started_after=5.0, started_before=15.0)["estimated_cost"] == pytest.approx(0.6)
+
+    # 3. 非法价格表不崩溃且回退为 None
+    monkeypatch.setenv("MODEL_PRICING_JSON", "{invalid")
+    assert store.get_run("r-known", workspace=ws)["estimated_cost"] is None
+

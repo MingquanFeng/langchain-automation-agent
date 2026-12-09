@@ -63,6 +63,7 @@ def fake_agent(monkeypatch):
     from agent.graph import build_agent
     from fakes import FakeModel
     from langchain_core.messages import AIMessage
+    from langchain_core.messages import AIMessage
     from langgraph.checkpoint.memory import InMemorySaver
 
     tool_call = AIMessage(
@@ -104,6 +105,7 @@ def _install_write_agent(monkeypatch, *, call_id="write-1"):
     from agent.tools.files import SANDBOX
     from fakes import FakeModel
     from langchain_core.messages import AIMessage
+    from langchain_core.messages import AIMessage
     from langgraph.checkpoint.memory import InMemorySaver
 
     relative = f"approval-test-{uuid.uuid4().hex}.txt"
@@ -131,6 +133,7 @@ def _install_edit_agent(monkeypatch, tmp_path, *, call_id="edit-1"):
     from agent.tools import edits as edits_mod
     from agent.tools import files as files_mod
     from fakes import FakeModel
+    from langchain_core.messages import AIMessage
     from langchain_core.messages import AIMessage
     from langgraph.checkpoint.memory import InMemorySaver
 
@@ -650,6 +653,7 @@ def test_disconnect_preserves_approved_write_and_cancels_next_approval(client, m
     from agent.tools.files import SANDBOX
     from fakes import FakeModel
     from langchain_core.messages import AIMessage
+    from langchain_core.messages import AIMessage
     from langgraph.checkpoint.memory import InMemorySaver
 
     first = f"disconnect-first-{uuid.uuid4().hex}.txt"
@@ -873,6 +877,7 @@ def test_fictitious_credentials_redacted_across_logs_approvals_and_history(clien
     """虚构凭据不会进入日志、审批事件和运行历史，同时仍可定位失败操作。"""
     import io
     import logging
+    from langchain_core.messages import AIMessage
     from langchain_core.messages import AIMessage
     from langgraph.checkpoint.memory import InMemorySaver
     from agent.graph import build_agent
@@ -1153,6 +1158,7 @@ def test_ws_plan_adjust_updates_version_and_preserves_approval_gate(client, monk
     from agent.tools.files import SANDBOX
     from fakes import FakeModel
     from langchain_core.messages import AIMessage
+    from langchain_core.messages import AIMessage
     from langgraph.checkpoint.memory import InMemorySaver
     from langgraph.store.memory import InMemoryStore
 
@@ -1211,3 +1217,51 @@ def test_ws_plan_adjust_updates_version_and_preserves_approval_gate(client, monk
         assert target.read_text() == "ok"
     finally:
         target.unlink(missing_ok=True)
+
+
+def test_ws_event_sequence_persistence_replay_and_capabilities(client, monkeypatch):
+    """WS 事件分配单调 sequence 并持久化，支持 /runs/{id}/events 增量补发及 /capabilities、/jobs/missed 查询。"""
+    import runtime.server as server_mod
+    from agent.graph import build_agent
+    from langchain_core.messages import AIMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.store.memory import InMemoryStore
+    from tests.test_e2e import ToolCapableFakeModel
+
+    fake_agent = build_agent(
+        model=ToolCapableFakeModel(messages=iter([AIMessage(content="事件序号测试完成")])),
+        checkpointer=InMemorySaver(),
+        store=InMemoryStore(),
+    )
+    monkeypatch.setattr(server_mod, "get_agent", lambda: fake_agent)
+
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "run.start", "instruction": "你好"})
+        events = _drain_until(ws, {"run.end", "run.error"})
+
+    sequences = [e["sequence"] for e in events]
+    assert all(isinstance(seq, int) and seq >= 1 for seq in sequences)
+    assert sequences == sorted(sequences) and len(sequences) == len(set(sequences))
+    run_id = events[0]["run_id"]
+
+    full = client.get(f"/runs/{run_id}/events")
+    assert full.status_code == 200
+    assert [e["sequence"] for e in full.json()["events"]] == [
+        e["sequence"] for e in events if e["type"] != "model.text"
+    ]
+
+    delta = client.get(f"/runs/{run_id}/events", params={"after_sequence": 1})
+    assert delta.status_code == 200
+    assert all(e["sequence"] > 1 for e in delta.json()["events"])
+
+    caps = client.get("/capabilities")
+    assert caps.status_code == 200
+    body = caps.json()
+    tool_names = {t["name"] for t in body["tools"]}
+    assert {"read_pdf", "read_docx", "read_xlsx", "copy_directory"}.issubset(tool_names)
+    assert any(s["name"] == "csv_analysis" for s in body["skills"])
+    assert any(m["name"] == "deepwiki" for m in body["mcp_servers"])
+
+    missed = client.get("/jobs/missed")
+    assert missed.status_code == 200
+    assert isinstance(missed.json(), list)

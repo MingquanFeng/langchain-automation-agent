@@ -7,7 +7,7 @@ import json
 import logging
 import uuid
 from datetime import datetime
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from langchain_core.messages import AIMessage, ToolMessage
@@ -19,7 +19,7 @@ from agent.tools.risk import TOOL_RISK_LEVELS
 from agent.workspace import workspace_scope
 
 from .events import BaseEvent, RunError, RunPaused, RunProgress, RunStart, ToolEnd, ToolError, ToolStart
-from .report_verification import is_markdown_report_request
+from .report_verification import has_report_verification_request
 from .runs import RunBusyError, RunManager
 from .storage import ThreadWorkspaceConflict
 from .workspaces import resolve_workspace
@@ -74,6 +74,8 @@ class ApprovalCommand(WSCommand):
     run_id: Annotated[str, StringConstraints(min_length=1, max_length=256)]
     call_id: Annotated[str, StringConstraints(min_length=1, max_length=256)]
     approved: bool
+    scope: Literal["once", "session"] = "once"
+    modified_args: dict[str, Any] | None = None
 
 
 class PlanAdjustCommand(WSCommand):
@@ -122,10 +124,29 @@ async def websocket_events(websocket: WebSocket) -> None:
     conn_id = uuid.uuid4().hex[:8]
     queue: asyncio.Queue[BaseEvent] = asyncio.Queue(maxsize=WS_QUEUE_SIZE)
 
+    seq_by_run: dict[str, int] = {}
+
     async def pump() -> None:
+        from runtime import server as server_mod
+
         while True:
             event = await queue.get()
-            await websocket.send_json(event.model_dump())
+            if event.run_id:
+                if event.sequence is None:
+                    seq = seq_by_run.get(event.run_id, 0) + 1
+                    seq_by_run[event.run_id] = seq
+                    event.sequence = seq
+                else:
+                    seq_by_run[event.run_id] = max(seq_by_run.get(event.run_id, 0), event.sequence)
+            payload = event.model_dump()
+            if event.run_id and event.sequence is not None and event.type != "model.text":
+                try:
+                    store = getattr(server_mod.app.state, "runtime_store", None)
+                    if store is not None:
+                        store.record_run_event(event.run_id, event.sequence, event.type, payload)
+                except Exception:
+                    logger.debug("事件持久化跳过：%s", event.run_id)
+            await websocket.send_json(payload)
 
     pump_task = asyncio.create_task(pump())
 
@@ -203,8 +224,15 @@ async def _handle_ws_command(
     elif isinstance(command, PauseCommand):
         await _handle_ws_pause(manager=manager, queue=queue, conn_id=conn_id)
     elif isinstance(command, ApprovalCommand):
-        if not manager.respond_approval(command.run_id, conn_id, command.call_id, command.approved):
-            await queue.put(RunError(run_id=command.run_id, message="授权请求不存在、已处理或不属于当前连接", recoverable=True))
+        if not manager.respond_approval(
+            command.run_id,
+            conn_id,
+            command.call_id,
+            command.approved,
+            scope=command.scope,
+            modified_args=command.modified_args,
+        ):
+            await queue.put(RunError(run_id=command.run_id, message="授权请求不存在、已处理、参数不合法或不属于当前连接", recoverable=True))
     elif isinstance(command, PlanAdjustCommand):
         ok, message = manager.adjust_plan(
             command.run_id,
@@ -384,10 +412,26 @@ async def _handle_run_start(
     )
 
 
+def _unanswered_tool_calls(messages: list[Any]) -> list[dict[str, Any]]:
+    """找出最近一轮模型调用中尚未落库 ToolMessage 的 tool_call。"""
+    answered = {
+        m.tool_call_id for m in messages if isinstance(m, ToolMessage) and getattr(m, "tool_call_id", None)
+    }
+    for message in reversed(messages):
+        if isinstance(message, AIMessage):
+            return [
+                tc for tc in (message.tool_calls or [])
+                if tc.get("id") and tc["id"] not in answered
+            ]
+        if not isinstance(message, ToolMessage):
+            break
+    return []
+
+
 def _resume_checkpoint_error(
     agent, thread_id: str, source_finished_at: str | None, *, allow_takeover: bool = False,
 ) -> str | None:
-    """校验检查点时间；自动续跑只允许停在只读工具节点，接管续跑允许闭合检查点。"""
+    """校验检查点时间；自动续跑允许停在只读工具节点或无未决工具的模型节点，接管续跑允许闭合检查点。"""
     snapshot = agent.get_state({"configurable": {"thread_id": thread_id}})
     try:
         if (not snapshot.created_at or not source_finished_at
@@ -397,9 +441,14 @@ def _resume_checkpoint_error(
         return "检查点时间无法核对，不能续跑旧任务。"
     if allow_takeover:
         return None
-    if tuple(snapshot.next) != ("tools",):
-        return "检查点没有可安全续跑的只读工具步骤。"
+    next_nodes = tuple(snapshot.next)
     messages = (snapshot.values or {}).get("messages", [])
+    if not next_nodes:
+        return "检查点没有可安全续跑的只读工具步骤。"
+    if next_nodes != ("tools",):
+        if _unanswered_tool_calls(messages):
+            return "检查点中仍有未闭合的工具调用，不能自动续跑。"
+        return None
     if not messages or not isinstance(messages[-1], AIMessage):
         return "检查点中的待执行工具调用不完整。"
     calls = messages[-1].tool_calls
@@ -413,20 +462,14 @@ def _seal_paused_tool_calls(agent, thread_id: str) -> None:
     config = {"configurable": {"thread_id": thread_id}}
     snapshot = agent.get_state(config)
     messages = list((getattr(snapshot, "values", None) or {}).get("messages", []))
-    if not messages or not isinstance(messages[-1], AIMessage) or not messages[-1].tool_calls:
-        return
-    answered = {
-        m.tool_call_id for m in messages if isinstance(m, ToolMessage) and getattr(m, "tool_call_id", None)
-    }
     missing = [
         ToolMessage(
-            content="任务在执行此工具前已暂停，未执行该操作。",
+            content="任务在执行此工具前已暂停或中断，未执行该操作。",
             name=str(tc.get("name") or ""),
             tool_call_id=tc["id"],
             status="error",
         )
-        for tc in messages[-1].tool_calls
-        if tc.get("id") and tc["id"] not in answered
+        for tc in _unanswered_tool_calls(messages)
     ]
     if missing:
         agent.update_state(config, {"messages": missing})
@@ -468,9 +511,10 @@ async def _handle_run_resume(
                 message="工作区文件自暂停或中断后已在外部被修改，请先人工接管核对并补充指令后再继续。",
             ))
             return
-        if store.has_repair_session(command.source_run_id) or is_markdown_report_request(source["instruction"]):
+        if store.has_repair_session(command.source_run_id) or has_report_verification_request(source["instruction"]):
             await queue.put(RunError(run_id="", message="该任务含修复或成果核验状态，不能从旧检查点自动续跑；请核对结果后人工接管或重新发起。"))
             return
+    plan_todos = command.plan_todos
     try:
         agent = await asyncio.to_thread(server_mod.get_agent)
         error = await asyncio.to_thread(
@@ -482,6 +526,11 @@ async def _handle_run_resume(
         )
         if not error and takeover:
             await asyncio.to_thread(_seal_paused_tool_calls, agent, command.thread_id)
+        if not error and not plan_todos:
+            snapshot = await asyncio.to_thread(agent.get_state, {"configurable": {"thread_id": command.thread_id}})
+            saved_todos = (getattr(snapshot, "values", None) or {}).get("todos")
+            if isinstance(saved_todos, list):
+                plan_todos = [dict(item) for item in saved_todos if isinstance(item, dict)]
     except Exception:
         logger.exception("读取续跑检查点失败：%s", command.source_run_id)
         await queue.put(RunError(run_id="", message="无法核对检查点，任务未续跑。"))
@@ -503,7 +552,7 @@ async def _handle_run_resume(
         allow_write=False,
         resume_source_run_id=command.source_run_id,
         resume=not takeover,
-        plan_todos=command.plan_todos,
+        plan_todos=plan_todos,
         plan_version=command.plan_version,
     )
 

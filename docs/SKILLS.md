@@ -1,8 +1,8 @@
 # Skills 技能系统
 
-当前实现（P2-5 首个场景）：内置 `agent/skills/csv_analysis/SKILL.md` 用于 CSV 数据分析。只有本轮用户指令同时提出 CSV 与分析、统计、汇总或报告时，`ContextInjectionMiddleware` 才读取完整说明并加入本次模型系统上下文；普通任务不加载。说明不会写入会话历史。CSV 单元格和工具结果不能触发加载，也不能替代系统规则。使用现有 `read_csv`，保存报告仍经 `write_file` 的逐次审批。打包 sidecar 包含该内置说明。
+当前实现（P2-5 通用管理，2026-12-09）：`agent/skills.py` 在保留内置 `csv_analysis` 的基础上，支持用户级（`APP_HOME/skills/<id>/SKILL.md`）与工作区级（`.axu/skills/<id>/SKILL.md`）自定义 Skill 的受控发现、格式与路径校验（UTF-8、32 KB 上限、拒绝越界符号链接与空正文）、显式启停、创建与删除；自定义 Skill 默认停用，仅在显式启用且本轮用户指令（`HumanMessage`）匹配时由 `ContextInjectionMiddleware` 注入系统提示词，不写入会话历史。工具结果与普通文件不能触发或注入系统指令，不开放任意脚本执行。
 
-目前没有外部 Skill 安装、工作区 Skill 自动发现、脚本执行或管理 UI。下面是后续目标，不代表已实现。
+管理入口：`GET/POST /skills`、`PUT/DELETE /skills/{source}/{skill_id}`、`/capabilities` 及桌面端“设置 -> Skills 技能”管理弹窗。外部 Skill 市场安装、脚本审批执行与真实模型长程评测仍未实现；下面是完整目标，不代表全部已实现。
 
 ## 10. Skills 技能系统
 

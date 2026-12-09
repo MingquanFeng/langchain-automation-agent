@@ -210,10 +210,20 @@ main.chat-app { width: min(920px, calc(100% - 36px)); height: calc(100vh - 100px
 .approval-args summary { width: fit-content; color: #8a6b45; cursor: pointer; font-size: 10px; }
 .approval-args pre { max-height: 160px; overflow: auto; margin: 7px 0 0; color: #667184; font: 10px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .approval-args pre.approval-diff { max-height: 300px; border: 1px solid #e3e7ef; border-radius: 7px; background: #f8fafc; padding: 9px 10px; color: #48566a; white-space: pre; overflow-wrap: normal; }
+.approval-edit-wrap { display: grid; gap: 5px; margin: 0 14px 10px; }
+.approval-edit-wrap[hidden] { display: none; }
+.approval-edit-wrap label { color: #7a5c36; font-size: 10px; font-weight: 600; }
+.approval-edit-wrap textarea { min-height: 78px; resize: vertical; border: 1px solid #e2d3bd; border-radius: 7px; padding: 8px 10px; color: #35435c; background: #fff; font: 10px/1.55 var(--mono); }
 .approval-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 9px 12px; border-top: 1px solid #f0e8dc; background: #fffaf3; }
 .approval-actions button { min-height: 32px; border: 1px solid transparent; border-radius: 6px; padding: 0 11px; font-size: 10px; font-weight: 650; }
+.approval-edit-toggle { margin-right: auto; border-color: #e3e7ed !important; background: white; color: #53617a; }
+.approval-edit-toggle:hover:not(:disabled) { background: #f4f6f8; }
+.approval-edit-toggle[hidden] { display: none; }
 .approval-reject { border-color: #e3e7ed !important; background: white; color: #657187; }
 .approval-reject:hover:not(:disabled) { background: #f4f6f8; }
+.approval-session { border-color: #d9c2a3 !important; background: #fff7eb; color: #7e5219; }
+.approval-session:hover:not(:disabled) { background: #fbedd9; }
+.approval-session[hidden] { display: none; }
 .approval-allow { background: #9a641f; color: white; }
 .approval-allow:hover:not(:disabled) { background: #835316; }
 .run-notice { margin: 0 0 17px 37px; color: #8a94a3; font-size: 10px; }
@@ -343,6 +353,7 @@ main.chat-app {
 .memory-form[hidden] { display: none; }
 .memory-form label { display: grid; gap: 5px; color: #53617a; font-size: 10px; font-weight: 650; }
 .memory-form textarea { min-height: 86px; resize: vertical; border: 1px solid #dce3f0; border-radius: 9px; padding: 9px 10px; color: #35435c; background: #fbfcff; font: 11px/1.6 var(--sans); }
+.memory-form input[type="text"], .memory-form input[type="url"] { min-height: 34px; border: 1px solid #dce3f0; border-radius: 8px; padding: 0 10px; color: #35435c; background: #fbfcff; font: 11px/1.5 var(--sans); }
 .memory-form-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .memory-form .memory-save { color: #fff; border-color: #416ce7; background: #416ce7; }
 .memory-list { display: grid; gap: 9px; }
@@ -686,6 +697,10 @@ html[data-theme="dark"] .approval-risk { background: #443321; border-color: #886
 html[data-theme="dark"] .approval-description, html[data-theme="dark"] .approval-preview,
 html[data-theme="dark"] .approval-args pre { color: #e1d4c3; }
 html[data-theme="dark"] .approval-reject { color: #e5edf9; background: #364357; border-color: #64748b !important; }
+html[data-theme="dark"] .approval-edit-toggle { color: #e5edf9; background: #364357; border-color: #64748b !important; }
+html[data-theme="dark"] .approval-edit-wrap label { color: #f5ce95; }
+html[data-theme="dark"] .approval-edit-wrap textarea { color: #eef3fb; background: #1e2a3b; border-color: #6f5a42; }
+html[data-theme="dark"] .approval-session { color: #f6d5a3; background: #463522; border-color: #8f6a3f !important; }
 html[data-theme="dark"] .approval-allow { color: #201a11; background: #f3bb74; }
 html[data-theme="dark"] .run-notice.warning { color: #f3c47d; }
 html[data-theme="dark"] .run-notice.error { color: #f5a6a0; }

@@ -70,7 +70,7 @@ from runtime.events import (
     ToolStart,
 )
 from runtime.redaction import redact_sensitive_text
-from runtime.report_verification import MarkdownReportVerifier, is_markdown_report_request
+from runtime.report_verification import create_output_verifier
 
 # AgentContext：运行时上下文。
 from agent.context import AgentContext, TaskCancelledError, TaskPausedError, check_cancelled, check_paused
@@ -206,8 +206,12 @@ class StreamConsumer:
 
         try:
             check_paused(ctx)
-            if ctx.workspace and not resume and is_markdown_report_request(instruction):
-                verifier = MarkdownReportVerifier(ctx.workspace)
+            if ctx.workspace and not resume:
+                verifier = create_output_verifier(
+                    ctx.workspace,
+                    instruction,
+                    has_repair_session=ctx.repair_session is not None,
+                )
             stream = self.agent.stream(
                 None if resume else {"messages": [HumanMessage(content=instruction)]},
                 {"configurable": {"thread_id": thread_id}},

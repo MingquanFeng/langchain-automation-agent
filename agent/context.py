@@ -101,22 +101,53 @@ class PlanState:
     revisions: list[dict[str, Any]] = field(default_factory=list)
     pending_user_override: bool = False
     terminated_by_user: bool = False
+    unresolved_failures: dict[str, str] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+
+    def record_tool_receipt(self, tool_name: str, *, ok: bool, message: str = "") -> None:
+        """记录非清单工具的真实执行回执，供后续 write_todos 状态校核。"""
+        if not tool_name or tool_name == "write_todos":
+            return
+        with self._lock:
+            if ok:
+                self.unresolved_failures.pop(tool_name, None)
+            else:
+                self.unresolved_failures[tool_name] = message or "执行失败"
 
     def apply_model_todos(self, todos: list[dict[str, Any]]) -> tuple[int, str | None]:
         """校验并记录模型提交的计划清单，防止覆盖用户跳过或终止决定。"""
         with self._lock:
             if self.terminated_by_user:
                 return self.version, "用户已终止后续步骤，请直接汇总已完成结果，不再更新或继续执行计划。"
+            previous_status = {
+                str(item.get("id") or ""): item.get("status")
+                for item in self.todos
+            }
             user_skipped = {
                 str(item.get("id") or "")
                 for item in self.todos
                 if item.get("status") == "skipped" and item.get("adjusted_by") == "user"
             }
+            acknowledged_failure = False
             for item in todos:
                 step_id = str(item.get("id") or "")
-                if step_id in user_skipped and item.get("status") in {"pending", "in_progress", "completed"}:
+                status = item.get("status")
+                if step_id in user_skipped and status in {"pending", "in_progress", "completed"}:
                     return self.version, f"步骤 {step_id} 已被用户跳过，不能恢复执行或标为已完成。"
+                if (
+                    self.unresolved_failures
+                    and status == "completed"
+                    and previous_status.get(step_id) != "completed"
+                ):
+                    failed_tools = "、".join(sorted(self.unresolved_failures))
+                    return (
+                        self.version,
+                        f"存在未解决的工具执行失败（{failed_tools}），不能将步骤 {step_id} 标为 completed；请先重试成功，或将对应步骤标为 failed/skipped 并填写 reason。",
+                    )
+                if status in {"failed", "skipped"} and previous_status.get(step_id) != status:
+                    acknowledged_failure = True
+            if acknowledged_failure:
+                self.unresolved_failures.clear()
             self.version += 1
             self.todos = [dict(item) for item in todos]
             self.revisions.append({
@@ -217,6 +248,7 @@ class PlanState:
                 item.get("adjusted_by") == "user" for item in self.todos
             )
             self.terminated_by_user = False
+            self.unresolved_failures.clear()
 
     def consume_prompt_guidance(self) -> str:
         """在下一次模型调用边界生成最新计划约束，并标记用户修改已被采用。"""
@@ -444,6 +476,7 @@ class AgentContext:
     edit_backup_ids: dict[str, list[str]] = field(default_factory=dict, repr=False, compare=False)
     # 审批通道回填批准、拒绝、超时或取消，受控修复据此决定是否关闭。
     approval_results: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
+    approval_modified_args: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False, compare=False)
     # 由运行时入口注入；工具和中间件优先使用它，未注入时由 resolve_runtime_store 兜底。
     runtime_store: Any = field(default=None, repr=False, compare=False)
     plan_state: PlanState = field(default_factory=PlanState, repr=False, compare=False)

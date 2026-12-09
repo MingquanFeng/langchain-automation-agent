@@ -34,6 +34,7 @@ import threading
 
 # time：记录开始时刻。
 import time
+from pathlib import Path
 
 # uuid：生成 run_id 与一次性 thread_id。
 import uuid
@@ -116,6 +117,8 @@ class RunManager:
         # 已结束的 run 也可能还有等待入队的事件。弱引用不延长消费者生命周期，
         # 但连接断开时仍能关闭这些残留投递；仅靠 active() 会漏掉它们。
         self._consumers: dict[str, weakref.WeakSet[StreamConsumer]] = {}
+        # 交互会话内按 (owner, thread_id, workspace) 隔离的已授权工具集合；断线即清空。
+        self._session_approvals: dict[tuple[str, str, str], set[str]] = {}
 
     # ---------- 启动 ----------
 
@@ -204,13 +207,22 @@ class RunManager:
             on_terminal=on_terminal,
             on_tool_event=on_tool_event,
         )
+        workspace_raw = getattr(ctx, "workspace", None)
+        workspace_key = str(Path(workspace_raw).expanduser().resolve()) if workspace_raw else ""
         broker = ApprovalBroker(
             run_id=run_id,
             emit=consumer.emit_event,
             cancel_event=handle.cancel_event,
             pause_event=handle.pause_event,
             outcomes=ctx.approval_results,
+            modified_args_out=ctx.approval_modified_args,
             on_outcome=on_approval,
+            is_session_allowed=lambda name: self.is_session_tool_allowed(
+                owner, resolved_thread_id, workspace_key, name,
+            ),
+            on_session_grant=lambda name: self.grant_session_tool(
+                owner, resolved_thread_id, workspace_key, name,
+            ),
         )
         handle.approval_broker = broker
         handle.consumer = consumer
@@ -317,12 +329,47 @@ class RunManager:
             handle.approval_broker.pause_pending()
         return True
 
-    def respond_approval(self, run_id: str, owner: str, call_id: str, approved: bool) -> bool:
+    def is_session_tool_allowed(
+        self,
+        owner: str,
+        thread_id: str,
+        workspace: str,
+        tool_name: str,
+    ) -> bool:
+        """查询当前活跃连接、会话与工作区内是否已授予该工具同类放行。"""
+        key = (owner, thread_id, workspace)
+        with self._lock:
+            return tool_name in self._session_approvals.get(key, ())
+
+    def grant_session_tool(
+        self,
+        owner: str,
+        thread_id: str,
+        workspace: str,
+        tool_name: str,
+    ) -> None:
+        """在当前活跃连接、会话与工作区内登记该工具的同类放行。"""
+        key = (owner, thread_id, workspace)
+        with self._lock:
+            self._session_approvals.setdefault(key, set()).add(tool_name)
+
+    def respond_approval(
+        self,
+        run_id: str,
+        owner: str,
+        call_id: str,
+        approved: bool,
+        *,
+        scope: str = "once",
+        modified_args: dict[str, Any] | None = None,
+    ) -> bool:
         """仅允许该 run 的所属连接响应仍待处理的授权请求。"""
         handle = self.get(run_id)
         if handle is None or handle.owner != owner or handle.approval_broker is None:
             return False
-        return handle.approval_broker.respond(call_id, approved)
+        return handle.approval_broker.respond(
+            call_id, approved, scope=scope, modified_args=modified_args,
+        )
 
     def adjust_plan(
         self,
@@ -364,6 +411,8 @@ class RunManager:
             self.cancel(handle.run_id, disconnect=True)
         with self._lock:
             consumers = list(self._consumers.pop(owner, ()))
+            for key in [k for k in self._session_approvals if k[0] == owner]:
+                self._session_approvals.pop(key, None)
         for consumer in consumers:
             consumer.close()
 

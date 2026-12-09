@@ -35,7 +35,12 @@ from runtime.events import ApprovalExpired, ApprovalRequest, BaseEvent
 from runtime.redaction import redact_sensitive_text, redact_value
 
 # TOOL_RISK_LEVELS：为授权事件附上该工具登记的风险等级。
-from agent.tools.risk import TOOL_RISK_LEVELS
+from agent.tools.risk import (
+    TOOL_RISK_LEVELS,
+    sanitize_modified_approval_args,
+    supports_approval_arg_edit,
+    supports_session_approval,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,10 +54,16 @@ class _PendingApproval:
     """一个尚未完成的工具授权请求在内存中的同步状态。
 
     approved：用户决定；None 表示还没有决定，True / False 分别表示允许 / 拒绝。
+    scope：用户授权范围；"once" 为仅本次，"session" 为本会话允许同类。
+    name：工具名称，用于在 respond 时校验可编辑参数白名单。
+    modified_args：用户在审批时微调后的参数字典。
     expires_at：轮到此调用时写入单调时钟的截止时间，排队期间保持为空。
     """
 
+    name: str = ""
     approved: bool | None = None
+    scope: str = "once"
+    modified_args: dict[str, Any] | None = None
     expires_at: float | None = None
 
 
@@ -72,7 +83,10 @@ class ApprovalBroker:
         pause_event: threading.Event | None = None,
         timeout: float = DEFAULT_APPROVAL_TIMEOUT_SECONDS,
         outcomes: dict[str, str] | None = None,
+        modified_args_out: dict[str, dict[str, Any]] | None = None,
         on_outcome: Callable[[str, str, str, str, float], None] | None = None,
+        is_session_allowed: Callable[[str], bool] | None = None,
+        on_session_grant: Callable[[str], None] | None = None,
     ) -> None:
         # run_id：授权属于哪一次 Agent 执行，客户端应在应答中原样返回。
         self.run_id = run_id
@@ -90,8 +104,11 @@ class ApprovalBroker:
         # AgentContext 持有该映射。工具中间件在 request 返回后读取它，
         # 从而区分拒绝、超时与取消，不能把三者都笼统当作“未批准”。
         self.outcomes = outcomes if outcomes is not None else {}
+        self.modified_args_out = modified_args_out if modified_args_out is not None else {}
         # 桌面运行传入持久化回调；测试和非托管调用可保持内存审批语义。
         self.on_outcome = on_outcome
+        self.is_session_allowed = is_session_allowed
+        self.on_session_grant = on_session_grant
 
         # call_id → _PendingApproval。只保留尚未完成的请求，不保存历史决定。
         self._pending: dict[str, _PendingApproval] = {}
@@ -114,7 +131,23 @@ class ApprovalBroker:
                 self.outcomes[call_id] = "cancelled"
             return False
 
-        pending = _PendingApproval()
+        # 同连接、同会话、同工作区内已显式授予同类放行且风险等级允许时，
+        # 不再弹出审批卡片，但仍写入批准审计记录。
+        if (
+            supports_session_approval(name)
+            and self.is_session_allowed is not None
+            and self.is_session_allowed(name)
+        ):
+            self.outcomes[call_id] = "approved"
+            logger.info(
+                "审批审计：run_id=%s call_id=%s tool=%s outcome=approved(session)",
+                self.run_id, call_id, redact_sensitive_text(name),
+            )
+            if self.on_outcome is not None:
+                self.on_outcome(self.run_id, call_id, name, "approved", time.time())
+            return True
+
+        pending = _PendingApproval(name=name)
         with self._turn:
             # 同一个 run 内 call_id 必须唯一；重复 id 无法安全地区分两次决定。
             if call_id in self._pending:
@@ -143,6 +176,8 @@ class ApprovalBroker:
                 name=name,
                 args=safe_args,
                 risk_level=TOOL_RISK_LEVELS[name],
+                allow_session=supports_session_approval(name),
+                editable_args=supports_approval_arg_edit(name),
             ))
             with self._turn:
                 while pending.approved is None and not self._interrupted():
@@ -160,6 +195,15 @@ class ApprovalBroker:
                         return False
                     outcome = "approved" if pending.approved is True else "rejected"
                     self.outcomes[call_id] = outcome
+                    if pending.approved is True and pending.modified_args is not None:
+                        self.modified_args_out[call_id] = dict(pending.modified_args)
+                    elif (
+                        pending.approved is True
+                        and pending.scope == "session"
+                        and supports_session_approval(name)
+                    ):
+                        if self.on_session_grant is not None:
+                            self.on_session_grant(name)
                     logger.info(
                         "审批审计：run_id=%s call_id=%s tool=%s outcome=%s",
                         self.run_id, call_id, redact_sensitive_text(name), outcome,
@@ -190,10 +234,19 @@ class ApprovalBroker:
                 # 上层闸门不会执行有副作用的 handler。
                 self.on_outcome(self.run_id, call_id, name, outcome, time.time())
 
-    def respond(self, call_id: str, approved: bool) -> bool:
-        """完成一个仍在等待的请求；未知或已处理的 call_id 返回 False。"""
+    def respond(
+        self,
+        call_id: str,
+        approved: bool,
+        *,
+        scope: str = "once",
+        modified_args: dict[str, Any] | None = None,
+    ) -> bool:
+        """完成一个仍在等待的请求；未知、已处理或含非法修改参数的请求返回 False。"""
         # 严格限定 JSON 布尔值；不把 0/1 或其他真值转换成授权决定。
         if type(approved) is not bool:
+            return False
+        if scope not in {"once", "session"}:
             return False
         with self._turn:
             if self._interrupted():
@@ -208,8 +261,17 @@ class ApprovalBroker:
             if time.monotonic() >= pending.expires_at:
                 return False
 
+            cleaned_args: dict[str, Any] | None = None
+            if approved and modified_args is not None:
+                try:
+                    cleaned_args = sanitize_modified_approval_args(pending.name, modified_args)
+                except ValueError:
+                    return False
+
             # 先写入决定，再通知工作线程，确保被唤醒时状态已经完整。
             pending.approved = approved
+            pending.scope = "once" if cleaned_args is not None else (scope if approved else "once")
+            pending.modified_args = cleaned_args
             self._turn.notify_all()
             return True
 

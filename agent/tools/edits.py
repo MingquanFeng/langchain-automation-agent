@@ -146,6 +146,9 @@ def _read_editable(path: str) -> tuple[Path | None, str | None, str]:
         return None, None, err
     if files_mod._is_sensitive_path(path, target):
         return None, None, "出于安全原因，不能编辑敏感配置或密钥文件。"
+    rule_err = files_mod._check_workspace_rule(target, write=True)
+    if rule_err:
+        return None, None, rule_err
     if not target.exists():
         return None, None, f"文件不存在：{path}。新建文件请使用 write_file。"
     if target.is_dir():

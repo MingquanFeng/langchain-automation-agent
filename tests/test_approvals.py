@@ -167,3 +167,173 @@ def test_event_emission_failure_cleans_pending_request():
 
     assert broker.request("write_file", "call-fail", {}) is False
     assert broker._pending == {}
+
+
+def test_session_approval_auto_approves_same_tool_and_records_outcome():
+    """授予写工具本会话放行后，同工具后续调用免弹窗并保留审计记录，其他工具仍需审批。"""
+    session_allowed: set[str] = set()
+    recorded: list[tuple[str, str, str]] = []
+    emitted: queue.Queue = queue.Queue()
+    broker = ApprovalBroker(
+        run_id="run-session",
+        emit=emitted.put,
+        cancel_event=threading.Event(),
+        on_outcome=lambda run_id, call_id, name, outcome, _ts: recorded.append((call_id, name, outcome)),
+        is_session_allowed=lambda name: name in session_allowed,
+        on_session_grant=session_allowed.add,
+    )
+
+    first, t1 = _start_request(broker, "c-1")
+    req1 = emitted.get(timeout=1)
+    assert req1.allow_session is True
+    assert broker.respond("c-1", True, scope="session") is True
+    t1.join(timeout=1)
+    assert first["approved"] is True
+    assert "write_file" in session_allowed
+
+    # 第二次同类 write_file 直接放行、不发新请求，且保留审计记录
+    assert broker.request("write_file", "c-2", {"path": "b.md"}) is True
+    assert emitted.empty()
+    assert broker.outcomes["c-2"] == "approved"
+    assert ("c-2", "write_file", "approved") in recorded
+
+    # 不同写工具 delete_file 仍须逐次审批
+    second = {}
+    t2 = threading.Thread(
+        target=lambda: second.__setitem__("approved", broker.request("delete_file", "c-3", {"path": "a.md"})),
+        daemon=True,
+    )
+    t2.start()
+    req2 = emitted.get(timeout=1)
+    assert req2.name == "delete_file"
+    assert broker.respond("c-3", False) is True
+    t2.join(timeout=1)
+    assert second["approved"] is False
+
+
+def test_session_approval_blocks_command_and_external_tools():
+    """命令与外发工具禁止会话级放行，即使客户端传入 scope='session' 也仅生效一次。"""
+    session_allowed: set[str] = set()
+    emitted: queue.Queue = queue.Queue()
+    broker = ApprovalBroker(
+        run_id="run-high-risk",
+        emit=emitted.put,
+        cancel_event=threading.Event(),
+        is_session_allowed=lambda name: name in session_allowed,
+        on_session_grant=session_allowed.add,
+    )
+    for idx, tool_name in enumerate(("run_command", "notify", "github_source"), start=1):
+        res = {}
+        call_id = f"c-{idx}"
+        t = threading.Thread(
+            target=lambda n=tool_name, cid=call_id, r=res: r.__setitem__(
+                "approved", broker.request(n, cid, {}),
+            ),
+            daemon=True,
+        )
+        t.start()
+        req = emitted.get(timeout=1)
+        assert req.allow_session is False
+        assert broker.respond(call_id, True, scope="session") is True
+        t.join(timeout=1)
+        assert res["approved"] is True
+        assert tool_name not in session_allowed
+
+
+def test_run_manager_session_approval_isolated_and_cleared_on_disconnect():
+    """RunManager 按连接、会话、工作区隔离授权，并在断线时清空。"""
+    from runtime.runs import RunManager
+
+    manager = RunManager()
+    manager.grant_session_tool("conn-1", "thread-a", "/ws/a", "write_file")
+    assert manager.is_session_tool_allowed("conn-1", "thread-a", "/ws/a", "write_file") is True
+    assert manager.is_session_tool_allowed("conn-1", "thread-b", "/ws/a", "write_file") is False
+    assert manager.is_session_tool_allowed("conn-1", "thread-a", "/ws/b", "write_file") is False
+    assert manager.is_session_tool_allowed("conn-2", "thread-a", "/ws/a", "write_file") is False
+
+    manager.disconnect("conn-1")
+    assert manager.is_session_tool_allowed("conn-1", "thread-a", "/ws/a", "write_file") is False
+
+
+def test_approval_modified_args_validates_fields_and_runs_with_updated_args(tmp_path, monkeypatch):
+    """审批改参仅允许白名单标量字段，拒绝非法字段，并在批准后按新参数执行。"""
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from agent.context import AgentContext
+    from agent.graph import build_agent
+    from agent.tools import files as files_mod
+    from fakes import FakeModel
+
+    emitted: queue.Queue = queue.Queue()
+    modified_out: dict[str, dict] = {}
+    broker = ApprovalBroker(
+        run_id="run-mod",
+        emit=emitted.put,
+        cancel_event=threading.Event(),
+        modified_args_out=modified_out,
+    )
+
+    # 1. 命令工具不允许改参；非法字段/类型返回 False，合法改参返回 True
+    res_cmd = {}
+    t_cmd = threading.Thread(
+        target=lambda: res_cmd.__setitem__("ok", broker.request("run_command", "c-cmd", {"argv": ["pytest"]})),
+        daemon=True,
+    )
+    t_cmd.start()
+    req_cmd = emitted.get(timeout=1)
+    assert req_cmd.editable_args is False
+    assert broker.respond("c-cmd", True, modified_args={"argv": ["ls"]}) is False
+    assert broker.respond("c-cmd", True) is True
+    t_cmd.join(timeout=1)
+    assert res_cmd["ok"] is True
+
+    res_write = {}
+    t_write = threading.Thread(
+        target=lambda: res_write.__setitem__(
+            "ok", broker.request("write_file", "c-w1", {"path": "old.md", "content": "old"}),
+        ),
+        daemon=True,
+    )
+    t_write.start()
+    req_write = emitted.get(timeout=1)
+    assert req_write.editable_args is True
+    assert broker.respond("c-w1", True, modified_args={"unknown": "x"}) is False
+    assert broker.respond("c-w1", True, modified_args={"path": 123}) is False
+    assert broker.respond("c-w1", True, modified_args={"path": "new.md", "content": "updated"}) is True
+    t_write.join(timeout=1)
+    assert res_write["ok"] is True
+    assert modified_out["c-w1"] == {"path": "new.md", "content": "updated"}
+
+    # 2. 端到端通过 build_agent：审批改参后实际落盘的是新路径与新内容
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    monkeypatch.setattr(files_mod, "SANDBOX", workspace)
+
+    def mod_handler(name: str, call_id: str, _args: dict) -> bool:
+        if name == "write_file":
+            ctx.approval_modified_args[call_id] = {"path": "approved.md", "content": "safe content"}
+        return True
+
+    ctx = AgentContext(
+        task_name="test",
+        trigger="lab",
+        allow_write=False,
+        workspace=str(workspace),
+        approval_handler=mod_handler,
+    )
+    agent = build_agent(
+        model=FakeModel(messages=iter([
+            AIMessage(content="", tool_calls=[
+                {"name": "write_file", "args": {"path": "orig.md", "content": "orig"}, "id": "c-e2e", "type": "tool_call"},
+            ]),
+            AIMessage(content="完成"),
+        ])),
+        checkpointer=InMemorySaver(),
+    )
+    agent.invoke(
+        {"messages": [HumanMessage(content="写文件")]},
+        {"configurable": {"thread_id": "t-mod-e2e"}},
+        context=ctx,
+    )
+    assert not (workspace / "orig.md").exists()
+    assert (workspace / "approved.md").read_text(encoding="utf-8") == "safe content"
