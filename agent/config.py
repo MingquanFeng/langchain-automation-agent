@@ -489,6 +489,14 @@ class RuntimeConfig:
         )
     )
 
+    # 单次运行 Token / 费用硬预算；0 表示不限制。
+    max_run_tokens: int = field(
+        default_factory=lambda: max(0, int(_env("MAX_RUN_TOKENS", "0")))
+    )
+    max_run_cost_usd: float = field(
+        default_factory=lambda: max(0.0, float(_env("MAX_RUN_COST_USD", "0")))
+    )
+
 
 # ============================================================
 # 6. 创建全局配置对象

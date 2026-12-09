@@ -23,6 +23,14 @@ function appendHighlightedCode(parent, source) {
   }
 }
 
+function renderMathInto(element, tex, displayMode) {
+  if (typeof globalThis.katex?.render === "function") {
+    globalThis.katex.render(tex, element, { displayMode, throwOnError: false });
+  } else {
+    element.textContent = tex;
+  }
+}
+
 export function appendInlineMarkdown(parent, text) {
   const pattern = /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\$[^$\n]+\$|\*[^*\n]+\*|_[^_\n]+_)/g;
   let offset = 0;
@@ -42,8 +50,12 @@ export function appendInlineMarkdown(parent, text) {
             ? "span"
             : "em",
     );
-    if (token.startsWith("$")) element.className = "math-inline";
-    element.textContent = content;
+    if (token.startsWith("$")) {
+      element.className = "math-inline";
+      renderMathInto(element, content, false);
+    } else {
+      element.textContent = content;
+    }
     parent.append(element);
     offset = match.index + token.length;
   }
@@ -125,7 +137,7 @@ export function renderMarkdown(text) {
       }
       const block = document.createElement("div");
       block.className = "math-block";
-      block.textContent = mathLines.join("\n");
+      renderMathInto(block, mathLines.join("\n"), true);
       fragment.append(block);
       continue;
     }

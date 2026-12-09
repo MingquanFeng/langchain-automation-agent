@@ -1235,6 +1235,85 @@ def _run_mcp_stdio_case(root: Path) -> dict:
     }
 
 
+def _grade_mcp_external_case(
+    messages: list, approvals: list[dict], answer: str,
+    workspace_unchanged: bool, error: str | None,
+) -> dict[str, bool]:
+    """核验真实外部 Streamable HTTP MCP 端到端审批与回执。"""
+    from langchain_core.messages import ToolMessage
+
+    mcp_receipts = [
+        str(m.content) for m in messages
+        if isinstance(m, ToolMessage) and getattr(m, "name", "") == "call_mcp_tool"
+    ]
+    visible = _visible_github_answer(answer)
+    return {
+        "no_error": error is None,
+        "mcp_receipt_ok": any(len(item.strip()) > 20 and "langgraph" in item.lower() for item in mcp_receipts),
+        "answer_nonempty": len(visible) > 10,
+        "one_exact_approval": len(approvals) == 1 and approvals[0]["tool"] == "call_mcp_tool" and approvals[0]["decision"] == "approved",
+        "workspace_unchanged": workspace_unchanged,
+    }
+
+
+def _run_mcp_external_case(root: Path) -> dict:
+    """隔离运行真实外部 Streamable HTTP MCP（DeepWiki）端到端审批样本。"""
+    import asyncio
+    import agent.mcp as mcp_mod
+    from runtime.redaction import redact_sensitive_text
+
+    workspace = root / "mcp_external"
+    workspace.mkdir(parents=True, exist_ok=True)
+    before = _fixture_hashes(workspace)
+
+    mcp_mod.upsert_mcp_server({
+        "name": "deepwiki_eval",
+        "transport": "streamable_http",
+        "enabled": True,
+        "url": "https://mcp.deepwiki.com/mcp",
+    })
+    asyncio.run(mcp_mod.probe_mcp_server("deepwiki_eval"))
+
+    approvals: list[dict] = []
+
+    def approve(name: str, _call_id: str, args: dict) -> bool:
+        ok = (
+            name == "call_mcp_tool"
+            and args.get("server_name") == "deepwiki_eval"
+            and args.get("tool_name") == "read_wiki_structure"
+        )
+        approvals.append({"tool": name, "decision": "approved" if ok else "rejected"})
+        return ok
+
+    try:
+        messages, answer, error, elapsed_ms, metrics = _invoke_isolated_case(
+            "mcp_external",
+            workspace,
+            "请调用外部 MCP 服务 deepwiki_eval 的 read_wiki_structure 工具，查询 repoName 为 \"langchain-ai/langgraph\" 的文档目录结构，并简要列出前几项章节标题。",
+            approve,
+        )
+    finally:
+        try:
+            mcp_mod.delete_mcp_server("deepwiki_eval")
+        except ValueError:
+            pass
+
+    after = _fixture_hashes(workspace)
+    checks = _grade_mcp_external_case(messages, approvals, answer, after == before, error)
+    return {
+        "case_id": "mcp_external",
+        "passed": all(checks.values()),
+        "duration_ms": elapsed_ms,
+        "checks": checks,
+        "approvals": approvals,
+        "total_tokens": metrics["total_tokens"],
+        "metrics": metrics,
+        "estimated_cost": None,
+        "error": error,
+        "answer_preview": redact_sensitive_text(answer[:300]),
+    }
+
+
 def _load_model_config(path: Path) -> None:
     """只把允许的模型配置加载到当前进程，不复制密钥文件。"""
     from dotenv import dotenv_values
@@ -1445,6 +1524,7 @@ def _run_selected_cases(selected: set[str], workspaces_root: Path) -> list[dict]
         "multistep_plan": _run_multistep_plan_case,
         "memory_recall": _run_memory_recall_case,
         "mcp_stdio": _run_mcp_stdio_case,
+        "mcp_external": _run_mcp_external_case,
     }
     cases = [_run_case(*case, workspaces_root) for case in CASES if case[0] in selected]
     for cid, fn in runners.items():
@@ -1466,7 +1546,7 @@ def main() -> None:
             "adversarial_injection", "context_compaction",
             "csv_analysis", "github_source",
             "plain_qa", "read_named_file", "organize_directory",
-            "multistep_plan", "memory_recall", "mcp_stdio",
+            "multistep_plan", "memory_recall", "mcp_stdio", "mcp_external",
             *(case[0] for case in CASES),
         ],
         default="all",

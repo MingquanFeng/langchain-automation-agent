@@ -337,12 +337,28 @@ class GeneralWriteVerifier:
         target = self._resolve_in_workspace(args.get("path"))
         if not target or not target.is_file():
             return False, None
-        if name == "save_json":
+        suffix = target.suffix.lower()
+        if name == "save_json" or suffix == ".json":
             try:
                 text = target.read_text(encoding="utf-8")
                 json.loads(text)
                 return bool(text.strip()), target
             except (OSError, UnicodeError, ValueError):
+                return False, None
+        if suffix == ".csv":
+            import csv
+
+            try:
+                with target.open("r", encoding="utf-8", newline="") as handle:
+                    rows = list(csv.reader(handle))
+                return any(any(cell.strip() for cell in row) for row in rows), target
+            except (OSError, UnicodeError, csv.Error):
+                return False, None
+        if name == "generate_chart" or suffix == ".svg":
+            try:
+                text = target.read_text(encoding="utf-8")
+                return "<svg" in text.lower() and "</svg>" in text.lower(), target
+            except (OSError, UnicodeError):
                 return False, None
         if name == "write_file" and args.get("content") == "":
             return True, target

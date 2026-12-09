@@ -81,6 +81,32 @@ def run_metrics(
     )
 
 
+@router.get("/runs/interrupted")
+def list_interrupted_runs(
+    scope: HistoryScope = "current",
+    limit: int = Query(default=10, ge=1, le=50),
+) -> dict:
+    """列出当前工作区内最新可续跑的中断/暂停运行记录（用于跨重启恢复提示）。"""
+    from runtime import server as server_mod
+
+    workspace = _history_workspace(scope)
+    store = server_mod.app.state.runtime_store
+    candidates = [
+        run for run in store.list_runs(limit=100, offset=0, workspace=workspace)
+        if run["status"] in {"interrupted", "paused"} and run["trigger"] == "api"
+    ]
+    items: list[dict] = []
+    for run in candidates:
+        if not store.is_latest_thread_run(run["run_id"], run["thread_id"]):
+            continue
+        takeover = get_run_takeover(run["run_id"], scope=scope)
+        if takeover["can_takeover_resume"]:
+            items.append(takeover)
+        if len(items) >= limit:
+            break
+    return {"items": items}
+
+
 @router.get("/runs/{run_id}")
 def get_agent_run(run_id: str, scope: HistoryScope = "current") -> dict:
     """断线后按 ID 查询真实落库状态，不依据断线时的客户端推测。"""
@@ -123,6 +149,23 @@ def list_artifacts() -> list[dict]:
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_PREVIEW_CHARS = 65_536
+MAX_MEDIA_PREVIEW_BYTES = 8 * 1024 * 1024
+
+_MEDIA_MIME_TYPES = {
+    ".png": ("image", "image/png"),
+    ".jpg": ("image", "image/jpeg"),
+    ".jpeg": ("image", "image/jpeg"),
+    ".gif": ("image", "image/gif"),
+    ".webp": ("image", "image/webp"),
+    ".svg": ("image", "image/svg+xml"),
+    ".mp3": ("audio", "audio/mpeg"),
+    ".wav": ("audio", "audio/wav"),
+    ".ogg": ("audio", "audio/ogg"),
+    ".m4a": ("audio", "audio/mp4"),
+    ".mp4": ("video", "video/mp4"),
+    ".webm": ("video", "video/webm"),
+    ".mov": ("video", "video/quicktime"),
+}
 
 
 class WorkspaceUploadRequest(BaseModel):
@@ -153,6 +196,21 @@ def preview_artifact(path: str = Query(..., min_length=1, max_length=512)) -> di
 
         suffix = resolved.suffix.lower()
         rel = resolved.relative_to(root).as_posix()
+        if suffix in _MEDIA_MIME_TYPES:
+            kind, mime_type = _MEDIA_MIME_TYPES[suffix]
+            size_bytes = resolved.stat().st_size
+            if size_bytes > MAX_MEDIA_PREVIEW_BYTES:
+                raise HTTPException(status_code=413, detail="媒体文件超过 8 MiB 预览上限")
+            encoded = base64.b64encode(resolved.read_bytes()).decode("ascii")
+            return {
+                "name": resolved.name,
+                "relative_path": rel,
+                "kind": kind,
+                "mime_type": mime_type,
+                "data_url": f"data:{mime_type};base64,{encoded}",
+                "content": "",
+                "truncated": False,
+            }
         if suffix == ".docx":
             kind, raw = "docx", files_mod.read_docx.func(rel)
         elif suffix == ".xlsx":
@@ -364,6 +422,23 @@ def get_run_trace(run_id: str, scope: HistoryScope = "current") -> dict:
         "run": run,
         "calls": store.get_run_calls(run_id, workspace=workspace),
         "approvals": store.get_run_approvals(run_id, workspace=workspace),
+        "context_debug": store.get_run_context_debug(run_id, workspace=workspace),
+    }
+
+
+@router.get("/runs/{run_id}/context")
+def get_run_context(run_id: str, scope: HistoryScope = "current") -> dict:
+    """查看单次运行的上下文调试快照（系统提示词、记忆注入、压缩与预算）。"""
+    from runtime import server as server_mod
+
+    workspace = _history_workspace(scope)
+    store = server_mod.app.state.runtime_store
+    run = store.get_run(run_id, workspace=workspace)
+    if run is None:
+        raise HTTPException(status_code=404, detail="此范围内没有该运行记录")
+    return {
+        "run_id": run_id,
+        "context_debug": store.get_run_context_debug(run_id, workspace=workspace),
     }
 
 

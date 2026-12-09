@@ -21,6 +21,8 @@ const settingsDialog = $("#settingsDialog");
 const themeSelect = $("#themeSelect");
 const memoryDialog = $("#memoryDialog");
 const memoryScope = $("#memoryScope");
+const memorySearchInput = $("#memorySearchInput");
+const clearMemoriesButton = $("#clearMemoriesButton");
 const memoryStatus = $("#memoryStatus");
 const memoryList = $("#memoryList");
 const memoryForm = $("#memoryForm");
@@ -590,7 +592,7 @@ function renderMemories() {
     head.className = "memory-item-head";
     const badge = document.createElement("span");
     badge.className = "memory-badge";
-    badge.textContent = record.memory_type === "preference" ? "偏好" : "事实";
+    badge.textContent = `${record.memory_type === "preference" ? "偏好" : "事实"}${record.disabled ? " · 已禁用" : ""}`;
     const time = document.createElement("span");
     time.className = "memory-item-time";
     time.textContent = `更新于 ${formatRunDate(record.updated_at)}`;
@@ -619,6 +621,11 @@ function renderMemories() {
 
     const actions = document.createElement("div");
     actions.className = "memory-item-actions";
+    const toggle = document.createElement("button");
+    toggle.className = "memory-action";
+    toggle.type = "button";
+    toggle.textContent = record.disabled ? "启用" : "禁用";
+    toggle.addEventListener("click", () => void toggleMemoryDisabled(record, toggle));
     const edit = document.createElement("button");
     edit.className = "memory-action";
     edit.type = "button";
@@ -629,7 +636,7 @@ function renderMemories() {
     remove.type = "button";
     remove.textContent = "删除";
     remove.addEventListener("click", () => void removeMemory(record, remove));
-    actions.append(edit, remove);
+    actions.append(toggle, edit, remove);
 
     item.append(head, content, meta, actions);
     memoryList.append(item);
@@ -640,8 +647,9 @@ async function loadMemories() {
   memoryStatus.textContent = "正在加载…";
   memoryList.setAttribute("aria-busy", "true");
   try {
+    const query = memorySearchInput?.value.trim() || "";
     const response = await serviceFetch(
-      `/memories?scope=${encodeURIComponent(memoryScope.value)}&limit=100&offset=0`,
+      `/memories?scope=${encodeURIComponent(memoryScope.value)}&limit=100&offset=0&query=${encodeURIComponent(query)}`,
     );
     if (!response.ok) throw await apiError(response, "读取长期记忆失败");
     const result = await response.json();
@@ -728,6 +736,65 @@ async function removeMemory(record, button) {
     await loadMemories();
   } catch (error) {
     memoryStatus.textContent = error.message;
+  }
+}
+
+async function toggleMemoryDisabled(record, button) {
+  button.disabled = true;
+  memoryStatus.textContent = record.disabled ? "正在启用…" : "正在禁用…";
+  try {
+    const response = await serviceFetch(
+      `/memories/${encodeURIComponent(record.id)}/disabled`,
+      {
+        method: "PATCH",
+        body: {
+          scope: memoryScope.value,
+          disabled: !record.disabled,
+          expected_revision: Number(record.revision),
+        },
+      },
+    );
+    if (!response.ok) {
+      const error = await apiError(response, "更新记忆状态失败");
+      if (response.status === 409) await loadMemories();
+      throw error;
+    }
+    await loadMemories();
+  } catch (error) {
+    memoryStatus.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function clearMemoriesInScope() {
+  if (clearMemoriesButton.dataset.confirming !== "true") {
+    clearMemoriesButton.dataset.confirming = "true";
+    clearMemoriesButton.textContent = "确认全清";
+    window.setTimeout(() => {
+      if (clearMemoriesButton.isConnected) {
+        clearMemoriesButton.dataset.confirming = "false";
+        clearMemoriesButton.textContent = "全清";
+      }
+    }, 4000);
+    return;
+  }
+  clearMemoriesButton.disabled = true;
+  clearMemoriesButton.dataset.confirming = "false";
+  clearMemoriesButton.textContent = "全清";
+  memoryStatus.textContent = "正在清空…";
+  try {
+    const response = await serviceFetch(
+      `/memories?scope=${encodeURIComponent(memoryScope.value)}&confirm=true`,
+      { method: "DELETE" },
+    );
+    if (!response.ok) throw await apiError(response, "清空长期记忆失败");
+    resetMemoryForm();
+    await loadMemories();
+  } catch (error) {
+    memoryStatus.textContent = error.message;
+  } finally {
+    clearMemoriesButton.disabled = false;
   }
 }
 
@@ -1112,12 +1179,30 @@ async function loadApprovalsForRun(run, container, scope = "current") {
 
 async function loadCallsForRun(run, container, scope = "current") {
   try {
-    const response = await serviceFetch(historyPath(`/runs/${encodeURIComponent(run.run_id)}/calls`, scope));
-    if (!response.ok) throw await apiError(response, "读取调用记录失败");
-    const calls = await response.json();
+    const [callsResp, ctxResp] = await Promise.all([
+      serviceFetch(historyPath(`/runs/${encodeURIComponent(run.run_id)}/calls`, scope)),
+      serviceFetch(historyPath(`/runs/${encodeURIComponent(run.run_id)}/context`, scope)),
+    ]);
+    if (!callsResp.ok) throw await apiError(callsResp, "读取调用记录失败");
+    const calls = await callsResp.json();
+    const ctxData = ctxResp.ok ? await ctxResp.json().catch(() => ({})) : {};
     container.replaceChildren();
+    if (ctxData.context_debug) {
+      const dbg = ctxData.context_debug;
+      const box = document.createElement("pre");
+      box.className = "memory-item-content";
+      box.textContent = [
+        `上下文调试：估算输入 ${dbg.estimated_input_tokens ?? "未知"} / 预算 ${dbg.budget_tokens ?? "未知"} tokens`,
+        `系统提示：${dbg.system_chars ?? 0} 字符（约 ${dbg.system_tokens_approx ?? 0} tokens） · 可用工具 ${dbg.available_tools_count ?? 0} 个`,
+        `注入情况：Skill=${dbg.skill_injected ? `${dbg.skill_chars} 字符` : "无"} · MCP=${dbg.mcp_injected ? `${dbg.mcp_chars} 字符` : "无"} · 记忆=${dbg.memory_injected ? `${dbg.memory_chars} 字符` : "无"}`,
+        `消息压缩：原始 ${dbg.raw_messages_count ?? 0} 条 → 发送 ${dbg.sent_messages_count ?? 0} 条 · ${dbg.compacted ? `已压缩（摘要 ${dbg.compacted_summary_chars ?? 0} 字符）` : "未压缩"}`,
+      ].join("\n");
+      container.append(box);
+    }
     if (!calls.length) {
-      container.textContent = "没有逐次调用记录；旧运行可能未记录。";
+      const empty = document.createElement("div");
+      empty.textContent = "没有逐次调用记录；旧运行可能未记录。";
+      container.append(empty);
       return;
     }
     for (const call of calls) {
@@ -2855,7 +2940,28 @@ async function openArtifactPreview(targetPath) {
     if (!resp.ok) throw new Error(data.detail || "预览失败");
     artifactPreviewTitle.textContent = data.name || "成果预览";
     artifactPreviewMeta.textContent = `${data.relative_path} · ${data.kind}${data.truncated ? "（已截断）" : ""}`;
-    if (data.kind === "markdown" && typeof renderMarkdown === "function") {
+    if (data.kind === "image" && data.data_url) {
+      const img = document.createElement("img");
+      img.src = data.data_url;
+      img.alt = data.name || "图片预览";
+      img.style.maxWidth = "100%";
+      img.style.maxHeight = "70vh";
+      img.style.objectFit = "contain";
+      artifactPreviewBody.replaceChildren(img);
+    } else if (data.kind === "audio" && data.data_url) {
+      const audio = document.createElement("audio");
+      audio.controls = true;
+      audio.src = data.data_url;
+      audio.style.width = "100%";
+      artifactPreviewBody.replaceChildren(audio);
+    } else if (data.kind === "video" && data.data_url) {
+      const video = document.createElement("video");
+      video.controls = true;
+      video.src = data.data_url;
+      video.style.maxWidth = "100%";
+      video.style.maxHeight = "70vh";
+      artifactPreviewBody.replaceChildren(video);
+    } else if (data.kind === "markdown" && typeof renderMarkdown === "function") {
       const box = document.createElement("div");
       box.className = "message-markdown";
       box.replaceChildren(renderMarkdown(data.content || ""));
@@ -3029,6 +3135,12 @@ memoryDialog.addEventListener("close", resetMemoryForm);
 memoryScope.addEventListener("change", () => {
   resetMemoryForm();
   void loadMemories();
+});
+memorySearchInput.addEventListener("input", () => {
+  void loadMemories();
+});
+clearMemoriesButton.addEventListener("click", () => {
+  void clearMemoriesInScope();
 });
 newMemoryButton.addEventListener("click", () => {
   resetMemoryForm();

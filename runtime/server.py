@@ -11,6 +11,7 @@ from secrets import compare_digest
 from urllib.parse import unquote
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.cors import CORSMiddleware
@@ -132,7 +133,10 @@ async def authorize_desktop_http(request: Request, call_next):
     scheme, _, credential = header.partition(" ")
     if scheme.lower() != "bearer" or not access.accepts(credential):
         return JSONResponse(
-            {"detail": "需要桌面服务凭证"},
+            {
+                "detail": "需要桌面服务凭证",
+                "error": {"code": "AUTH_REQUIRED", "message": "需要桌面服务凭证", "status": 401},
+            },
             status_code=401,
             headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"},
         )
@@ -142,7 +146,12 @@ async def authorize_desktop_http(request: Request, call_next):
     try:
         workspace = resolve_workspace(requested_workspace, managed=True)
     except ValueError as exc:
-        return JSONResponse({"detail": str(exc)}, status_code=400, headers={"Cache-Control": "no-store"})
+        msg = str(exc)
+        return JSONResponse(
+            {"detail": msg, "error": {"code": "INVALID_WORKSPACE", "message": msg, "status": 400}},
+            status_code=400,
+            headers={"Cache-Control": "no-store"},
+        )
     with workspace_scope(workspace):
         response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
@@ -152,9 +161,47 @@ async def authorize_desktop_http(request: Request, call_next):
 app.add_middleware(
     CORSMiddleware,
     allow_origins=DESKTOP_ORIGINS,
-    allow_methods=["GET", "POST", "PUT", "DELETE"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     allow_headers=["*"],
 )
+
+
+_HTTP_ERROR_CODES = {
+    400: "BAD_REQUEST",
+    401: "AUTH_REQUIRED",
+    403: "FORBIDDEN",
+    404: "NOT_FOUND",
+    409: "CONFLICT",
+    413: "PAYLOAD_TOO_LARGE",
+    422: "VALIDATION_ERROR",
+    500: "INTERNAL_ERROR",
+    503: "SERVICE_UNAVAILABLE",
+}
+
+
+@app.exception_handler(HTTPException)
+async def unified_http_exception_handler(_request: Request, exc: HTTPException) -> JSONResponse:
+    """统一 HTTP 业务错误码封装，同时保留 detail 字段兼容旧调用方。"""
+    detail = exc.detail
+    message = detail if isinstance(detail, str) else str(detail)
+    code = _HTTP_ERROR_CODES.get(exc.status_code, f"HTTP_{exc.status_code}")
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": detail, "error": {"code": code, "message": message, "status": exc.status_code}},
+        headers=getattr(exc, "headers", None),
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def unified_validation_exception_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    """统一参数校验失败的业务错误码。"""
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": exc.errors(),
+            "error": {"code": "VALIDATION_ERROR", "message": "请求参数校验失败", "status": 422},
+        },
+    )
 
 
 @app.get("/health")

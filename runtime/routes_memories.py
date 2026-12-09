@@ -13,9 +13,11 @@ from agent.memory import (
     MemoryConflictError,
     MemoryNotFoundError,
     MemoryValidationError,
+    clear_memory_records,
     delete_memory_record,
     list_memory_records,
     save_memory_record,
+    set_memory_disabled,
 )
 
 logger = logging.getLogger(__name__)
@@ -32,6 +34,16 @@ class MemoryWriteRequest(BaseModel):
     content: str = Field(min_length=1, max_length=MAX_MEMORY_CONTENT_CHARS)
     expiration_policy: Literal["never", "30_days", "90_days", "365_days"] = "never"
     expected_revision: int | None = Field(default=None, ge=1)
+
+
+class MemoryDisableRequest(BaseModel):
+    """PATCH /memories/{id}/disabled 的禁用/启用请求。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scope: Literal["user", "project"] = "project"
+    disabled: bool
+    expected_revision: int = Field(ge=1)
 
 
 def _agent_memory_store():
@@ -53,14 +65,18 @@ def list_memories_api(
     scope: Literal["user", "project"] = Query(default="project"),
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    query: str = Query(default="", max_length=200),
+    include_disabled: bool = Query(default=True),
 ) -> dict:
-    """分页查看用户明确保存的当前用户级或项目级长期记忆。"""
+    """分页查看用户明确保存的当前用户级或项目级长期记忆，支持 FTS/词项检索。"""
     try:
         return list_memory_records(
             _agent_memory_store(),
             scope=scope,
             limit=limit,
             offset=offset,
+            query=query,
+            include_disabled=include_disabled,
         )
     except MemoryValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -148,3 +164,34 @@ def delete_memory_api(
     if not deleted:
         raise HTTPException(status_code=404, detail="长期记忆不存在")
     return {"id": memory_id, "scope": scope, "deleted": True}
+
+
+@router.patch("/memories/{memory_id}/disabled")
+def set_memory_disabled_api(memory_id: str, req: MemoryDisableRequest) -> dict:
+    """启用或禁用指定长期记忆；禁用后不注入模型上下文。"""
+    try:
+        return set_memory_disabled(
+            _agent_memory_store(),
+            scope=req.scope,
+            memory_id=memory_id,
+            disabled=req.disabled,
+            expected_revision=req.expected_revision,
+        )
+    except MemoryConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except MemoryNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except MemoryValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.delete("/memories")
+def clear_memories_api(
+    scope: Literal["user", "project"] = Query(default="project"),
+    confirm: bool = Query(default=False),
+) -> dict:
+    """全清指定作用域的长期记忆，必须显式传 confirm=true。"""
+    if not confirm:
+        raise HTTPException(status_code=400, detail="全清长期记忆必须显式确认（confirm=true）")
+    deleted_count = clear_memory_records(_agent_memory_store(), scope=scope)
+    return {"scope": scope, "deleted_count": deleted_count}

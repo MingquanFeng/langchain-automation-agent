@@ -6,6 +6,8 @@
   <meta name="theme-color" content="#f3f5f8">
   <title>阿序 · Axu</title>
   <link rel="stylesheet" href="./workbench.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
 </head>
 <body>
   <script>if (window.parent !== window) document.documentElement.classList.add("embedded");</script>
@@ -518,8 +520,10 @@
             <option value="user">所有项目</option>
           </select>
         </label>
+        <input id="memorySearchInput" type="search" placeholder="检索记忆…" aria-label="检索长期记忆">
         <span class="memory-status" id="memoryStatus" role="status" aria-live="polite"></span>
         <button id="newMemoryButton" type="button">新增记忆</button>
+        <button id="clearMemoriesButton" type="button">全清</button>
       </div>
       <div class="memory-content">
         <form class="memory-form" id="memoryForm" hidden>

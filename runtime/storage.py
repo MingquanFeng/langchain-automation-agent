@@ -241,7 +241,7 @@ class RuntimeStore:
                 ):
                     if name not in run_columns:
                         connection.execute(f"ALTER TABLE agent_runs ADD COLUMN {name} INTEGER")
-                for name in ("model_provider", "model_name"):
+                for name in ("model_provider", "model_name", "context_debug_json"):
                     if name not in run_columns:
                         connection.execute(f"ALTER TABLE agent_runs ADD COLUMN {name} TEXT")
                 connection.execute(
@@ -693,6 +693,7 @@ class RuntimeStore:
         finished_at: float | None = None,
         verified_report_path: str | None = None,
         metrics: dict[str, int | None] | None = None,
+        context_debug: dict | None = None,
     ) -> bool:
         """更新运行终态与结果。
 
@@ -710,6 +711,7 @@ class RuntimeStore:
         self.initialize()
         metrics = metrics or {}
         completed_at = finished_at if finished_at is not None else time.time()
+        debug_json = json.dumps(context_debug, ensure_ascii=False) if context_debug else None
         with self._connect() as connection:
             cursor = connection.execute(
                 """
@@ -719,7 +721,8 @@ class RuntimeStore:
                     message_count = ?, finished_at = ?, verified_report_path = ?,
                     model_calls = ?, model_errors = ?, model_duration_ms = ?,
                     input_tokens = ?, output_tokens = ?, total_tokens = ?,
-                    tool_calls = ?, tool_errors = ?, tool_duration_ms = ?
+                    tool_calls = ?, tool_errors = ?, tool_duration_ms = ?,
+                    context_debug_json = COALESCE(?, context_debug_json)
                 WHERE run_id = ?
                   AND status = 'running'
                 """,
@@ -732,6 +735,7 @@ class RuntimeStore:
                         "model_calls", "model_errors", "model_duration_ms", "input_tokens",
                         "output_tokens", "total_tokens", "tool_calls", "tool_errors", "tool_duration_ms",
                     )),
+                    debug_json,
                     run_id,
                 ),
             )
@@ -1335,6 +1339,23 @@ class RuntimeStore:
                 (run_id, *params),
             ).fetchone()
         return self._serialize_run(row) if row is not None else None
+
+    def get_run_context_debug(self, run_id: str, *, workspace: str | None = None) -> dict | None:
+        """读取单次运行的上下文调试快照。"""
+        self.initialize()
+        scope, params = self._run_scope(workspace)
+        with self._connect() as connection:
+            row = connection.execute(
+                f"SELECT context_debug_json FROM agent_runs WHERE run_id = ? AND {scope}",
+                (run_id, *params),
+            ).fetchone()
+        if row is None or not row["context_debug_json"]:
+            return None
+        try:
+            parsed = json.loads(row["context_debug_json"])
+            return parsed if isinstance(parsed, dict) else None
+        except ValueError:
+            return None
 
     def list_verified_reports(self, *, workspace: str, limit: int = 50, offset: int = 0) -> list[dict]:
         """只列当前工作目录内已通过系统核验的报告来源。"""

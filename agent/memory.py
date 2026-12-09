@@ -420,6 +420,7 @@ def _serialize_memory_item(item: object, scope: MemoryScope) -> dict[str, Any]:
         "updated_source": value.get("updated_source", "legacy"),
         "expiration_policy": value.get("expiration_policy", "never"),
         "expires_at": value.get("expires_at"),
+        "disabled": bool(value.get("disabled", False)),
         "revision": _memory_revision(value),
         "created_at": _iso_timestamp(getattr(item, "created_at", None)),
         "updated_at": _iso_timestamp(getattr(item, "updated_at", None)),
@@ -472,14 +473,59 @@ def _active_namespace_items(
 # 7. 长期记忆 CRUD
 # ============================================================
 
+def _fts_rank_items(items: list[object], query: str) -> list[object]:
+    """用内存 SQLite FTS5 + 词项/子串打分检索长期记忆，兼容中英文查询。"""
+    import sqlite3
+
+    cleaned = query.strip()
+    if not cleaned or not items:
+        return items
+
+    fts_scores: dict[int, float] = {}
+    fts_query = " OR ".join(f'"{tok}"' for tok in re.findall(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]+", cleaned) if tok)
+    if fts_query:
+        try:
+            conn = sqlite3.connect(":memory:")
+            conn.execute("CREATE VIRTUAL TABLE mem_fts USING fts5(idx UNINDEXED, content, tokenize='unicode61')")
+            conn.executemany(
+                "INSERT INTO mem_fts(idx, content) VALUES (?, ?)",
+                [(idx, str(_memory_value(item).get("content", ""))) for idx, item in enumerate(items)],
+            )
+            for idx, rank in conn.execute(
+                "SELECT idx, bm25(mem_fts) FROM mem_fts WHERE mem_fts MATCH ? ORDER BY rank",
+                (fts_query,),
+            ):
+                fts_scores[int(idx)] = max(0.1, 10.0 - float(rank))
+            conn.close()
+        except sqlite3.Error:
+            fts_scores.clear()
+
+    query_terms = _memory_terms(cleaned)
+    lowered = cleaned.lower()
+    ranked: list[tuple[float, int, object]] = []
+    for idx, item in enumerate(items):
+        content = str(_memory_value(item).get("content", ""))
+        score = fts_scores.get(idx, 0.0)
+        if lowered in content.lower():
+            score += 20.0
+        if query_terms:
+            score += len(query_terms & _memory_terms(content)) * 5.0
+        if score > 0:
+            ranked.append((score, idx, item))
+    ranked.sort(key=lambda entry: (-entry[0], entry[1]))
+    return [entry[2] for entry in ranked]
+
+
 def list_memory_records(
     store: BaseStore,
     *,
     scope: MemoryScope,
     limit: int = 50,
     offset: int = 0,
+    query: str = "",
+    include_disabled: bool = True,
 ) -> dict[str, Any]:
-    """分页列出当前用户或当前项目的长期记忆。"""
+    """分页列出当前用户或当前项目的长期记忆，支持 FTS/词项检索与禁用过滤。"""
     if not 1 <= limit <= 100:
         raise MemoryValidationError("limit 必须在 1 到 100 之间")
     if offset < 0:
@@ -490,6 +536,10 @@ def list_memory_records(
     # 与修改并发时把刚刚续期的记录误删。
     with _MEMORY_WRITE_LOCK:
         items = _active_namespace_items(store, namespace, now=_utc_now())
+    if not include_disabled:
+        items = [item for item in items if not _memory_value(item).get("disabled", False)]
+    if query.strip():
+        items = _fts_rank_items(items, query)
     page = items[offset : offset + limit]
     records = [
         _serialize_memory_item(item, scope)
@@ -527,6 +577,8 @@ def relevant_memory_context(store: BaseStore, query: str) -> str:
         for scope, namespace in (("user", namespaces.user), ("project", namespaces.project)):
             for item in _active_namespace_items(store, namespace, now=now):
                 value = _memory_value(item)
+                if value.get("disabled", False):
+                    continue
                 content = value.get("content")
                 if not isinstance(content, str) or not content.strip():
                     continue
@@ -619,6 +671,7 @@ def save_memory_record(
                 "updated_source": normalized_source,
                 "expiration_policy": normalized_expiration,
                 "expires_at": _expiration_deadline(normalized_expiration, now=now),
+                "disabled": False if memory_id is None else bool(existing_value.get("disabled", False)),
                 "revision": revision,
             },
         )
@@ -652,3 +705,54 @@ def delete_memory_record(
             raise MemoryConflictError("长期记忆已被修改，请刷新后重试")
         store.delete(namespace, resolved_id)
         return True
+
+
+def set_memory_disabled(
+    store: BaseStore,
+    *,
+    scope: MemoryScope,
+    memory_id: str,
+    disabled: bool,
+    expected_revision: int | None,
+) -> dict[str, Any]:
+    """按修订号启用或禁用一条长期记忆；禁用后保留记录但不注入模型上下文。"""
+    namespace = _memory_namespace(scope)
+    resolved_id = _normalize_memory_id(memory_id)
+    revision_seen = _normalize_expected_revision(expected_revision)
+    now = _utc_now()
+    with _MEMORY_WRITE_LOCK:
+        item = store.get(namespace, resolved_id)
+        if item is None:
+            raise MemoryNotFoundError("要修改的长期记忆不存在")
+        value = _memory_value(item)
+        if _is_expired(value, now=now):
+            store.delete(namespace, resolved_id)
+            raise MemoryNotFoundError("要修改的长期记忆不存在或已过期")
+        current_revision = _memory_revision(value)
+        if revision_seen != current_revision:
+            raise MemoryConflictError("长期记忆已被修改，请刷新后重试")
+        updated_value = {
+            **value,
+            "disabled": bool(disabled),
+            "updated_source": "settings",
+            "revision": current_revision + 1,
+        }
+        store.put(namespace, resolved_id, updated_value)
+        updated = store.get(namespace, resolved_id)
+        if updated is None:
+            raise RuntimeError("长期记忆更新后无法读取")
+        return _serialize_memory_item(updated, scope)
+
+
+def clear_memory_records(store: BaseStore, *, scope: MemoryScope) -> int:
+    """清空当前作用域的全部长期记忆，返回删除条数。"""
+    namespace = _memory_namespace(scope)
+    with _MEMORY_WRITE_LOCK:
+        items = _exact_namespace_items(store, namespace)
+        deleted = 0
+        for item in items:
+            key = str(getattr(item, "key", ""))
+            if key:
+                store.delete(namespace, key)
+                deleted += 1
+        return deleted

@@ -52,6 +52,10 @@ class TaskPausedError(RuntimeError):
     """安全边界暂停信号；不回滚已完成操作，等待人工接管或继续。"""
 
 
+class RunBudgetExceededError(RuntimeError):
+    """单次运行达到 Token 或费用硬预算上限。"""
+
+
 def check_cancelled(ctx) -> None:
     """在模型和工具的调用边界检查取消；无上下文的旧调用保持兼容。"""
     event = getattr(ctx, "cancel_event", None)
@@ -487,6 +491,10 @@ class AgentContext:
         repr=False,
         compare=False,
     )
+    # 单次运行硬预算覆盖与上下文调试快照；不写入 Checkpointer。
+    max_run_tokens: int | None = field(default=None, repr=False, compare=False)
+    max_run_cost_usd: float | None = field(default=None, repr=False, compare=False)
+    context_debug: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
 
 def resolve_runtime_store(ctx: object | None = None) -> Any:

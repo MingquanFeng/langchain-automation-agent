@@ -65,6 +65,7 @@ class ResumeCommand(WSCommand):
     thread_id: Annotated[str, StringConstraints(min_length=1, max_length=256)]
     workspace: Annotated[str, StringConstraints(min_length=1, max_length=4096)] | None = None
     instruction: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10_000)] | None = None
+    takeover: bool = False
     plan_todos: list[dict] | None = None
     plan_version: int | None = None
 
@@ -502,7 +503,7 @@ async def _handle_run_resume(
         await queue.put(RunError(run_id="", message="该任务仍有未完成的多文件写入组，请先核对或恢复文件后再继续。"))
         return
 
-    takeover = bool(command.instruction)
+    takeover = bool(command.instruction) or command.takeover
     baseline_warnings = store.get_run_baseline_warnings(command.source_run_id, workspace=workspace)
     if not takeover:
         if baseline_warnings:
@@ -545,7 +546,9 @@ async def _handle_run_resume(
         conn_id=conn_id,
         agent=agent,
         store=store,
-        instruction=command.instruction or source["instruction"],
+        instruction=command.instruction or (
+            "继续完成未竟任务，先核对当前状态与已完成步骤。" if takeover else source["instruction"]
+        ),
         task_name=source["task_name"],
         thread_id=command.thread_id,
         workspace=workspace,
@@ -611,6 +614,7 @@ def _record_terminal_event(store, event: BaseEvent, ctx: AgentContext | None = N
             verified_report_path=(verification.path if verification is not None
                                   and verification.status == "passed" else None),
             metrics=ctx.metrics.snapshot() if ctx is not None else None,
+            context_debug=ctx.context_debug if ctx is not None and ctx.context_debug else None,
         )
     except Exception:
         logger.exception("无法保存 Agent 运行结果：%s", event.run_id)

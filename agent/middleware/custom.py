@@ -43,7 +43,8 @@ from langchain_core.messages.utils import count_tokens_approximately
 from langgraph.runtime import Runtime
 
 # AgentContext：单次调用的运行时上下文结构，见 agent/context.py。
-from ..context import AgentContext, check_paused
+from ..config import MODEL, RUNTIME
+from ..context import AgentContext, RunBudgetExceededError, check_paused
 from ..memory import relevant_memory_context
 from ..tools.risk import TOOL_RISK_LEVELS, decide_tool_permission
 from ..mcp import mcp_context_for
@@ -304,9 +305,10 @@ class ContextInjectionMiddleware(AgentMiddleware):
                        if isinstance(message, HumanMessage) and isinstance(message.content, str)), None)
         # 只按本轮用户指令选择已启用 Skill。工具结果与普通文件
         # 都不能决定加载什么系统级说明，也不会写入会话历史。
-        if latest is not None:
-            extra += skill_context_for(latest.content, workspace=ctx.workspace)
-        extra += mcp_context_for()
+        skill_part = skill_context_for(latest.content, workspace=ctx.workspace) if latest is not None else ""
+        extra += skill_part
+        mcp_part = mcp_context_for()
+        extra += mcp_part
         if ctx.single_install:
             extra += (
                 "\n本轮只调用一次 install_python_dependency。该工具会先展示实际解释器、"
@@ -323,10 +325,12 @@ class ContextInjectionMiddleware(AgentMiddleware):
                 if rules.instructions:
                     rule_lines.append("项目说明：" + rules.instructions)
                 extra += "\n".join(rule_lines)
+        memory_part = ""
         if request.runtime.store is not None and latest is not None:
             try:
                 with workspace_scope(ctx.workspace):
-                    extra += relevant_memory_context(request.runtime.store, latest.content)
+                    memory_part = relevant_memory_context(request.runtime.store, latest.content)
+                    extra += memory_part
             except Exception:
                 # Store 暂时不可读时继续当前任务；不退回其他工作目录的记忆。
                 logger.exception("读取相关长期记忆失败，本轮跳过注入")
@@ -371,6 +375,28 @@ class ContextInjectionMiddleware(AgentMiddleware):
             )
         ]
         compacted_messages = _compact_messages_for_budget(filtered_messages, system_message)
+        summary_msg = next(
+            (m for m in compacted_messages if isinstance(m, HumanMessage) and m.name == "context_summary"),
+            None,
+        )
+        ctx.context_debug = {
+            "system_chars": len(system_message.text or ""),
+            "system_tokens_approx": count_tokens_approximately([system_message]),
+            "skill_injected": bool(skill_part),
+            "skill_chars": len(skill_part),
+            "mcp_injected": bool(mcp_part),
+            "mcp_chars": len(mcp_part),
+            "memory_injected": bool(memory_part),
+            "memory_chars": len(memory_part),
+            "raw_messages_count": len(request.messages),
+            "filtered_messages_count": len(filtered_messages),
+            "sent_messages_count": len(compacted_messages),
+            "compacted": summary_msg is not None,
+            "compacted_summary_chars": len(str(summary_msg.content)) if summary_msg is not None else 0,
+            "estimated_input_tokens": count_tokens_approximately([system_message, *compacted_messages]),
+            "budget_tokens": CONTEXT_INPUT_BUDGET,
+            "available_tools_count": len(available_tools),
+        }
         new_request = request.override(
             system_message=system_message,
             # 首次尝试结束后不再给模型工具，要求它直接汇报。
@@ -400,9 +426,29 @@ class TimingMiddleware(AgentMiddleware):
         except Exception:
             logger.exception("无法保存调用轨迹：%s", ctx.run_id)
 
+    @staticmethod
+    def _enforce_hard_budget(ctx: AgentContext) -> None:
+        """在模型调用前强制校验 Token 与费用硬预算。"""
+        snap = ctx.metrics.snapshot()
+        token_limit = ctx.max_run_tokens if ctx.max_run_tokens is not None else RUNTIME.max_run_tokens
+        total_tokens = snap.get("total_tokens")
+        if token_limit > 0 and isinstance(total_tokens, int) and total_tokens >= token_limit:
+            raise RunBudgetExceededError(f"已达到单轮 Token 硬预算上限（{total_tokens}/{token_limit}）。")
+
+        cost_limit = ctx.max_run_cost_usd if ctx.max_run_cost_usd is not None else RUNTIME.max_run_cost_usd
+        in_tok = snap.get("input_tokens")
+        out_tok = snap.get("output_tokens")
+        if cost_limit > 0 and isinstance(in_tok, int) and isinstance(out_tok, int):
+            from runtime.storage import estimate_run_cost
+
+            cost = estimate_run_cost(MODEL.provider, MODEL.model, in_tok, out_tok)
+            if cost is not None and cost >= cost_limit:
+                raise RunBudgetExceededError(f"已达到单轮费用硬预算上限（${cost:.6f}/${cost_limit:.6f}）。")
+
     def wrap_model_call(self, request, handler):
         ctx = _ctx(request.runtime)
         check_paused(ctx)
+        self._enforce_hard_budget(ctx)
         started = time.perf_counter()
         call_id = f"model-{uuid.uuid4().hex}"
         try:
