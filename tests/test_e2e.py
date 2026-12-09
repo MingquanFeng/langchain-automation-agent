@@ -188,6 +188,19 @@ def test_tool_is_callable(tool, tmp_path, monkeypatch):
         result = tool.invoke(call_args)
     elif tool.name == "call_mcp_tool":
         result = tool.invoke({"server_name": "unconfigured_probe", "tool_name": "ping", "arguments_json": "{}"})
+    elif tool.name == "read_mcp_resource":
+        result = tool.invoke({"server_name": "unconfigured_probe", "uri": "file:///probe.md"})
+    elif tool.name == "get_mcp_prompt":
+        result = tool.invoke({"server_name": "unconfigured_probe", "prompt_name": "probe", "arguments_json": "{}"})
+    elif tool.name == "generate_chart":
+        result = tool.invoke({
+            "path": "probe.svg",
+            "chart_type": "bar",
+            "title": "probe",
+            "data_json": '[{"label": "a", "value": 1}]',
+        })
+    elif tool.name == "ocr_document":
+        result = tool.invoke({"path": "missing.png"})
     elif tool.name in {"edit_file", "edit_files", "restore_file_backup"}:
         if tool.name == "edit_files":
             args["edits"] = [{"path": "probe.txt", "old_text": "hello", "new_text": "world"}]

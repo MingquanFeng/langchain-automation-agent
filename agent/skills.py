@@ -8,6 +8,9 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
+
+import httpx
 
 from .config import APP_HOME, DATA_DIR, ROOT
 
@@ -359,6 +362,51 @@ def save_custom_skill(
         error=None,
         triggers=triggers,
         path=display_path,
+    )
+
+
+def install_external_skill(
+    url: str,
+    skill_id: str,
+    *,
+    source: Literal["user", "workspace"] = "workspace",
+    workspace: Path | None = None,
+) -> SkillRecord:
+    """从受控 HTTPS URL 下载单个 SKILL.md 并安装为默认停用的自定义 Skill。"""
+    cleaned_url = (url or "").strip()
+    parsed = urlparse(cleaned_url)
+    host = (parsed.hostname or "").lower()
+    is_local_http = parsed.scheme == "http" and host in {"127.0.0.1", "localhost"}
+    if parsed.scheme != "https" and not is_local_http:
+        raise ValueError("外部 Skill URL 仅支持 https://（本地测试允许 http://127.0.0.1 或 localhost）。")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("外部 Skill URL 不能包含内嵌用户名或密码。")
+
+    cleaned_id = _validate_skill_id(skill_id)
+    try:
+        with httpx.Client(timeout=15.0, follow_redirects=False) as client:
+            resp = client.get(cleaned_url, headers={"Accept": "text/markdown, text/plain;q=0.9"})
+    except httpx.HTTPError as exc:
+        raise ValueError(f"下载外部 Skill 失败：{type(exc).__name__}") from exc
+
+    if resp.status_code != 200:
+        raise ValueError(f"下载外部 Skill 失败：HTTP {resp.status_code}")
+    raw = resp.content
+    if len(raw) > MAX_SKILL_BYTES:
+        raise ValueError(f"外部 SKILL.md 超过 {MAX_SKILL_BYTES} 字节上限。")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("外部 Skill 必须是有效的 UTF-8 文本。") from exc
+    if not text.strip() or "\x00" in text:
+        raise ValueError("外部 Skill 内容为空或包含无效控制字符。")
+
+    return save_custom_skill(
+        source,
+        cleaned_id,
+        text,
+        enabled=False,
+        workspace=workspace,
     )
 
 

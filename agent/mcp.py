@@ -45,6 +45,25 @@ class McpToolSummary:
 
 
 @dataclass(frozen=True)
+class McpResourceSummary:
+    """探测到的远端 MCP 资源只读摘要。"""
+
+    uri: str
+    name: str = ""
+    description: str = ""
+    mime_type: str = ""
+
+
+@dataclass(frozen=True)
+class McpPromptSummary:
+    """探测到的远端 MCP 提示模板只读摘要。"""
+
+    name: str
+    description: str = ""
+    arguments: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class McpServerConfig:
     """单个受控外部 MCP Server 配置（不包含任何明文凭据）。"""
 
@@ -59,6 +78,8 @@ class McpServerConfig:
     cwd: str = ""
     allow_network: bool = False
     cached_tools: tuple[McpToolSummary, ...] = ()
+    cached_resources: tuple[McpResourceSummary, ...] = ()
+    cached_prompts: tuple[McpPromptSummary, ...] = ()
     last_probe_status: str | None = None
     last_probe_error: str | None = None
     last_probed_at: str | None = None
@@ -172,6 +193,8 @@ def normalize_mcp_server(payload: dict[str, Any], *, existing: McpServerConfig |
         cwd=cwd,
         allow_network=allow_network if transport == "stdio" else False,
         cached_tools=existing.cached_tools if keep_probe and existing else (),
+        cached_resources=existing.cached_resources if keep_probe and existing else (),
+        cached_prompts=existing.cached_prompts if keep_probe and existing else (),
         last_probe_status=existing.last_probe_status if keep_probe and existing else None,
         last_probe_error=existing.last_probe_error if keep_probe and existing else None,
         last_probed_at=existing.last_probed_at if keep_probe and existing else None,
@@ -194,6 +217,14 @@ def _serialize_server(cfg: McpServerConfig) -> dict[str, Any]:
             {"name": t.name, "description": t.description, "params": list(t.params)}
             for t in cfg.cached_tools
         ],
+        "cached_resources": [
+            {"uri": r.uri, "name": r.name, "description": r.description, "mime_type": r.mime_type}
+            for r in cfg.cached_resources
+        ],
+        "cached_prompts": [
+            {"name": p.name, "description": p.description, "arguments": list(p.arguments)}
+            for p in cfg.cached_prompts
+        ],
         "last_probe_status": cfg.last_probe_status,
         "last_probe_error": cfg.last_probe_error,
         "last_probed_at": cfg.last_probed_at,
@@ -212,6 +243,27 @@ def _deserialize_server(raw: dict[str, Any]) -> McpServerConfig | None:
             for item in tools_raw
             if isinstance(item, dict) and item.get("name")
         )
+        resources_raw = raw.get("cached_resources") or []
+        resources = tuple(
+            McpResourceSummary(
+                uri=str(item.get("uri") or ""),
+                name=str(item.get("name") or ""),
+                description=str(item.get("description") or ""),
+                mime_type=str(item.get("mime_type") or ""),
+            )
+            for item in resources_raw
+            if isinstance(item, dict) and item.get("uri")
+        )
+        prompts_raw = raw.get("cached_prompts") or []
+        prompts = tuple(
+            McpPromptSummary(
+                name=str(item.get("name") or ""),
+                description=str(item.get("description") or ""),
+                arguments=tuple(str(a) for a in (item.get("arguments") or [])),
+            )
+            for item in prompts_raw
+            if isinstance(item, dict) and item.get("name")
+        )
         cfg = normalize_mcp_server(raw)
         return McpServerConfig(
             name=cfg.name,
@@ -225,6 +277,8 @@ def _deserialize_server(raw: dict[str, Any]) -> McpServerConfig | None:
             cwd=cfg.cwd,
             allow_network=cfg.allow_network,
             cached_tools=tools,
+            cached_resources=resources,
+            cached_prompts=prompts,
             last_probe_status=raw.get("last_probe_status"),
             last_probe_error=raw.get("last_probe_error"),
             last_probed_at=raw.get("last_probed_at"),
@@ -380,10 +434,21 @@ async def probe_mcp_server(name: str) -> McpServerConfig:
 
     now = datetime.now(timezone.utc).isoformat()
     try:
-        async def _list(session: ClientSession):
-            return await asyncio.wait_for(session.list_tools(), timeout=20.0)
+        async def _probe(session: ClientSession):
+            tools_res = await asyncio.wait_for(session.list_tools(), timeout=20.0)
+            resources_res = None
+            prompts_res = None
+            try:
+                resources_res = await asyncio.wait_for(session.list_resources(), timeout=10.0)
+            except Exception:
+                resources_res = None
+            try:
+                prompts_res = await asyncio.wait_for(session.list_prompts(), timeout=10.0)
+            except Exception:
+                prompts_res = None
+            return tools_res, resources_res, prompts_res
 
-        response = await _with_mcp_session(cfg, _list)
+        response, resources_res, prompts_res = await _with_mcp_session(cfg, _probe)
         tools: list[McpToolSummary] = []
         for item in (getattr(response, "tools", None) or [])[:MAX_PROBE_TOOLS]:
             schema = getattr(item, "inputSchema", None) or {}
@@ -391,6 +456,30 @@ async def probe_mcp_server(name: str) -> McpServerConfig:
             params = tuple(str(k) for k in list(props.keys())[:12]) if isinstance(props, dict) else ()
             desc = " ".join(str(getattr(item, "description", "") or "").split())[:200]
             tools.append(McpToolSummary(name=str(item.name), description=desc, params=params))
+
+        resources: list[McpResourceSummary] = []
+        for item in (getattr(resources_res, "resources", None) or [])[:MAX_PROBE_TOOLS]:
+            uri = str(getattr(item, "uri", "") or "")
+            if not uri:
+                continue
+            r_name = str(getattr(item, "name", "") or "")[:120]
+            r_desc = " ".join(str(getattr(item, "description", "") or "").split())[:200]
+            mime = str(getattr(item, "mimeType", "") or "")[:80]
+            resources.append(McpResourceSummary(uri=uri, name=r_name, description=r_desc, mime_type=mime))
+
+        prompts: list[McpPromptSummary] = []
+        for item in (getattr(prompts_res, "prompts", None) or [])[:MAX_PROBE_TOOLS]:
+            p_name = str(getattr(item, "name", "") or "")
+            if not p_name:
+                continue
+            p_desc = " ".join(str(getattr(item, "description", "") or "").split())[:200]
+            args = tuple(
+                str(getattr(arg, "name", "") or "")
+                for arg in (getattr(item, "arguments", None) or [])[:12]
+                if getattr(arg, "name", None)
+            )
+            prompts.append(McpPromptSummary(name=p_name, description=p_desc, arguments=args))
+
         updated = McpServerConfig(
             name=cfg.name,
             transport=cfg.transport,
@@ -403,6 +492,8 @@ async def probe_mcp_server(name: str) -> McpServerConfig:
             cwd=cfg.cwd,
             allow_network=cfg.allow_network,
             cached_tools=tuple(tools),
+            cached_resources=tuple(resources),
+            cached_prompts=tuple(prompts),
             last_probe_status="ok",
             last_probe_error=None,
             last_probed_at=now,
@@ -420,6 +511,8 @@ async def probe_mcp_server(name: str) -> McpServerConfig:
             cwd=cfg.cwd,
             allow_network=cfg.allow_network,
             cached_tools=cfg.cached_tools,
+            cached_resources=cfg.cached_resources,
+            cached_prompts=cfg.cached_prompts,
             last_probe_status="error",
             last_probe_error=redact_sensitive_text(str(exc) or type(exc).__name__)[:240],
             last_probed_at=now,
@@ -461,6 +554,87 @@ async def invoke_mcp_tool(server_name: str, tool_name: str, arguments: dict[str,
     )
 
 
+async def read_mcp_resource(server_name: str, uri: str) -> str:
+    """读取已启用的外部 MCP Server 资源；结果视为不可信外部数据并脱敏截断。"""
+    cleaned_server = _validate_server_name(server_name)
+    cleaned_uri = uri.strip()
+    if not cleaned_uri:
+        return "MCP 资源 URI 不能为空。"
+    cfg = get_mcp_server(cleaned_server)
+    if cfg is None:
+        return f"未找到已配置的 MCP Server：{cleaned_server}。"
+    if not cfg.enabled:
+        return f"MCP Server {cleaned_server} 当前未启用，请先在设置页启用。"
+
+    try:
+        async def _read(session: ClientSession):
+            return await asyncio.wait_for(session.read_resource(cleaned_uri), timeout=60.0)
+
+        result = await _with_mcp_session(cfg, _read)
+    except Exception as exc:
+        detail = redact_sensitive_text(str(exc) or type(exc).__name__)[:200]
+        return f"MCP 资源读取失败（{cleaned_server} / {cleaned_uri}）：{detail}"
+
+    parts: list[str] = []
+    for item in getattr(result, "contents", None) or []:
+        text = getattr(item, "text", None)
+        if isinstance(text, str) and text:
+            parts.append(text)
+        elif getattr(item, "blob", None):
+            mime = getattr(item, "mimeType", None) or "application/octet-stream"
+            parts.append(f"[二进制资源：{mime}]")
+    content = "\n".join(parts)
+    if not content:
+        return f"MCP 资源 {cleaned_server} ({cleaned_uri}) 未返回可读内容。"
+    safe_content = redact_sensitive_text(content)
+    return safe_content[:MAX_MCP_RESULT_CHARS] + (
+        "\n[后续内容已截断]" if len(safe_content) > MAX_MCP_RESULT_CHARS else ""
+    )
+
+
+async def get_mcp_prompt(server_name: str, prompt_name: str, arguments: dict[str, str] | None = None) -> str:
+    """获取已启用的外部 MCP Server 提示模板；结果视为不可信外部数据并脱敏截断。"""
+    cleaned_server = _validate_server_name(server_name)
+    cleaned_prompt = prompt_name.strip()
+    if not cleaned_prompt:
+        return "MCP 提示模板名称不能为空。"
+    cfg = get_mcp_server(cleaned_server)
+    if cfg is None:
+        return f"未找到已配置的 MCP Server：{cleaned_server}。"
+    if not cfg.enabled:
+        return f"MCP Server {cleaned_server} 当前未启用，请先在设置页启用。"
+
+    try:
+        async def _get(session: ClientSession):
+            return await asyncio.wait_for(
+                session.get_prompt(cleaned_prompt, arguments or None),
+                timeout=60.0,
+            )
+
+        result = await _with_mcp_session(cfg, _get)
+    except Exception as exc:
+        detail = redact_sensitive_text(str(exc) or type(exc).__name__)[:200]
+        return f"MCP 提示模板获取失败（{cleaned_server}/{cleaned_prompt}）：{detail}"
+
+    lines: list[str] = []
+    desc = getattr(result, "description", None)
+    if desc:
+        lines.append(f"说明：{desc}")
+    for msg in getattr(result, "messages", None) or []:
+        role = getattr(msg, "role", "user")
+        content_obj = getattr(msg, "content", None)
+        text = getattr(content_obj, "text", None) if content_obj is not None else None
+        if text:
+            lines.append(f"[{role}] {text}")
+    content = "\n".join(lines)
+    if not content:
+        return f"MCP 提示模板 {cleaned_server}/{cleaned_prompt} 未返回文本内容。"
+    safe_content = redact_sensitive_text(content)
+    return safe_content[:MAX_MCP_RESULT_CHARS] + (
+        "\n[后续内容已截断]" if len(safe_content) > MAX_MCP_RESULT_CHARS else ""
+    )
+
+
 def serialize_mcp_server_public(cfg: McpServerConfig) -> dict[str, Any]:
     """返回不含明文凭据的 MCP Server 摘要，供 HTTP 接口与桌面设置页使用。"""
     return _serialize_server(cfg)
@@ -483,4 +657,16 @@ def mcp_context_for() -> str:
         else:
             tools_desc = "尚未探测工具清单"
         lines.append(f"- {cfg.name} [{cfg.transport}]：{tools_desc}")
+        if cfg.cached_resources:
+            res_desc = "；".join(
+                f"{r.name} ({r.uri})" if r.name else r.uri
+                for r in cfg.cached_resources[:8]
+            )
+            lines.append(f"  资源（`read_mcp_resource`）：{res_desc}")
+        if cfg.cached_prompts:
+            prompt_desc = "；".join(
+                f"{p.name}({', '.join(p.arguments)})" if p.arguments else p.name
+                for p in cfg.cached_prompts[:8]
+            )
+            lines.append(f"  提示模板（`get_mcp_prompt`）：{prompt_desc}")
     return "\n".join(lines)

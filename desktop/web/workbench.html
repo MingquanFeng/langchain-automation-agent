@@ -310,9 +310,33 @@
       </header>
       <div class="memory-toolbar">
         <span class="memory-status" id="skillsStatus" role="status" aria-live="polite"></span>
-        <button id="newSkillButton" type="button">新增技能</button>
+        <div style="display:flex;gap:8px;">
+          <button id="installSkillButton" type="button">从 URL 安装</button>
+          <button id="newSkillButton" type="button">新增技能</button>
+        </div>
       </div>
       <div class="memory-content">
+        <form class="memory-form" id="skillInstallForm" hidden>
+          <label>
+            <span>安装作用域</span>
+            <select id="skillInstallSourceInput">
+              <option value="workspace">当前工作区（.axu/skills）</option>
+              <option value="user">用户全局（skills）</option>
+            </select>
+          </label>
+          <label>
+            <span>Skill ID（字母、数字、下划线或连字符）</span>
+            <input id="skillInstallIdInput" type="text" required placeholder="例如：code_review">
+          </label>
+          <label>
+            <span>SKILL.md HTTPS 地址（安装后默认停用，不执行任何脚本）</span>
+            <input id="skillInstallUrlInput" type="url" required placeholder="https://example.com/skills/code_review/SKILL.md">
+          </label>
+          <div class="memory-form-actions">
+            <button id="cancelInstallSkillButton" type="button">取消</button>
+            <button class="memory-save" type="submit">安装技能</button>
+          </div>
+        </form>
         <form class="memory-form" id="skillForm" hidden>
           <label>
             <span>来源作用域</span>
@@ -565,6 +589,27 @@
           </div>
           <div class="history-list" id="historyList"></div>
           <button class="history-load-more" id="historyLoadMoreButton" type="button" hidden>加载更早记录</button>
+        </section>
+        <section class="history-section" aria-labelledby="logSearchTitle">
+          <div class="history-section-head">
+            <h3 id="logSearchTitle">脱敏日志检索与导出</h3>
+            <div class="history-status" id="logSearchStatus" role="status" aria-live="polite">可按关键词或来源检索当前工作区运行日志</div>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+            <input id="logSearchInput" type="search" placeholder="关键词（如 tool_name / error / run_id）" style="flex:1;min-width:160px;">
+            <select id="logSourceSelect" aria-label="日志来源">
+              <option value="">全部来源</option>
+              <option value="run">运行 (run)</option>
+              <option value="call">调用 (call)</option>
+              <option value="approval">审批 (approval)</option>
+              <option value="command">命令 (command)</option>
+              <option value="event">事件 (event)</option>
+            </select>
+            <button class="history-refresh" id="logSearchButton" type="button">检索</button>
+            <button class="history-refresh" id="logExportJsonlButton" type="button">导出 JSONL</button>
+            <button class="history-refresh" id="logExportCsvButton" type="button">导出 CSV</button>
+          </div>
+          <div class="history-list" id="logSearchList"></div>
         </section>
       </div>
     </section>

@@ -1577,6 +1577,155 @@ class RuntimeStore:
             )
         return result
 
+    def search_logs(
+        self,
+        *,
+        workspace: str | None = None,
+        run_id: str | None = None,
+        thread_id: str | None = None,
+        source: str | None = None,
+        status: str | None = None,
+        query: str | None = None,
+        started_after: float | None = None,
+        started_before: float | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """跨运行、调用、审批、命令与事件表按工作区隔离检索脱敏日志。"""
+        valid_sources = {"run", "call", "approval", "command", "event"}
+        if source is not None and source not in valid_sources:
+            raise ValueError(f"不支持的日志来源：{source}")
+
+        self.initialize()
+        scope_sql, scope_params = self._run_scope(workspace)
+        run_filters = [scope_sql]
+        run_params: list[Any] = list(scope_params)
+        if run_id:
+            run_filters.append("run_id = ?")
+            run_params.append(run_id)
+        if thread_id:
+            run_filters.append("thread_id = ?")
+            run_params.append(thread_id)
+        cte = f"WITH scoped_runs AS (SELECT run_id, thread_id FROM agent_runs WHERE {' AND '.join(run_filters)})"
+
+        targets = [source] if source else ["run", "call", "approval", "command", "event"]
+        items: list[dict[str, Any]] = []
+        with self._connect() as connection:
+            if "run" in targets:
+                rows = connection.execute(
+                    f"{cte} SELECT r.run_id, r.thread_id, r.status, r.started_at, r.task_name, r.instruction, r.error "
+                    "FROM agent_runs r JOIN scoped_runs s ON r.run_id = s.run_id",
+                    tuple(run_params),
+                ).fetchall()
+                for row in rows:
+                    detail = f"[{row['task_name']}] {row['instruction']}"
+                    if row["error"]:
+                        detail += f" | error={row['error']}"
+                    items.append({
+                        "source": "run",
+                        "timestamp": float(row["started_at"]),
+                        "run_id": row["run_id"],
+                        "thread_id": row["thread_id"],
+                        "status": row["status"],
+                        "summary": redact_sensitive_text(detail)[:500],
+                    })
+
+            if "call" in targets:
+                rows = connection.execute(
+                    f"{cte} SELECT c.run_id, s.thread_id, c.kind, c.name, c.status, c.duration_ms, c.error_type, c.finished_at "
+                    "FROM run_call_records c JOIN scoped_runs s ON c.run_id = s.run_id",
+                    tuple(run_params),
+                ).fetchall()
+                for row in rows:
+                    detail = f"{row['kind']}:{row['name']} ({row['duration_ms']}ms)"
+                    if row["error_type"]:
+                        detail += f" error={row['error_type']}"
+                    items.append({
+                        "source": "call",
+                        "timestamp": float(row["finished_at"]),
+                        "run_id": row["run_id"],
+                        "thread_id": row["thread_id"],
+                        "status": row["status"],
+                        "summary": redact_sensitive_text(detail)[:500],
+                    })
+
+            if "approval" in targets:
+                rows = connection.execute(
+                    f"{cte} SELECT a.run_id, s.thread_id, a.tool_name, a.risk_level, a.outcome, a.execution_status, a.decided_at "
+                    "FROM approval_decisions a JOIN scoped_runs s ON a.run_id = s.run_id",
+                    tuple(run_params),
+                ).fetchall()
+                for row in rows:
+                    detail = f"{row['tool_name']} [{row['risk_level']}] -> {row['outcome']}"
+                    if row["execution_status"]:
+                        detail += f" (exec={row['execution_status']})"
+                    items.append({
+                        "source": "approval",
+                        "timestamp": float(row["decided_at"]),
+                        "run_id": row["run_id"],
+                        "thread_id": row["thread_id"],
+                        "status": row["outcome"],
+                        "summary": redact_sensitive_text(detail)[:500],
+                    })
+
+            if "command" in targets:
+                rows = connection.execute(
+                    f"{cte} SELECT m.run_id, s.thread_id, m.category, m.argv, m.status, m.exit_code, m.output_summary, m.started_at "
+                    "FROM command_executions m JOIN scoped_runs s ON m.run_id = s.run_id",
+                    tuple(run_params),
+                ).fetchall()
+                for row in rows:
+                    detail = f"[{row['category']}] {row['argv']} (code={row['exit_code']})"
+                    if row["output_summary"]:
+                        detail += f" | {row['output_summary'][:160]}"
+                    items.append({
+                        "source": "command",
+                        "timestamp": float(row["started_at"]),
+                        "run_id": row["run_id"],
+                        "thread_id": row["thread_id"],
+                        "status": row["status"],
+                        "summary": redact_sensitive_text(detail)[:500],
+                    })
+
+            if "event" in targets:
+                rows = connection.execute(
+                    f"{cte} SELECT e.run_id, s.thread_id, e.sequence, e.event_type, e.payload_json, e.created_at "
+                    "FROM run_events e JOIN scoped_runs s ON e.run_id = s.run_id",
+                    tuple(run_params),
+                ).fetchall()
+                for row in rows:
+                    detail = f"#{row['sequence']} {row['event_type']}: {row['payload_json'][:220]}"
+                    items.append({
+                        "source": "event",
+                        "timestamp": float(row["created_at"]),
+                        "run_id": row["run_id"],
+                        "thread_id": row["thread_id"],
+                        "status": row["event_type"],
+                        "summary": redact_sensitive_text(detail)[:500],
+                    })
+
+        needle = (query or "").strip().lower()
+        filtered: list[dict[str, Any]] = []
+        for item in items:
+            ts = item["timestamp"]
+            if started_after is not None and ts < started_after:
+                continue
+            if started_before is not None and ts > started_before:
+                continue
+            if status and item["status"] != status:
+                continue
+            if needle:
+                haystack = f"{item['source']} {item['run_id']} {item['thread_id']} {item['status']} {item['summary']}".lower()
+                if needle not in haystack:
+                    continue
+            item["timestamp_iso"] = datetime.fromtimestamp(ts, timezone.utc).isoformat()
+            filtered.append(item)
+
+        filtered.sort(key=lambda x: x["timestamp"], reverse=True)
+        total = len(filtered)
+        page = filtered[offset:offset + limit]
+        return {"total": total, "limit": limit, "offset": offset, "items": page}
+
 
 # ============================================================
 # 2. 进程级共享存储实例

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import base64
+import csv
+import io
+import json
 import logging
 import os
 from datetime import datetime, timezone
@@ -10,6 +13,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from agent.redaction import redact_sensitive_text
@@ -839,3 +843,103 @@ def _delete_thread_data(thread_id: str) -> dict:
 
     deleted_runs = store.delete_runs_for_thread(thread_id)
     return {"thread_id": thread_id, "deleted_runs": deleted_runs}
+
+
+@router.get("/logs/search")
+def search_logs(
+    q: str | None = Query(default=None, max_length=200),
+    run_id: str | None = Query(default=None, min_length=1, max_length=128),
+    thread_id: str | None = Query(default=None, min_length=1, max_length=256),
+    source: Literal["run", "call", "approval", "command", "event"] | None = Query(default=None),
+    status: str | None = Query(default=None, max_length=64),
+    started_after: float | None = Query(default=None, ge=0),
+    started_before: float | None = Query(default=None, ge=0),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    scope: HistoryScope = "current",
+) -> dict:
+    """按工作区隔离检索脱敏后的运行、调用、审批、命令与事件日志。"""
+    from runtime import server as server_mod
+
+    if started_after is not None and started_before is not None and started_after >= started_before:
+        raise HTTPException(status_code=422, detail="开始时间必须早于结束时间")
+    if thread_id is not None:
+        _check_thread_scope(thread_id, scope)
+    return server_mod.app.state.runtime_store.search_logs(
+        workspace=_history_workspace(scope),
+        run_id=run_id,
+        thread_id=thread_id,
+        source=source,
+        status=status,
+        query=q,
+        started_after=started_after,
+        started_before=started_before,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/logs/export")
+def export_logs(
+    format: Literal["json", "jsonl", "csv"] = Query(default="jsonl"),
+    q: str | None = Query(default=None, max_length=200),
+    run_id: str | None = Query(default=None, min_length=1, max_length=128),
+    thread_id: str | None = Query(default=None, min_length=1, max_length=256),
+    source: Literal["run", "call", "approval", "command", "event"] | None = Query(default=None),
+    status: str | None = Query(default=None, max_length=64),
+    started_after: float | None = Query(default=None, ge=0),
+    started_before: float | None = Query(default=None, ge=0),
+    limit: int = Query(default=200, ge=1, le=1000),
+    scope: HistoryScope = "current",
+) -> Response:
+    """导出工作区隔离且已脱敏的运行日志（支持 json / jsonl / csv）。"""
+    from runtime import server as server_mod
+
+    if started_after is not None and started_before is not None and started_after >= started_before:
+        raise HTTPException(status_code=422, detail="开始时间必须早于结束时间")
+    if thread_id is not None:
+        _check_thread_scope(thread_id, scope)
+
+    result = server_mod.app.state.runtime_store.search_logs(
+        workspace=_history_workspace(scope),
+        run_id=run_id,
+        thread_id=thread_id,
+        source=source,
+        status=status,
+        query=q,
+        started_after=started_after,
+        started_before=started_before,
+        limit=limit,
+        offset=0,
+    )
+    items = result["items"]
+    if format == "json":
+        body = json.dumps(result, ensure_ascii=False, indent=2)
+        media_type = "application/json; charset=utf-8"
+    elif format == "csv":
+        buf = io.StringIO()
+        writer = csv.DictWriter(
+            buf,
+            fieldnames=["timestamp_iso", "source", "run_id", "thread_id", "status", "summary"],
+        )
+        writer.writeheader()
+        for item in items:
+            writer.writerow({
+                "timestamp_iso": item["timestamp_iso"],
+                "source": item["source"],
+                "run_id": item["run_id"],
+                "thread_id": item["thread_id"],
+                "status": item["status"],
+                "summary": item["summary"],
+            })
+        body = buf.getvalue()
+        media_type = "text/csv; charset=utf-8"
+    else:
+        body = "\n".join(json.dumps(item, ensure_ascii=False) for item in items) + ("\n" if items else "")
+        media_type = "application/x-ndjson; charset=utf-8"
+
+    return Response(
+        content=body,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="axu-logs.{format}"'},
+    )

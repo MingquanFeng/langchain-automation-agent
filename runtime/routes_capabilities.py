@@ -26,6 +26,7 @@ from agent.skills import (
     SkillRecord,
     SkillSource,
     delete_custom_skill,
+    install_external_skill,
     list_skills,
     save_custom_skill,
     set_skill_enabled,
@@ -43,6 +44,14 @@ class CreateSkillRequest(BaseModel):
     source: Literal["user", "workspace"] = "workspace"
     content: str = Field(min_length=1)
     enabled: bool = False
+
+
+class InstallSkillRequest(BaseModel):
+    """从外部受控 URL 安装 SKILL.md 请求体（安装后默认停用）。"""
+
+    id: str = Field(min_length=1, max_length=64)
+    url: str = Field(min_length=8, max_length=1024)
+    source: Literal["user", "workspace"] = "workspace"
 
 
 class UpdateSkillRequest(BaseModel):
@@ -108,6 +117,21 @@ def create_or_update_skill(payload: CreateSkillRequest) -> dict[str, Any]:
             payload.id,
             payload.content,
             enabled=payload.enabled,
+            workspace=_active_workspace(),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _serialize_skill(record)
+
+
+@router.post("/skills/install")
+def install_skill_from_url(payload: InstallSkillRequest) -> dict[str, Any]:
+    """从受控 HTTPS URL 安装外部 SKILL.md，默认保持停用状态。"""
+    try:
+        record = install_external_skill(
+            payload.url,
+            payload.id,
+            source=payload.source,
             workspace=_active_workspace(),
         )
     except ValueError as exc:

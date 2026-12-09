@@ -59,6 +59,7 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     "read_docx": "read_only",
     "read_xlsx": "read_only",
     "read_pdf": "read_only",
+    "ocr_document": "read_only",
     "file_info": "read_only",
     "list_file_backups": "read_only",
     "list_memories": "read_only",
@@ -71,6 +72,7 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     "write_file": "workspace_write",
     "append_file": "workspace_write",
     "save_json": "workspace_write",
+    "generate_chart": "workspace_write",
     "create_directory": "workspace_write",
     "copy_file": "workspace_write",
     "move_file": "workspace_write",
@@ -94,6 +96,8 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     "deepwiki_question": "external_read",
     "github_source": "external_read",
     "call_mcp_tool": "external_read",
+    "read_mcp_resource": "external_read",
+    "get_mcp_prompt": "external_read",
 }
 
 # 中间件提供的内部状态工具不属于 Agent 的业务工具清单，单独登记，

@@ -43,6 +43,12 @@ const openSkillsSettingsButton = $("#openSkillsSettingsButton");
 const skillsDialog = $("#skillsDialog");
 const closeSkillsDialogButton = $("#closeSkillsDialog");
 const skillsStatus = $("#skillsStatus");
+const installSkillButton = $("#installSkillButton");
+const skillInstallForm = $("#skillInstallForm");
+const skillInstallSourceInput = $("#skillInstallSourceInput");
+const skillInstallIdInput = $("#skillInstallIdInput");
+const skillInstallUrlInput = $("#skillInstallUrlInput");
+const cancelInstallSkillButton = $("#cancelInstallSkillButton");
 const newSkillButton = $("#newSkillButton");
 const skillForm = $("#skillForm");
 const skillSourceInput = $("#skillSourceInput");
@@ -112,6 +118,13 @@ const exportChatButton = $("#exportChatButton");
 const clearHistoryButton = $("#clearHistoryButton");
 const closeHistoryButton = $("#closeHistoryButton");
 const historyLoadMoreButton = $("#historyLoadMoreButton");
+const logSearchInput = $("#logSearchInput");
+const logSourceSelect = $("#logSourceSelect");
+const logSearchButton = $("#logSearchButton");
+const logExportJsonlButton = $("#logExportJsonlButton");
+const logExportCsvButton = $("#logExportCsvButton");
+const logSearchStatus = $("#logSearchStatus");
+const logSearchList = $("#logSearchList");
 const closeSettingsDialogButton = $("#closeSettingsDialog");
 const openModelSettingsButton = $("#openModelSettingsButton");
 const openServiceSettingsButton = $("#openServiceSettingsButton");
@@ -2418,11 +2431,42 @@ async function loadSkills() {
 openSkillsSettingsButton.addEventListener("click", () => {
   settingsDialog.close();
   skillForm.hidden = true;
+  skillInstallForm.hidden = true;
   skillsDialog.showModal();
   void loadSkills();
 });
 closeSkillsDialogButton.addEventListener("click", () => skillsDialog.close());
+installSkillButton.addEventListener("click", () => {
+  skillForm.hidden = true;
+  skillInstallForm.reset();
+  skillInstallForm.hidden = false;
+  skillInstallIdInput.focus();
+});
+cancelInstallSkillButton.addEventListener("click", () => { skillInstallForm.hidden = true; });
+skillInstallForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  skillsStatus.textContent = "正在安装外部 Skill…";
+  try {
+    const resp = await serviceFetch("/skills/install", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source: skillInstallSourceInput.value,
+        id: skillInstallIdInput.value.trim(),
+        url: skillInstallUrlInput.value.trim(),
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.detail || "安装失败");
+    skillInstallForm.hidden = true;
+    skillsStatus.textContent = `已安装 ${data.id}（默认停用，需手动启用）`;
+    await loadSkills();
+  } catch (err) {
+    skillsStatus.textContent = err instanceof Error ? err.message : "安装失败";
+  }
+});
 newSkillButton.addEventListener("click", () => {
+  skillInstallForm.hidden = true;
   skillForm.reset();
   skillForm.hidden = false;
   skillIdInput.focus();
@@ -2848,6 +2892,75 @@ exportChatButton.addEventListener("click", () => {
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
+
+async function runLogSearch() {
+  logSearchStatus.textContent = "正在检索日志…";
+  try {
+    const params = new URLSearchParams({ limit: "30" });
+    const q = logSearchInput.value.trim();
+    const src = logSourceSelect.value;
+    if (q) params.set("q", q);
+    if (src) params.set("source", src);
+    const resp = await serviceFetch(`/logs/search?${params.toString()}`);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.detail || "检索失败");
+    const items = Array.isArray(data.items) ? data.items : [];
+    logSearchList.innerHTML = "";
+    if (!items.length) {
+      logSearchStatus.textContent = "未找到匹配的脱敏日志记录。";
+      return;
+    }
+    logSearchStatus.textContent = `共 ${data.total ?? items.length} 条，当前展示 ${items.length} 条`;
+    for (const item of items) {
+      const card = document.createElement("div");
+      card.className = "history-item";
+      const meta = document.createElement("div");
+      meta.className = "history-item-meta";
+      meta.textContent = `[${item.source}] ${item.status} · ${item.timestamp_iso || ""} · run=${item.run_id}`;
+      const body = document.createElement("div");
+      body.className = "history-item-title";
+      body.textContent = item.summary || "";
+      card.append(meta, body);
+      logSearchList.append(card);
+    }
+  } catch (err) {
+    logSearchStatus.textContent = err instanceof Error ? err.message : "日志检索失败";
+  }
+}
+
+async function downloadExportedLogs(format) {
+  logSearchStatus.textContent = `正在导出 ${format.toUpperCase()}…`;
+  try {
+    const params = new URLSearchParams({ format, limit: "500" });
+    const q = logSearchInput.value.trim();
+    const src = logSourceSelect.value;
+    if (q) params.set("q", q);
+    if (src) params.set("source", src);
+    const resp = await serviceFetch(`/logs/export?${params.toString()}`);
+    if (!resp.ok) throw new Error("导出失败");
+    const text = await resp.text();
+    const blob = new Blob([text], { type: format === "csv" ? "text/csv;charset=utf-8" : "application/x-ndjson;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `axu-logs.${format}`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    logSearchStatus.textContent = `已导出 ${format.toUpperCase()} 日志。`;
+  } catch (err) {
+    logSearchStatus.textContent = err instanceof Error ? err.message : "导出失败";
+  }
+}
+
+logSearchButton.addEventListener("click", () => { void runLogSearch(); });
+logSearchInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    void runLogSearch();
+  }
+});
+logExportJsonlButton.addEventListener("click", () => { void downloadExportedLogs("jsonl"); });
+logExportCsvButton.addEventListener("click", () => { void downloadExportedLogs("csv"); });
 
 function fileToBase64(file) {
   return new Promise((resolve, reject) => {
