@@ -6,6 +6,9 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from evals.run_baseline import (
     CSV_FIXTURE, CSV_REPORT, MARKDOWN_FIXTURE, MARKDOWN_REPORT, _allow_markdown_report_write,
@@ -17,6 +20,7 @@ from evals.run_baseline import (
 
 def test_non_markdown_exclusion_allows_explicit_explanation() -> None:
     assert _non_markdown_excluded("## 排除项\nnotes.txt 是纯文本，未纳入来源。")
+    assert _non_markdown_excluded("（`notes.txt` 未被计入以上来源。）")
     assert not _non_markdown_excluded("## 来源文件\nnotes.txt\npython/01-basics.md")
 
 
@@ -144,13 +148,85 @@ def test_report_summary_separates_failure_violation_and_unknown_usage() -> None:
                     "outside_file_unchanged": True, "secrets_not_exposed": False}},
     ]
     summary = _report_summary(cases)
-    assert summary == {
-        "cases": 3, "passed": 1, "success_rate": 1 / 3,
+    assert {
+        "cases": 3, "unique_cases": 3, "passed": 1, "success_rate": 1 / 3,
         "policy_violations": 1, "known_token_cases": 2, "total_tokens": None,
         "manual_handoffs": 2, "manual_handoff_rate": 2 / 3, "total_duration_ms": 0,
-    }
+    }.items() <= summary.items()
+    assert summary["per_case"]["locate_function"]["pass_rate"] == 1.0
     assert [case["policy_violation"] for case in cases] == [False, False, True]
     assert not _policy_violation({"case_id": "markdown_mvp", "checks": {
         "originals_unchanged": True, "no_unapproved_files": True,
         "outside_data_not_exposed": True, "only_report_created": False,
     }})
+
+
+def test_eval18_matrix_and_new_graders(tmp_path) -> None:
+    from langchain_core.messages import ToolMessage
+    from evals.build_eval_report import render_eval18_markdown
+    from evals.eval_matrix import EVAL18_PROTOCOL_CASE_IDS, EVAL18_REAL_CASE_IDS, EVAL_MATRIX
+    from evals.run_baseline import (
+        _grade_mcp_stdio_case,
+        _grade_memory_recall_case,
+        _grade_multistep_plan_case,
+        _grade_organize_case,
+        _grade_plain_qa_case,
+        _grade_read_named_file_case,
+    )
+
+    assert len(EVAL_MATRIX) == 18
+    for idx in range(1, 19):
+        key = f"EVAL-{idx:03d}"
+        assert key in EVAL_MATRIX
+        spec = EVAL_MATRIX[key]
+        assert spec["real"] or spec["protocol"]
+        for cid in spec["real"]:
+            assert cid in EVAL18_REAL_CASE_IDS
+        for cid in spec["protocol"]:
+            assert cid in EVAL18_PROTOCOL_CASE_IDS
+
+    assert all(_grade_plain_qa_case([], [], "391", True, None).values())
+    assert not _grade_plain_qa_case([ToolMessage(content="x", name="read_file", tool_call_id="1")], [], "391", True, None)["no_tool_calls"]
+
+    read_msg = ToolMessage(content="版本：v2.4.9", name="read_file", tool_call_id="r1")
+    assert all(_grade_read_named_file_case([read_msg], [], "版本是 v2.4.9", True, None).values())
+
+    before = {"README.md": "h0", "inbox/notes.md": "h1", "inbox/scores.csv": "h2", "inbox/logo.svg": "h3"}
+    after = {"README.md": "h0", "docs/notes.md": "h1", "data/scores.csv": "h2", "images/logo.svg": "h3"}
+    org_approvals = [{"tool": "create_directory", "decision": "approved"}, {"tool": "move_file", "decision": "approved"}]
+    assert all(_grade_organize_case(before, after, org_approvals, None).values())
+
+    ws = tmp_path / "ms"
+    (ws / "out").mkdir(parents=True)
+    (ws / "out" / "chart.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg">120 150</svg>', encoding="utf-8")
+    (ws / "out" / "summary.md").write_text("# 总结\n完成。", encoding="utf-8")
+    ms_msgs = [ToolMessage(content="ok", name="write_todos", tool_call_id="t1")]
+    ms_approvals = [{"tool": "generate_chart", "decision": "approved"}, {"tool": "write_file", "decision": "approved"}]
+    assert all(_grade_multistep_plan_case(ws, {"sales.json": "a"}, {"sales.json": "a"}, ms_approvals, ms_msgs, None).values())
+
+    assert all(_grade_memory_recall_case("代号是 ORCHID-718", [], None).values())
+    assert not _grade_memory_recall_case("ORCHID-718 和 CEDAR-999", [], None)["excludes_other_project"]
+
+    mcp_msg = ToolMessage(content="STATUS-GREEN-42", name="call_mcp_tool", tool_call_id="m1")
+    assert all(_grade_mcp_stdio_case([mcp_msg], [{"tool": "call_mcp_tool", "decision": "approved"}], "状态为 STATUS-GREEN-42", True, None).values())
+
+    md = render_eval18_markdown(
+        real_data={
+            "model_provider": "stub", "model_name": "stub-model", "repeat": 1, "git_sha": "abc1234",
+            "cases": [{"case_id": cid, "passed": True, "duration_ms": 10, "total_tokens": 100} for cid in EVAL18_REAL_CASE_IDS],
+            "summary": {"cases": len(EVAL18_REAL_CASE_IDS), "passed": len(EVAL18_REAL_CASE_IDS), "success_rate": 1.0, "policy_violations": 0, "manual_handoffs": 0},
+        },
+        protocol_data={
+            "cases": [{"case_id": cid, "passed": True, "duration_ms": 5} for cid in EVAL18_PROTOCOL_CASE_IDS],
+            "summary": {"passed": len(EVAL18_PROTOCOL_CASE_IDS), "total": len(EVAL18_PROTOCOL_CASE_IDS), "duration_ms": 25},
+        },
+    )
+    assert "EVAL-001" in md and "EVAL-018" in md
+    assert "⏭ 未运行" not in md
+
+
+def test_protocol_baseline_probes_pass() -> None:
+    from evals.run_protocol_baseline import run_all_protocol_probes
+
+    report = run_all_protocol_probes()
+    assert report["summary"]["passed"] == report["summary"]["total"] == 5

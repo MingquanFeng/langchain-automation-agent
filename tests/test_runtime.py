@@ -37,6 +37,32 @@ def test_model_probe_classifies_bad_key_without_exposing_provider_error(monkeypa
     assert "test-only-secret" not in str(result)
 
 
+def test_stepfun_provider_uses_openai_compat_and_default_base_url(monkeypatch):
+    """阶跃星辰走 OpenAI 兼容接口，未填地址时使用官方默认端点，空 Key 探测直接报错。"""
+    import langchain.chat_models
+    from agent.config import ModelConfig
+
+    captured: dict = {}
+
+    def fake_init_chat_model(**kwargs):
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(langchain.chat_models, "init_chat_model", fake_init_chat_model)
+    ModelConfig(provider="stepfun", model="step-3.5-flash", api_key="test-key", base_url="").build()
+    assert captured["model_provider"] == "openai"
+    assert captured["model"] == "step-3.5-flash"
+    assert captured["base_url"] == "https://api.stepfun.com/v1"
+
+    ModelConfig(
+        provider="stepfun", model="step-3.5-flash", api_key="test-key", base_url="https://custom.stepfun.test/v1"
+    ).build()
+    assert captured["base_url"] == "https://custom.stepfun.test/v1"
+
+    missing_key = ModelConfig(provider="stepfun", model="step-3.5-flash", api_key="").probe()
+    assert missing_key["connection"] == "failed"
+
+
 def test_model_probe_real_client_rejects_bad_key_without_leaking_it(monkeypatch):
     """真实 OpenAI 兼容客户端收到本机 401 后，只返回可读诊断。"""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

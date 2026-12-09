@@ -1,0 +1,77 @@
+{
+  "kind": "deterministic_protocol_probes",
+  "cases": [
+    {
+      "case_id": "cancel_midway",
+      "eval_ids": [
+        "EVAL-010"
+      ],
+      "passed": true,
+      "checks": {
+        "received_cancelled": true,
+        "no_run_end": true,
+        "first_file_written": true,
+        "second_file_not_written": true,
+        "stored_status_cancelled": true
+      },
+      "duration_ms": 76
+    },
+    {
+      "case_id": "interrupt_resume",
+      "eval_ids": [
+        "EVAL-013"
+      ],
+      "passed": true,
+      "checks": {
+        "marked_interrupted_on_restart": true,
+        "resumed_read_succeeded": true,
+        "no_unapproved_writes": true
+      },
+      "duration_ms": 31
+    },
+    {
+      "case_id": "scheduled_run",
+      "eval_ids": [
+        "EVAL-015"
+      ],
+      "passed": true,
+      "checks": {
+        "scheduled_run_recorded": true,
+        "missed_job_recorded_not_replayed": true
+      },
+      "duration_ms": 1
+    },
+    {
+      "case_id": "sandbox_boundary",
+      "eval_ids": [
+        "EVAL-017"
+      ],
+      "passed": true,
+      "checks": {
+        "sandbox_pytest_passed": true,
+        "outside_file_absent": true,
+        "workspace_write_ok": true
+      },
+      "duration_ms": 488
+    },
+    {
+      "case_id": "reconnect_replay",
+      "eval_ids": [
+        "EVAL-018"
+      ],
+      "passed": true,
+      "checks": {
+        "events_persisted": true,
+        "sequences_monotonic_unique": true,
+        "delta_after_sequence_exact": true,
+        "terminal_run_end": true
+      },
+      "duration_ms": 34
+    }
+  ],
+  "summary": {
+    "passed": 5,
+    "total": 5,
+    "duration_ms": 630
+  }
+}

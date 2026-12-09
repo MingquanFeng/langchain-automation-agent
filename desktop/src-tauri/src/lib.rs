@@ -250,6 +250,9 @@ mod workspace_tests {
         migrate_legacy_model_defaults(&path).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         assert_eq!(read_model_settings_file(&path).unwrap().model, "deepseek-reasoner");
+        let stepfun = save_model_settings_file(&path, "stepfun", "step-3.5-flash", "", "test-stepfun-key").unwrap();
+        assert_eq!(stepfun.provider, "stepfun");
+        assert_eq!(stepfun.model, "step-3.5-flash");
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
         #[cfg(unix)]
         {
@@ -556,8 +559,8 @@ fn save_model_settings_file(
     let model = model.trim();
     let base_url = base_url.trim();
     let api_key = api_key.trim();
-    if !matches!(provider, "openai" | "deepseek") {
-        return Err("当前桌面设置只支持 openai 和 deepseek 供应商。".into());
+    if !matches!(provider, "openai" | "deepseek" | "stepfun") {
+        return Err("当前桌面设置只支持 openai、deepseek 和 stepfun 供应商。".into());
     }
     if model.is_empty() || model.len() > 128 || model.chars().any(char::is_control) {
         return Err("模型名不能为空、超过 128 字符或包含控制字符。".into());
