@@ -114,6 +114,18 @@ def _env(name: str, default: str = "") -> str:
     return os.getenv(name, default).strip()
 
 
+def _keychain_llm_api_key() -> str:
+    """在非测试环境下尝试从 macOS Keychain 读取模型 API Key。"""
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return ""
+    try:
+        from .secrets import get_secret
+
+        return get_secret("LLM_API_KEY") or ""
+    except Exception:
+        return ""
+
+
 # ============================================================
 # 3. 定义 Agent 文件工具的工作目录
 # ============================================================
@@ -167,11 +179,9 @@ class ModelConfig:
     )
 
     # 模型 API 密钥。
-    # 未配置时返回空字符串。
+    # 优先读取环境变量，未配置且非测试环境时回退到 macOS Keychain。
     api_key: str = field(
-        default_factory=lambda: _env(
-            "LLM_API_KEY"
-        )
+        default_factory=lambda: _env("LLM_API_KEY") or _keychain_llm_api_key()
     )
 
     # 自定义模型 API 地址。

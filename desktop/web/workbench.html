@@ -354,9 +354,25 @@
       </header>
       <div class="memory-toolbar">
         <span class="memory-status" id="mcpStatus" role="status" aria-live="polite"></span>
+        <button id="newMcpSecretButton" type="button">Keychain 密钥</button>
         <button id="newMcpButton" type="button">新增服务</button>
       </div>
       <div class="memory-content">
+        <form class="memory-form" id="mcpSecretForm" hidden>
+          <label>
+            <span>Keychain 变量名（在服务配置中写为 ${变量名}）</span>
+            <input id="mcpSecretNameInput" type="text" required placeholder="例如：MY_MCP_TOKEN">
+          </label>
+          <label>
+            <span>密钥值（仅存入 macOS Keychain，不落盘明文）</span>
+            <input id="mcpSecretValueInput" type="password" required placeholder="输入 Token 或 API Key">
+          </label>
+          <div id="mcpSecretsList" class="memory-item-meta"></div>
+          <div class="memory-form-actions">
+            <button id="cancelMcpSecretButton" type="button">收起</button>
+            <button class="memory-save" type="submit">存入 Keychain</button>
+          </div>
+        </form>
         <form class="memory-form" id="mcpForm" hidden>
           <label>
             <span>服务名称（字母、数字、下划线或连字符）</span>

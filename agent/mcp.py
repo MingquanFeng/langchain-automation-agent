@@ -19,6 +19,7 @@ from mcp.client.streamable_http import streamable_http_client
 
 from .config import APP_HOME, ROOT
 from .redaction import redact_sensitive_text
+from .secrets import get_secret
 from .workspace import current_workspace
 
 McpTransport = Literal["streamable_http", "stdio"]
@@ -308,15 +309,15 @@ def delete_mcp_server(name: str) -> None:
 
 
 def _resolve_kv_runtime(mapping: dict[str, str]) -> dict[str, str]:
-    """仅在内存调用瞬间解析 ${ENV_VAR} 引用，绝不持久化或返回调用方。"""
+    """仅在内存调用瞬间解析 ${ENV_VAR} 引用（环境变量或 macOS Keychain），绝不持久化或返回调用方。"""
     resolved: dict[str, str] = {}
     for key, val in mapping.items():
         match = ENV_REF_RE.fullmatch(val)
         if match:
             env_name = match.group(1)
-            env_val = os.environ.get(env_name, "")
+            env_val = os.environ.get(env_name, "") or (get_secret(f"mcp:{env_name}") or "")
             if not env_val:
-                raise ValueError(f"缺少环境变量 {env_name}（用于 {key}）。")
+                raise ValueError(f"缺少凭据 {env_name}（未在环境变量或 macOS Keychain 中找到，用于 {key}）。")
             resolved[key] = env_val
         else:
             resolved[key] = val

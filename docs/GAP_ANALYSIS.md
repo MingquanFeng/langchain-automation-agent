@@ -7,7 +7,7 @@
 | MVP 功能 | 状态 | 当前代码证据与差距 | 优先级 |
 |---|---|---|---|
 | 桌面客户端 | 已完成（macOS MVP） | Tauri 打包 App 已实机验收文档任务、审批、取消等待、重连、历史续问及成果定位；Windows/Linux 未验收 | P2 |
-| 模型配置 | 已完成（首版） | 设置页可编辑供应商、模型、Base URL 和 API Key，并测试连接及工具调用能力；保存后重启生效。Keychain 和热切换未实现 | P2 |
+| 模型配置 | 已完成（首版） | 设置页可编辑供应商、模型、Base URL 和 API Key，并测试连接及工具调用能力；macOS 下 API Key 托管至 Keychain（旧 `.env` 自动迁移），保存后重启生效。热切换未实现 | P2 |
 | 多轮对话、历史会话 | 已完成 | `agent/graph.py` Checkpointer；`runtime/server.py:/threads`、`/threads/messages`；工作台可恢复 | — |
 | 工作目录管理 | 已完成（首版） | Rust 维护目录清单；`runtime/workspaces.py` 核验；`agent/workspace.py` 与 `/workspaces/rules` 支持工作区级禁止路径、只读路径与项目说明配置及拦截，设置页可编辑 | — |
 | ReAct 工具调用 | 已完成 | `agent/graph.py:build_agent` 使用 `create_agent`，`ALL_TOOLS` 注册 | — |
@@ -31,18 +31,18 @@
 | `AGENT_RUNTIME.md` 循环、模型与执行模式 | 部分完成 | `create_agent`、限次、按风险重试、流式输出、模型连接及工具能力测试已做；可选执行模式、桌面后台、总任务时限和已知价格下的成本仍缺。 |
 | `AGENT_RUNTIME.md` 规划、状态、结果校验 | 已完成（核心闭环） | Todo 有依赖及预期/实际结果、支持版本化计划调整、`write_todos` 与工具回执/前置依赖硬一致性校核，以及受控修复、Markdown 汇总、CSV 分析报告与一般文件写入成果核验。 |
 | `AGENT_RUNTIME.md` 工作空间、人机协同 | 部分完成 | 热切换与隔离、细粒度工作区规则（禁止/只读路径与项目说明）、逐次审批、写入类工具会话级同类授权、标量参数审批微调、取消、安全边界暂停、`/runs/{run_id}/takeover` 接管摘要、基线校验后继续、只读与无未决工具模型节点自动续跑及多工具部分完成断点闭合已实现；同步工具硬中断未做。 |
-| `AGENT_RUNTIME.md` 调度与并发 | 部分完成 | APScheduler + SQLite `scheduled_tasks` 供独立服务，同会话互斥与进程内 `MAX_CONCURRENT_RUNS` 全局并发上限已实现，错过触发只记录不自动补跑；桌面禁用调度，后台队列、跨进程锁与桌面后台授权未做。 |
+| `AGENT_RUNTIME.md` 调度与并发 | 部分完成 | APScheduler + SQLite `scheduled_tasks` 供独立服务，同会话互斥与进程内 `MAX_CONCURRENT_RUNS` 全局并发上限已实现，错过触发只记录不自动补跑；2026-12-09 已补齐桌面端系统托盘、后台保活与定时调度显式授权（`desktop-settings.json` 默认关闭，开启后经 `AUTOMATION_AGENT_DESKTOP_SCHEDULE=1` 放行 `/tasks` 管理与关窗托盘驻留）；跨进程锁与休眠后补跑策略未做。 |
 | `CONTEXT_ENGINEERING.md` | 部分完成 | 按用户指令注入少量相关记忆和 CSV Skill，24k/32k 清理旧只读工具结果并已接入 28k/12k 请求级确定性历史摘要（探针 3/3 通过，80 轮 51048→12444；`MiniMax-M3` 真实模型长会话对照 `context_compaction` 1/1 通过，见 `context-compaction-2026-12-08.json`）；未做全模型硬预算、知识索引或上下文调试视图。 |
 | `MEMORY.md` | 部分完成 | Checkpointer、长期 Store、作用域隔离、CRUD、过期、修订及三库在线备份/隔离恢复演练已做；当前按词项筛选少量有效记忆，未做语义/FTS 检索、禁用/全清或任务经验治理。 |
 | `TOOLS.md` | 部分完成 | `ALL_TOOLS` 与风险表覆盖现有工具，CSV、`.docx`（`read_docx`）、`.xlsx`（`read_xlsx`）、文本型 `.pdf`（`read_pdf`）、指定版本 GitHub 源码读取、`file_info` 与受逐次审批的 `create_directory` / `copy_file` / `move_file` / `delete_file` / `copy_directory` / `move_directory` / `delete_directory` 已加入，副作用工具异常后不自动重试；扫描图片/加密 PDF、图表与通用网络工具未做。 |
 | `MCP.md` | 部分完成 | DeepWiki Streamable HTTP 两个固定工具已实机验收；2026-12-09 已补齐受控 Streamable HTTP / Stdio 通用配置、`${ENV_VAR}` 凭据引用与脱敏、启停/探测（`/mcp/servers`）、统一逐次审批工具 `call_mcp_tool`（`external_read`）及桌面设置页管理 UI（本地桩测试与打包端弹窗已验）。资源/模板列表与真实外部 MCP 端到端审批样本待补。`github_source` 不是 MCP 工具。 |
 | `SKILLS.md` | 部分完成 | 内置 CSV `SKILL.md` 已按本轮用户任务加载并经真实模型、桌面验收；2026-12-09 已补齐用户级（`APP_HOME/skills`）与工作区级（`.axu/skills`）`SKILL.md` 受控发现、格式/路径校验、默认停用与显式启停、创建/删除（`/skills`）及桌面设置页管理 UI，禁止任意脚本执行与工具结果注入。外部 Skill 市场安装未做。 |
-| `SECURITY.md` | 部分完成 | 路径与敏感文件边界、逐次审批、loopback 鉴权、脱敏、恶意项目样本（`adversarial_project` 与 `adversarial_injection` 均通过 `MiniMax-M3` 实测）与 `test_security_boundaries.py` 注入隔离测试已做；命令仍执行工作区代码，无 OS 沙箱；Keychain 和更广对抗覆盖待做。 |
+| `SECURITY.md` | 部分完成 | 路径与敏感文件边界、逐次审批、loopback 鉴权、脱敏、macOS Keychain 托管模型与 MCP 密钥、恶意项目样本（`adversarial_project` 与 `adversarial_injection` 均通过 `MiniMax-M3` 实测）与 `test_security_boundaries.py` 注入隔离测试已做；命令仍执行工作区代码，无 OS 沙箱；更广对抗覆盖待做。 |
 | `EVENTS.md` 事件 | 已完成（序号与补发） | 运行、工具和审批事件可实时展示，断线交互任务会协作式取消并可查终态；WS 事件已按 `run_id` 分配单调 `sequence`，关键事件持久化至 `run_events` 表，支持 `GET /runs/{run_id}/events?after_sequence=...` 增量补发与前端去重。 |
 | `EVENTS.md` 可观测 | 部分完成 | `agent_runs` 保存模型配置及模型/工具调用汇总，`run_call_records` 保存逐次状态、耗时、错误类型与可得 Token，`approval_decisions` 保存审批决定；历史页与 `/runs/{run_id}/trace` 可按运行核对和导出，`/metrics` 可按工作区/会话/时间汇总。已支持通过 `MODEL_PRICING_JSON` 为已知单价的模型计算单次与汇总 `estimated_cost`，未配置价格或缺失用量保持未知；通用日志查询导出仍未做。 |
 | `EVALUATION.md` | 部分完成 | 已有 Markdown、CSV、多文件修复、恶意项目及公开源码隔离样本，报告含成功率、权限违规和用量；EVAL-001～018 未全覆盖。源码固定样本重复 5/5，不代表其他任务成功率。 |
-| `UI.md` | 部分完成 | 对话、表格 Markdown、工具卡、结构化 Todo、历史、记忆、浅/深主题、模型设置和已核验 Markdown 成果卡已做；上传/拖拽、代码高亮、公式、消息编辑/导出、通用成果预览未做。 |
-| `API.md` | 部分完成 | 已有运行状态、审批、逐次调用、`/runs/{run_id}/trace`、`/runs/{run_id}/events`、`/runs/{run_id}/takeover`、`/metrics`、`/artifacts`、`/capabilities`、`/skills`、`/mcp/servers`、`/jobs/missed` 与 WebSocket 的 `pause`、`plan.adjust`、`run.resume`；统一 HTTP 业务错误码仍未做。 |
+| `UI.md` | 部分完成 | 对话、表格 Markdown、代码块语法高亮与复制、离线公式样式、工具卡、结构化 Todo、历史、记忆、浅/深主题、模型设置、成果预览弹窗（Markdown/文本/JSON/CSV/Word/Excel/PDF）、工作区文件选择与拖拽导入（`/workspace/upload`）、用户消息编辑重发与对话导出已做；在线 KaTeX 排版与通用非文本二进制（图片/音视频）预览未做。 |
+| `API.md` | 部分完成 | 已有运行状态、审批、逐次调用、`/runs/{run_id}/trace`、`/runs/{run_id}/events`、`/runs/{run_id}/takeover`、`/metrics`、`/artifacts`、`/artifacts/preview`、`/workspace/upload`、`/capabilities`、`/skills`、`/mcp/servers`、`/jobs/missed` 与 WebSocket 的 `pause`、`plan.adjust`、`run.resume`；统一 HTTP 业务错误码仍未做。 |
 | `DATABASE.md` | 部分完成 | 三库、在线备份、运行/调度/命令/修复表、运行级用量、`run_call_records` 及 `approval_decisions` 已做；目标 `task_items`、独立 `artifacts`、持久 `events` 等表尚未建。当前逐次模型/工具调用和审批由上述两张表承载，不再列为缺失。 |
 | `ROADMAP.md` 阶段一/二 | 部分完成 | macOS 单 Agent Markdown MVP 固定样本与桌面主链已验收；跨平台、通用成果及高级设置仍未覆盖。 |
 | `ROADMAP.md` 阶段三/四 | 部分完成 | 结构化 Todo 与版本化计划调整、安全边界暂停与接管继续、只读安全续跑、相关记忆注入、旧工具结果清理与请求级历史摘要已做；通用跨重启中断续跑和真实模型长会话对照仍待补齐。 |

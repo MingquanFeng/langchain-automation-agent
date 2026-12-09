@@ -6,6 +6,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::PathBuf,
+    process::Stdio,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -598,9 +599,67 @@ fn save_model_settings_file(
     read_model_settings_file(path)
 }
 
+const KEYCHAIN_SERVICE: &str = "com.fmq.automationagent";
+
+#[cfg(target_os = "macos")]
+fn keychain_find(account: &str) -> Option<String> {
+    let output = std::process::Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-a", account, "-s", KEYCHAIN_SERVICE, "-w"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let secret = String::from_utf8_lossy(&output.stdout).trim_end_matches(['\r', '\n']).to_string();
+    (!secret.is_empty()).then_some(secret)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn keychain_find(_account: &str) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn keychain_set(account: &str, value: &str) -> Result<(), String> {
+    let escaped_acc = account.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped_svc = KEYCHAIN_SERVICE.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped_val = value.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "add-generic-password -U -a \"{escaped_acc}\" -s \"{escaped_svc}\" -w \"{escaped_val}\"\n"
+    );
+    let mut child = std::process::Command::new("/usr/bin/security")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("无法调用 macOS Keychain：{error}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(script.as_bytes())
+            .map_err(|error| format!("写入 Keychain 失败：{error}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("等待 Keychain 响应失败：{error}"))?;
+    if !output.status.success() {
+        return Err("保存 API Key 到 macOS Keychain 失败。".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn keychain_set(_account: &str, _value: &str) -> Result<(), String> {
+    Err("当前平台不支持 macOS Keychain。".into())
+}
+
 #[tauri::command]
 fn get_model_settings(state: State<'_, Arc<RuntimeState>>) -> Result<ModelSettings, String> {
-    read_model_settings_file(&PathBuf::from(&state.info().config_path))
+    let mut settings = read_model_settings_file(&PathBuf::from(&state.info().config_path))?;
+    if !settings.has_api_key && keychain_find("LLM_API_KEY").is_some() {
+        settings.has_api_key = true;
+    }
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -608,9 +667,36 @@ fn save_model_settings(
     provider: String, model: String, base_url: String, api_key: String,
     state: State<'_, Arc<RuntimeState>>,
 ) -> Result<ModelSettings, String> {
-    save_model_settings_file(
-        &PathBuf::from(&state.info().config_path), &provider, &model, &base_url, &api_key,
-    )
+    let config_path = PathBuf::from(&state.info().config_path);
+    let trimmed_key = api_key.trim();
+    if cfg!(target_os = "macos") {
+        let settings = read_model_settings_file(&config_path)?;
+        let keychain_has_key = keychain_find("LLM_API_KEY").is_some();
+        if trimmed_key.is_empty() && !settings.has_api_key && !keychain_has_key {
+            return Err("首次配置模型时，请输入对应的 API Key。".into());
+        }
+        if !trimmed_key.is_empty() {
+            if trimmed_key.len() > 4096 || trimmed_key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err("API Key 不能包含空白或控制字符，也不能超过 4096 字符。".into());
+            }
+            keychain_set("LLM_API_KEY", trimmed_key)?;
+        } else if settings.has_api_key {
+            if let Ok(contents) = fs::read_to_string(&config_path) {
+                if let Some(legacy_key) = config_value(&contents, "LLM_API_KEY").filter(|v| !v.is_empty()) {
+                    let _ = keychain_set("LLM_API_KEY", legacy_key);
+                }
+            }
+        }
+        let placeholder = if trimmed_key.is_empty() && !keychain_has_key && !settings.has_api_key { "" } else { "keychain_managed" };
+        let mut updated = save_model_settings_file(&config_path, &provider, &model, &base_url, placeholder)?;
+        if let Ok(contents) = fs::read_to_string(&config_path) {
+            let cleaned = contents.replace("LLM_API_KEY=keychain_managed\n", "LLM_API_KEY=\n");
+            let _ = write_private_config(&config_path, &cleaned);
+        }
+        updated.has_api_key = true;
+        return Ok(updated);
+    }
+    save_model_settings_file(&config_path, &provider, &model, &base_url, &api_key)
 }
 
 fn migrate_legacy_model_defaults(config_path: &PathBuf) -> Result<(), String> {

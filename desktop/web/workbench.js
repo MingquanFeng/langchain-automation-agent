@@ -56,6 +56,12 @@ const mcpDialog = $("#mcpDialog");
 const closeMcpDialogButton = $("#closeMcpDialog");
 const mcpStatus = $("#mcpStatus");
 const newMcpButton = $("#newMcpButton");
+const newMcpSecretButton = $("#newMcpSecretButton");
+const mcpSecretForm = $("#mcpSecretForm");
+const mcpSecretNameInput = $("#mcpSecretNameInput");
+const mcpSecretValueInput = $("#mcpSecretValueInput");
+const mcpSecretsList = $("#mcpSecretsList");
+const cancelMcpSecretButton = $("#cancelMcpSecretButton");
 const mcpForm = $("#mcpForm");
 const mcpNameInput = $("#mcpNameInput");
 const mcpTransportInput = $("#mcpTransportInput");
@@ -2565,14 +2571,77 @@ async function loadMcpServers() {
   }
 }
 
+async function loadMcpSecrets() {
+  try {
+    const resp = await serviceFetch("/secrets/mcp");
+    const data = await resp.json();
+    if (!resp.ok) return;
+    newMcpSecretButton.disabled = !data.supported;
+    const keys = Array.isArray(data.keys) ? data.keys : [];
+    mcpSecretsList.replaceChildren();
+    if (!data.supported) {
+      mcpSecretsList.textContent = "当前系统不支持 macOS Keychain。";
+      return;
+    }
+    if (!keys.length) {
+      mcpSecretsList.textContent = "当前尚未在 Keychain 登记 MCP 密钥。";
+      return;
+    }
+    const label = document.createElement("span");
+    label.textContent = "已存 Keychain 变量：";
+    mcpSecretsList.append(label);
+    for (const keyName of keys) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "memory-action danger";
+      chip.style.marginLeft = "6px";
+      chip.textContent = `${keyName} ×`;
+      chip.title = `从 Keychain 删除 ${keyName}`;
+      chip.addEventListener("click", async () => {
+        await serviceFetch(`/secrets/mcp/${encodeURIComponent(keyName)}`, { method: "DELETE" });
+        await loadMcpSecrets();
+      });
+      mcpSecretsList.append(chip);
+    }
+  } catch { /* 忽略 Keychain 列表读取异常，不阻塞服务管理。 */ }
+}
+
 openMcpSettingsButton.addEventListener("click", () => {
   settingsDialog.close();
   mcpForm.hidden = true;
+  mcpSecretForm.hidden = true;
   syncMcpTransportFields();
   mcpDialog.showModal();
   void loadMcpServers();
+  void loadMcpSecrets();
 });
 closeMcpDialogButton.addEventListener("click", () => mcpDialog.close());
+newMcpSecretButton.addEventListener("click", () => {
+  mcpSecretForm.hidden = !mcpSecretForm.hidden;
+  if (!mcpSecretForm.hidden) {
+    void loadMcpSecrets();
+    mcpSecretNameInput.focus();
+  }
+});
+cancelMcpSecretButton.addEventListener("click", () => { mcpSecretForm.hidden = true; });
+mcpSecretForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  mcpStatus.textContent = "正在写入 Keychain…";
+  try {
+    const resp = await serviceFetch("/secrets/mcp", {
+      method: "POST",
+      body: { name: mcpSecretNameInput.value.trim(), value: mcpSecretValueInput.value },
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "写入 Keychain 失败");
+    mcpSecretValueInput.value = "";
+    mcpSecretNameInput.value = "";
+    mcpStatus.textContent = `已存入 Keychain：\${${data.name}}`;
+    await loadMcpSecrets();
+  } catch (err) {
+    mcpStatus.textContent = err instanceof Error ? err.message : "写入 Keychain 失败";
+  }
+});
 newMcpButton.addEventListener("click", () => {
   mcpForm.reset();
   syncMcpTransportFields();

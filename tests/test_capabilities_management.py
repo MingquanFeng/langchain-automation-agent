@@ -243,3 +243,50 @@ def test_mcp_probe_and_tool_call_with_stub_session(isolated_env, monkeypatch):
         # 删除清理
         assert client.delete("/mcp/servers/local_echo").status_code == 200
         assert all(item["name"] != "local_echo" for item in client.get("/mcp/servers").json())
+
+
+def test_mcp_keychain_secrets_crud_and_runtime_resolution(isolated_env, monkeypatch):
+    """MCP 密钥通过 Keychain API 仅登记变量名，运行时按需解析，不返回或不落盘明文。"""
+    import agent.secrets as secrets_mod
+
+    app_home, _ = isolated_env
+    monkeypatch.setattr(secrets_mod, "APP_HOME", app_home)
+    monkeypatch.setattr(secrets_mod, "is_keychain_supported", lambda: True)
+
+    fake_keychain: dict[str, str] = {}
+
+    def _fake_set(account: str, value: str) -> None:
+        fake_keychain[account] = value
+
+    def _fake_get(account: str) -> str | None:
+        return fake_keychain.get(account)
+
+    def _fake_del(account: str) -> bool:
+        return fake_keychain.pop(account, None) is not None
+
+    monkeypatch.setattr(secrets_mod, "set_secret", _fake_set)
+    monkeypatch.setattr(secrets_mod, "get_secret", _fake_get)
+    monkeypatch.setattr(secrets_mod, "delete_secret", _fake_del)
+    monkeypatch.setattr(mcp_mod, "get_secret", _fake_get)
+
+    with TestClient(server_mod.app) as client:
+        saved = client.post("/secrets/mcp", json={"name": "KC_MCP_TOKEN", "value": "kc-secret-987"})
+        assert saved.status_code == 200
+        assert saved.json() == {"name": "KC_MCP_TOKEN", "status": "saved"}
+
+        listed = client.get("/secrets/mcp")
+        assert listed.status_code == 200
+        assert listed.json()["keys"] == ["KC_MCP_TOKEN"]
+        assert "kc-secret-987" not in listed.text
+        assert "kc-secret-987" not in (app_home / "keychain-keys.json").read_text(encoding="utf-8")
+
+        # 运行时 ${KC_MCP_TOKEN} 自动回退从 Keychain 解析
+        monkeypatch.delenv("KC_MCP_TOKEN", raising=False)
+        resolved = mcp_mod._resolve_kv_runtime({"Authorization": "${KC_MCP_TOKEN}"})
+        assert resolved == {"Authorization": "kc-secret-987"}
+
+        deleted = client.delete("/secrets/mcp/KC_MCP_TOKEN")
+        assert deleted.status_code == 200
+        assert deleted.json()["deleted"] is True
+        assert client.get("/secrets/mcp").json()["keys"] == []
+

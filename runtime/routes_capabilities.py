@@ -16,6 +16,12 @@ from agent.mcp import (
     update_mcp_server,
     upsert_mcp_server,
 )
+from agent.secrets import (
+    is_keychain_supported,
+    list_mcp_secret_names,
+    remove_mcp_secret,
+    save_mcp_secret,
+)
 from agent.skills import (
     SkillRecord,
     SkillSource,
@@ -191,6 +197,42 @@ def create_mcp_server(payload: McpServerUpsertRequest) -> dict[str, Any]:
     return entry
 
 
+class McpSecretRequest(BaseModel):
+    """保存 MCP 密钥到 macOS Keychain 的请求体。"""
+
+    name: str = Field(min_length=1, max_length=64)
+    value: str = Field(min_length=1, max_length=4096)
+
+
+@router.get("/secrets/mcp")
+def get_mcp_secrets() -> dict[str, Any]:
+    """仅返回 Keychain 可用状态与已登记变量名列表，绝不返回密钥值。"""
+    return {
+        "supported": is_keychain_supported(),
+        "keys": list_mcp_secret_names(),
+    }
+
+
+@router.post("/secrets/mcp")
+def create_mcp_secret(payload: McpSecretRequest) -> dict[str, str]:
+    """保存 MCP 密钥到 macOS Keychain。"""
+    try:
+        saved = save_mcp_secret(payload.name, payload.value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"name": saved, "status": "saved"}
+
+
+@router.delete("/secrets/mcp/{name}")
+def delete_mcp_secret_route(name: str) -> dict[str, Any]:
+    """从 macOS Keychain 删除指定 MCP 密钥。"""
+    try:
+        deleted = remove_mcp_secret(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"name": name, "deleted": deleted}
+
+
 @router.put("/mcp/servers/{name}")
 def edit_mcp_server(name: str, payload: McpServerUpdateRequest) -> dict[str, Any]:
     """更新或启停受控 MCP Server。"""
@@ -205,6 +247,42 @@ def edit_mcp_server(name: str, payload: McpServerUpdateRequest) -> dict[str, Any
     entry = serialize_mcp_server_public(cfg)
     entry["source"] = "configured"
     return entry
+
+
+class McpSecretRequest(BaseModel):
+    """保存 MCP 密钥到 macOS Keychain 的请求体。"""
+
+    name: str = Field(min_length=1, max_length=64)
+    value: str = Field(min_length=1, max_length=4096)
+
+
+@router.get("/secrets/mcp")
+def get_mcp_secrets() -> dict[str, Any]:
+    """仅返回 Keychain 可用状态与已登记变量名列表，绝不返回密钥值。"""
+    return {
+        "supported": is_keychain_supported(),
+        "keys": list_mcp_secret_names(),
+    }
+
+
+@router.post("/secrets/mcp")
+def create_mcp_secret(payload: McpSecretRequest) -> dict[str, str]:
+    """保存 MCP 密钥到 macOS Keychain。"""
+    try:
+        saved = save_mcp_secret(payload.name, payload.value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"name": saved, "status": "saved"}
+
+
+@router.delete("/secrets/mcp/{name}")
+def delete_mcp_secret_route(name: str) -> dict[str, Any]:
+    """从 macOS Keychain 删除指定 MCP 密钥。"""
+    try:
+        deleted = remove_mcp_secret(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"name": name, "deleted": deleted}
 
 
 @router.delete("/mcp/servers/{name}")
@@ -232,3 +310,39 @@ async def probe_mcp_server_route(name: str) -> dict[str, Any]:
     entry = serialize_mcp_server_public(cfg)
     entry["source"] = "configured"
     return entry
+
+
+class McpSecretRequest(BaseModel):
+    """保存 MCP 密钥到 macOS Keychain 的请求体。"""
+
+    name: str = Field(min_length=1, max_length=64)
+    value: str = Field(min_length=1, max_length=4096)
+
+
+@router.get("/secrets/mcp")
+def get_mcp_secrets() -> dict[str, Any]:
+    """仅返回 Keychain 可用状态与已登记变量名列表，绝不返回密钥值。"""
+    return {
+        "supported": is_keychain_supported(),
+        "keys": list_mcp_secret_names(),
+    }
+
+
+@router.post("/secrets/mcp")
+def create_mcp_secret(payload: McpSecretRequest) -> dict[str, str]:
+    """保存 MCP 密钥到 macOS Keychain。"""
+    try:
+        saved = save_mcp_secret(payload.name, payload.value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"name": saved, "status": "saved"}
+
+
+@router.delete("/secrets/mcp/{name}")
+def delete_mcp_secret_route(name: str) -> dict[str, Any]:
+    """从 macOS Keychain 删除指定 MCP 密钥。"""
+    try:
+        deleted = remove_mcp_secret(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"name": name, "deleted": deleted}
