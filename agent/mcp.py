@@ -19,6 +19,7 @@ from mcp.client.streamable_http import streamable_http_client
 
 from .config import APP_HOME, ROOT
 from .redaction import redact_sensitive_text
+from .sandbox import sandbox_temp_dir, wrap_command_for_sandbox
 from .secrets import get_secret
 from .workspace import current_workspace
 
@@ -56,6 +57,7 @@ class McpServerConfig:
     args: tuple[str, ...] = ()
     env: dict[str, str] = field(default_factory=dict)
     cwd: str = ""
+    allow_network: bool = False
     cached_tools: tuple[McpToolSummary, ...] = ()
     last_probe_status: str | None = None
     last_probe_error: str | None = None
@@ -122,6 +124,7 @@ def normalize_mcp_server(payload: dict[str, Any], *, existing: McpServerConfig |
     if transport not in {"streamable_http", "stdio"}:
         raise ValueError("transport 仅支持 streamable_http 或 stdio。")
     enabled = bool(payload.get("enabled", existing.enabled if existing else False))
+    allow_network = bool(payload.get("allow_network", existing.allow_network if existing else False))
 
     if transport == "streamable_http":
         url = _validate_http_url(str(payload.get("url") or (existing.url if existing else "")))
@@ -167,6 +170,7 @@ def normalize_mcp_server(payload: dict[str, Any], *, existing: McpServerConfig |
         args=args,
         env=env,
         cwd=cwd,
+        allow_network=allow_network if transport == "stdio" else False,
         cached_tools=existing.cached_tools if keep_probe and existing else (),
         last_probe_status=existing.last_probe_status if keep_probe and existing else None,
         last_probe_error=existing.last_probe_error if keep_probe and existing else None,
@@ -185,6 +189,7 @@ def _serialize_server(cfg: McpServerConfig) -> dict[str, Any]:
         "args": list(cfg.args),
         "env": dict(cfg.env),
         "cwd": cfg.cwd,
+        "allow_network": cfg.allow_network,
         "cached_tools": [
             {"name": t.name, "description": t.description, "params": list(t.params)}
             for t in cfg.cached_tools
@@ -218,6 +223,7 @@ def _deserialize_server(raw: dict[str, Any]) -> McpServerConfig | None:
             args=cfg.args,
             env=cfg.env,
             cwd=cfg.cwd,
+            allow_network=cfg.allow_network,
             cached_tools=tools,
             last_probe_status=raw.get("last_probe_status"),
             last_probe_error=raw.get("last_probe_error"),
@@ -324,16 +330,28 @@ def _resolve_kv_runtime(mapping: dict[str, str]) -> dict[str, str]:
     return resolved
 
 
-def _build_stdio_params(cfg: McpServerConfig) -> StdioServerParameters:
+def _build_stdio_params(cfg: McpServerConfig, *, temp_dir: Path | None = None) -> StdioServerParameters:
     env = {k: os.environ[k] for k in _SAFE_INHERITED_ENV if k in os.environ}
     env.update(_resolve_kv_runtime(cfg.env))
+    if temp_dir is not None:
+        env["TMPDIR"] = str(temp_dir)
+    ws = current_workspace(ROOT / "data").resolve()
     cwd: str | None = None
     if cfg.cwd:
-        ws = current_workspace(ROOT / "data").resolve()
         candidate = (ws / cfg.cwd).resolve()
         candidate.relative_to(ws)
         cwd = str(candidate)
-    return StdioServerParameters(command=cfg.command, args=list(cfg.args), env=env, cwd=cwd)
+    raw_argv = [cfg.command, *cfg.args]
+    if temp_dir is not None:
+        sandbox_argv, _ = wrap_command_for_sandbox(
+            raw_argv,
+            workspace=ws if ws.is_dir() else None,
+            temp_dir=temp_dir,
+            allow_network=cfg.allow_network,
+        )
+    else:
+        sandbox_argv = raw_argv
+    return StdioServerParameters(command=sandbox_argv[0], args=sandbox_argv[1:], env=env, cwd=cwd)
 
 
 async def _with_mcp_session(cfg: McpServerConfig, action):
@@ -344,11 +362,12 @@ async def _with_mcp_session(cfg: McpServerConfig, action):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     return await action(session)
-    params = _build_stdio_params(cfg)
-    async with stdio_client(params) as (read, write):
-        async with ClientSession(read, write) as session:
-            await session.initialize()
-            return await action(session)
+    with sandbox_temp_dir("axu-mcp-") as temp_dir:
+        params = _build_stdio_params(cfg, temp_dir=temp_dir)
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                return await action(session)
 
 
 async def probe_mcp_server(name: str) -> McpServerConfig:
@@ -382,6 +401,7 @@ async def probe_mcp_server(name: str) -> McpServerConfig:
             args=cfg.args,
             env=cfg.env,
             cwd=cfg.cwd,
+            allow_network=cfg.allow_network,
             cached_tools=tuple(tools),
             last_probe_status="ok",
             last_probe_error=None,
@@ -398,6 +418,7 @@ async def probe_mcp_server(name: str) -> McpServerConfig:
             args=cfg.args,
             env=cfg.env,
             cwd=cfg.cwd,
+            allow_network=cfg.allow_network,
             cached_tools=cfg.cached_tools,
             last_probe_status="error",
             last_probe_error=redact_sensitive_text(str(exc) or type(exc).__name__)[:240],

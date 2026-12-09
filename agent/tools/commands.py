@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ from langchain_core.tools import tool
 
 from ..context import AgentContext, TaskCancelledError, check_cancelled, resolve_runtime_store
 from ..redaction import redact_sensitive_text
+from ..sandbox import is_os_sandbox_supported, sandbox_temp_dir, wrap_command_for_sandbox
 from . import files as files_mod
 
 
@@ -34,6 +36,7 @@ _CARGO_SUBCOMMANDS = frozenset({"check", "test", "build", "clippy"})
 _NODE_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
 _PACKAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 _PACKAGE_VERSION = re.compile(r"[0-9][A-Za-z0-9.!+_-]{0,63}")
+_COMMAND_ALLOW_NETWORK: ContextVar[bool] = ContextVar("_command_allow_network", default=False)
 
 
 class CommandValidationError(ValueError):
@@ -203,6 +206,7 @@ def prepare_command_preview(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
         "cwd": str(resolved_cwd.relative_to(_workspace_root())) or ".",
         "timeout_seconds": timeout_seconds,
         "category": category,
+        "sandbox": "macos_sandbox_exec" if is_os_sandbox_supported() else "none",
     }
     if category == "node_script":
         project_root = _nearest_project_root(resolved_cwd, _workspace_root(), ("package.json",))
@@ -252,6 +256,7 @@ def prepare_install_preview(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
         "category": "python_dependency",
         "package": package,
         "version": version,
+        "sandbox": "macos_sandbox_exec" if is_os_sandbox_supported() else "none",
     }, ""
 
 
@@ -270,7 +275,7 @@ def validate_saved_command(argv: list[str], cwd: str, timeout_seconds: int) -> t
     return preview, ""
 
 
-def _safe_environment() -> dict[str, str]:
+def _safe_environment(temp_dir: Path | None = None) -> dict[str, str]:
     """只继承运行常见开发命令所需环境，不传递 API Key 等应用变量。"""
     # Tauri sidecar 的 PATH 可能不含 Homebrew Node 或 rustup Cargo；只补标准安装目录，
     # 不扫描项目目录或任意用户自定义脚本路径。
@@ -280,6 +285,8 @@ def _safe_environment() -> dict[str, str]:
     cargo_paths = [str(cargo_bin)] if cargo_bin is not None and (cargo_bin / "cargo").is_file() else []
     path_parts = [*node_paths, *cargo_paths, os.environ.get("PATH", os.defpath)]
     environment = {"PATH": os.pathsep.join(path_parts), "HOME": home}
+    if temp_dir is not None:
+        environment["TMPDIR"] = str(temp_dir)
     for name in ("LANG", "LC_ALL", "LC_CTYPE", "TERM"):
         value = os.environ.get(name)
         if value:
@@ -307,60 +314,72 @@ def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
             pass
 
 
-def _run_process(argv: list[str], cwd: Path, timeout_seconds: int, context: AgentContext | None) -> tuple[str, int | None, str]:
+def _run_process(
+    argv: list[str],
+    cwd: Path,
+    timeout_seconds: int,
+    context: AgentContext | None,
+) -> tuple[str, int | None, str]:
     """运行命令并有界收集输出，返回 status、退出码和脱敏后的输出。"""
-    process = subprocess.Popen(
-        argv,
-        cwd=cwd,
-        env=_safe_environment(),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        start_new_session=os.name == "posix",
-    )
-    chunks: list[bytes] = []
-    captured = 0
-    truncated = False
+    with sandbox_temp_dir("axu-cmd-") as temp_dir:
+        sandbox_argv, _ = wrap_command_for_sandbox(
+            argv,
+            workspace=_workspace_root(),
+            temp_dir=temp_dir,
+            allow_network=_COMMAND_ALLOW_NETWORK.get(),
+        )
+        process = subprocess.Popen(
+            sandbox_argv,
+            cwd=cwd,
+            env=_safe_environment(temp_dir=temp_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=os.name == "posix",
+        )
+        chunks: list[bytes] = []
+        captured = 0
+        truncated = False
 
-    def drain() -> None:
-        nonlocal captured, truncated
-        assert process.stdout is not None
-        while chunk := process.stdout.read(4096):
-            remaining = MAX_OUTPUT_BYTES - captured
-            if remaining > 0:
-                chunks.append(chunk[:remaining])
-                captured += min(len(chunk), remaining)
-            if len(chunk) > remaining:
-                truncated = True
+        def drain() -> None:
+            nonlocal captured, truncated
+            assert process.stdout is not None
+            while chunk := process.stdout.read(4096):
+                remaining = MAX_OUTPUT_BYTES - captured
+                if remaining > 0:
+                    chunks.append(chunk[:remaining])
+                    captured += min(len(chunk), remaining)
+                if len(chunk) > remaining:
+                    truncated = True
 
-    reader = threading.Thread(target=drain, name="command-output-reader", daemon=True)
-    reader.start()
-    deadline = time.monotonic() + timeout_seconds
-    status = "succeeded"
-    try:
-        while process.poll() is None:
-            check_cancelled(context)
-            if time.monotonic() >= deadline:
-                status = "timed_out"
-                _terminate_process_group(process)
-                break
-            time.sleep(0.05)
-    except TaskCancelledError:
-        status = "cancelled"
-        _terminate_process_group(process)
-        raise
-    finally:
-        if process.poll() is None:
+        reader = threading.Thread(target=drain, name="command-output-reader", daemon=True)
+        reader.start()
+        deadline = time.monotonic() + timeout_seconds
+        status = "succeeded"
+        try:
+            while process.poll() is None:
+                check_cancelled(context)
+                if time.monotonic() >= deadline:
+                    status = "timed_out"
+                    _terminate_process_group(process)
+                    break
+                time.sleep(0.05)
+        except TaskCancelledError:
+            status = "cancelled"
             _terminate_process_group(process)
-        reader.join(timeout=2)
+            raise
+        finally:
+            if process.poll() is None:
+                _terminate_process_group(process)
+            reader.join(timeout=2)
 
-    exit_code = process.poll()
-    output = redact_sensitive_text(b"".join(chunks).decode("utf-8", errors="replace"))
-    if truncated:
-        output += "\n[输出已截断至 64 KiB]"
-    if status == "succeeded" and exit_code != 0:
-        status = "failed"
-    return status, exit_code, output
+        exit_code = process.poll()
+        output = redact_sensitive_text(b"".join(chunks).decode("utf-8", errors="replace"))
+        if truncated:
+            output += "\n[输出已截断至 64 KiB]"
+        if status == "succeeded" and exit_code != 0:
+            status = "failed"
+        return status, exit_code, output
 
 
 def _run_audited_command(
@@ -375,6 +394,7 @@ def _run_audited_command(
     cancel_note: str,
     error_prefix: str,
     track_repair: bool = False,
+    allow_network: bool = False,
 ) -> tuple[str | None, str | None, int | None, str]:
     """统一登记审计记录、运行子进程、处理取消/OSError 并收敛审计终态。"""
     audit_store = resolve_runtime_store(context)
@@ -399,6 +419,7 @@ def _run_audited_command(
         workspace=str(files_mod.workspace_root()),
         **extra,
     )
+    token = _COMMAND_ALLOW_NETWORK.set(allow_network)
     try:
         status, exit_code, output = _run_process(argv, cwd, timeout_seconds, context)
     except TaskCancelledError:
@@ -416,6 +437,8 @@ def _run_audited_command(
         if track_repair and context is not None:
             context.command_results[call_id] = {"status": "failed", "exit_code": None}
         return message, None, None, ""
+    finally:
+        _COMMAND_ALLOW_NETWORK.reset(token)
 
     audit_store.finish_command_execution(
         audit_id, status=status, exit_code=exit_code, output_summary=output,
@@ -520,6 +543,7 @@ def install_python_dependency(
         cancel_note="用户取消安装",
         error_prefix="无法启动安装",
         track_repair=False,
+        allow_network=True,
     )
     if err_message is not None:
         return err_message

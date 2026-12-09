@@ -61,7 +61,7 @@ API Key 优先使用操作系统安全凭据存储机制保存。
 
 `install_python_dependency` 是单独的安装入口，只在当前 Python 项目已有可核验 `.venv` 时可用。包名和明确版本构成固定的 PyPI wheel 安装命令；不接受用户提供的 Shell、安装参数、requirements 文件或自定义索引。每次安装单独审批并记录实际命令与终态。`--only-binary=:all:` 避免运行源码构建脚本，但第三方 wheel 及其依赖仍可能在后续导入时执行代码；当前没有 OS 沙箱。
 
-`npm run` 可能执行 `pre*`/`post*` 脚本，`pytest` 可能加载测试、`conftest.py` 和插件，Cargo 可能运行 `build.rs`、过程宏或测试。白名单只限制命令入口，不证明项目代码安全。精简环境不传递应用 API Key，但子进程仍拥有当前用户的文件与网络权限；当前没有通用 OS 沙箱。工作区内容可能在审批后变化，执行前会重新校验命令类别，但不会冻结脚本或依赖内容。审批前应检查来源和具体代码；有更强隔离前不开放通用 Shell。
+`npm run` 可能执行 `pre*`/`post*` 脚本，`pytest` 可能加载测试、`conftest.py` 和插件，Cargo 可能运行 `build.rs`、过程宏或测试。白名单只限制命令入口，不证明项目代码安全。在 macOS 上，`run_command`、`install_python_dependency` 与 Stdio MCP 子进程现已统一通过 `agent/sandbox.py` 接入 `/usr/bin/sandbox-exec`：限制文件写入仅在当前工作区与单次专用临时目录内，禁止读取 `~/.ssh`、`~/.aws`、`~/.gnupg`、`APP_HOME` 等敏感目录，且 `run_command` 与默认 Stdio MCP 均禁用网络（`install_python_dependency` 为访问 PyPI 保留网络，Stdio MCP 可显式配置 `allow_network=true`）。非 macOS 平台仍降级为精简环境与白名单约束；审批前仍应检查来源和具体代码；有跨平台 OS 沙箱前不开放通用 Shell。
 
 若后续引入通用 Shell、Python 等高权限工具，应先提供可靠的受限制执行环境。
 

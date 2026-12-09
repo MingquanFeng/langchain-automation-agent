@@ -64,6 +64,7 @@ class McpServerUpsertRequest(BaseModel):
     args: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
     cwd: str = ""
+    allow_network: bool = False
 
 
 class McpServerUpdateRequest(BaseModel):
@@ -77,6 +78,7 @@ class McpServerUpdateRequest(BaseModel):
     args: list[str] | None = None
     env: dict[str, str] | None = None
     cwd: str | None = None
+    allow_network: bool | None = None
 
 
 def _active_workspace():

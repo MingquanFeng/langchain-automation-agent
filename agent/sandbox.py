@@ -1,0 +1,146 @@
+"""受控子进程 OS 沙箱辅助模块（macOS sandbox-exec）。
+
+为 run_command、install_python_dependency 与 Stdio MCP 子进程提供统一的
+目录写入边界、敏感路径禁读与默认禁网约束；非 macOS 平台安全降级。
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+from typing import Iterable, Iterator
+
+from . import config as config_mod
+
+
+SANDBOX_EXEC_BIN = "/usr/bin/sandbox-exec"
+
+# 常见个人凭据与浏览器敏感目录（相对于用户主目录）
+_HOME_SENSITIVE_SUBPATHS = (
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    "Library/Keychains",
+    "Library/Cookies",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Firefox",
+)
+
+
+def is_os_sandbox_supported() -> bool:
+    """当前平台是否支持 macOS sandbox-exec 进程隔离。"""
+    return sys.platform == "darwin" and Path(SANDBOX_EXEC_BIN).is_file()
+
+
+def _sbpl_quote(value: str) -> str:
+    """转义 SBPL 字符串字面量中的反斜杠与双引号。"""
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _resolve_existing_or_norm(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return Path(str(path))
+
+
+def default_deny_read_paths(workspace: Path | None = None) -> tuple[Path, ...]:
+    """收集不应被受控子进程读取的用户凭据目录与应用数据目录。"""
+    candidates: list[Path] = []
+    home = Path.home()
+    for rel in _HOME_SENSITIVE_SUBPATHS:
+        candidates.append(home / rel)
+    if config_mod.APP_HOME is not None:
+        candidates.append(config_mod.APP_HOME)
+    candidates.append(config_mod.ROOT / "data")
+
+    ws_resolved = _resolve_existing_or_norm(workspace) if workspace is not None else None
+    result: list[Path] = []
+    seen: set[Path] = set()
+    for raw in candidates:
+        resolved = _resolve_existing_or_norm(raw)
+        if resolved in seen:
+            continue
+        # 若测试或运行把工作区设在 data/ 下，避免祖先目录规则误伤当前工作区本身。
+        if ws_resolved is not None and (ws_resolved == resolved or ws_resolved.is_relative_to(resolved)):
+            continue
+        seen.add(resolved)
+        result.append(resolved)
+    return tuple(result)
+
+
+def build_macos_sandbox_profile(
+    *,
+    workspace: Path | None,
+    temp_dir: Path,
+    allow_network: bool = False,
+    deny_read_paths: Iterable[Path] = (),
+) -> str:
+    """构造 macOS sandbox-exec SBPL 策略：限工作区/临时目录写、禁读敏感目录、按需禁网。"""
+    lines = ["(version 1)", "(allow default)"]
+    if not allow_network:
+        lines.append("(deny network*)")
+
+    # 显式收紧全盘写权限，仅开放当前工作区、本次专用临时目录及基础设备节点。
+    lines.append('(deny file-write* (subpath "/"))')
+    write_subpaths: list[Path] = [_resolve_existing_or_norm(temp_dir)]
+    if workspace is not None:
+        write_subpaths.insert(0, _resolve_existing_or_norm(workspace))
+
+    allow_rules = [f'    (subpath "{_sbpl_quote(str(p))}")' for p in write_subpaths]
+    allow_rules.extend([
+        '    (literal "/dev/null")',
+        '    (literal "/dev/zero")',
+        '    (literal "/dev/dtracehelper")',
+    ])
+    lines.append("(allow file-write*\n" + "\n".join(allow_rules) + "\n)")
+
+    all_deny_reads: list[Path] = list(default_deny_read_paths(workspace))
+    ws_resolved = _resolve_existing_or_norm(workspace) if workspace is not None else None
+    for extra in deny_read_paths:
+        resolved = _resolve_existing_or_norm(extra)
+        if ws_resolved is not None and (ws_resolved == resolved or ws_resolved.is_relative_to(resolved)):
+            continue
+        if resolved not in all_deny_reads:
+            all_deny_reads.append(resolved)
+
+    if all_deny_reads:
+        read_rules = "\n".join(f'    (subpath "{_sbpl_quote(str(p))}")' for p in all_deny_reads)
+        lines.append(f"(deny file-read*\n{read_rules}\n)")
+
+    return "\n".join(lines) + "\n"
+
+
+def wrap_command_for_sandbox(
+    argv: list[str],
+    *,
+    workspace: Path | None,
+    temp_dir: Path,
+    allow_network: bool = False,
+    deny_read_paths: Iterable[Path] = (),
+) -> tuple[list[str], bool]:
+    """在支持的平台上用 sandbox-exec 包装命令；返回 (实际 argv, 是否已启用 OS 沙箱)。"""
+    if not is_os_sandbox_supported():
+        return list(argv), False
+    profile = build_macos_sandbox_profile(
+        workspace=workspace,
+        temp_dir=temp_dir,
+        allow_network=allow_network,
+        deny_read_paths=deny_read_paths,
+    )
+    return [SANDBOX_EXEC_BIN, "-p", profile, *argv], True
+
+
+@contextmanager
+def sandbox_temp_dir(prefix: str = "axu-sb-") -> Iterator[Path]:
+    """为单次受控子进程创建并自动清理专用临时目录。"""
+    path = Path(tempfile.mkdtemp(prefix=prefix)).resolve()
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
