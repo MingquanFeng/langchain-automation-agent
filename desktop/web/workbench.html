@@ -114,6 +114,10 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5h6l2 2h9v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path d="M3.5 9h17"/></svg>
               <span id="workingDirectoryName">工作目录</span>
             </button>
+            <input id="workspaceUploadInput" type="file" multiple hidden>
+            <button class="working-directory-button" id="workspaceUploadButton" type="button" aria-label="导入文件到当前工作区" title="导入文件到当前工作区（支持拖拽）">
+              <span>导入文件</span>
+            </button>
             <span class="working-directory-status" id="workingDirectoryAnnouncement" aria-live="polite"></span>
             <textarea id="messageInput" required rows="2" placeholder="输入你的任务…"></textarea>
             <div class="composer-controls">
@@ -444,6 +448,19 @@
     </section>
   </dialog>
 
+  <dialog class="memory-dialog" id="artifactPreviewDialog" aria-labelledby="artifactPreviewTitle">
+    <section class="memory-panel">
+      <header class="memory-head">
+        <div>
+          <h2 id="artifactPreviewTitle">成果预览</h2>
+          <p id="artifactPreviewMeta">只读预览当前工作区文件</p>
+        </div>
+        <button class="memory-close" id="closeArtifactPreviewDialog" type="button" aria-label="关闭成果预览">×</button>
+      </header>
+      <div class="memory-content" id="artifactPreviewBody"></div>
+    </section>
+  </dialog>
+
   <dialog class="memory-dialog" id="memoryDialog" aria-labelledby="memoryTitle">
     <section class="memory-panel">
       <header class="memory-head">
@@ -510,6 +527,7 @@
           <p id="historyScopeHint">打开历史会话后可发送新消息；未完成任务不会自动续跑。</p>
         </div>
         <div class="history-head-actions">
+          <button class="history-refresh" id="exportChatButton" type="button">导出对话</button>
           <button class="history-refresh" id="refreshHistoryButton" type="button">刷新</button>
           <button class="history-clear" id="clearHistoryButton" type="button">清空运行记录</button>
           <button class="history-close" id="closeHistoryButton" type="button" aria-label="关闭历史记录">×</button>

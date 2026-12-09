@@ -82,6 +82,13 @@ const taskInstructionInput = $("#taskInstructionInput");
 const taskAllowWriteInput = $("#taskAllowWriteInput");
 const cancelTaskFormButton = $("#cancelTaskFormButton");
 const tasksList = $("#tasksList");
+const workspaceUploadInput = $("#workspaceUploadInput");
+const workspaceUploadButton = $("#workspaceUploadButton");
+const artifactPreviewDialog = $("#artifactPreviewDialog");
+const artifactPreviewTitle = $("#artifactPreviewTitle");
+const artifactPreviewMeta = $("#artifactPreviewMeta");
+const artifactPreviewBody = $("#artifactPreviewBody");
+const closeArtifactPreviewDialogButton = $("#closeArtifactPreviewDialog");
 const openHistorySettingsButton = $("#openHistorySettingsButton");
 const closeMemoryDialogButton = $("#closeMemoryDialog");
 const newMemoryButton = $("#newMemoryButton");
@@ -95,6 +102,7 @@ const sessionHistoryLoadMoreButton = $("#sessionHistoryLoadMoreButton");
 const historyList = $("#historyList");
 const historyStatus = $("#historyStatus");
 const refreshHistoryButton = $("#refreshHistoryButton");
+const exportChatButton = $("#exportChatButton");
 const clearHistoryButton = $("#clearHistoryButton");
 const closeHistoryButton = $("#closeHistoryButton");
 const historyLoadMoreButton = $("#historyLoadMoreButton");
@@ -1300,6 +1308,13 @@ async function loadArtifacts() {
       const details = document.createElement("small");
       const size = new Intl.NumberFormat("zh-CN").format(artifact.size_bytes);
       details.textContent = `${size} 字节 · ${new Date(artifact.modified_at).toLocaleString("zh-CN")}`;
+      const previewBtn = document.createElement("button");
+      previewBtn.type = "button";
+      previewBtn.textContent = "预览";
+      previewBtn.addEventListener("click", () => {
+        if (workspace !== currentWorkingDirectory) return;
+        void openArtifactPreview(artifact.relative_path || artifact.path);
+      });
       const locate = document.createElement("button");
       locate.type = "button";
       locate.textContent = "在 Finder 中定位";
@@ -1307,7 +1322,7 @@ async function loadArtifacts() {
         if (workspace !== currentWorkingDirectory) return;
         revealWorkspaceFile(artifact.path);
       });
-      item.append(name, path, details, locate);
+      item.append(name, path, details, previewBtn, locate);
       artifactList.append(item);
     }
   } catch (error) {
@@ -1538,6 +1553,17 @@ function addMessage(role, label, text = "") {
   const bubble = document.createElement("div");
   bubble.className = "bubble";
   setMessageContent(bubble, text, role === "assistant" && label === "Agent");
+  if (role === "user") {
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "msg-edit-btn";
+    editBtn.textContent = "编辑重发";
+    editBtn.addEventListener("click", () => {
+      input.value = bubble.textContent || text;
+      input.focus();
+    });
+    caption.append(editBtn);
+  }
   content.append(caption, bubble);
   row.append(avatar, content);
   messages.append(row);
@@ -2702,6 +2728,112 @@ taskForm.addEventListener("submit", async (event) => {
     await loadTasks();
   } catch (err) {
     tasksStatus.textContent = err instanceof Error ? err.message : "保存任务失败";
+  }
+});
+
+async function openArtifactPreview(targetPath) {
+  artifactPreviewTitle.textContent = "成果预览";
+  artifactPreviewMeta.textContent = `加载中：${targetPath}`;
+  artifactPreviewBody.innerHTML = "";
+  artifactPreviewDialog.showModal();
+  try {
+    const resp = await serviceFetch(`/artifacts/preview?path=${encodeURIComponent(targetPath)}`);
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "预览失败");
+    artifactPreviewTitle.textContent = data.name || "成果预览";
+    artifactPreviewMeta.textContent = `${data.relative_path} · ${data.kind}${data.truncated ? "（已截断）" : ""}`;
+    if (data.kind === "markdown" && typeof renderMarkdown === "function") {
+      const box = document.createElement("div");
+      box.className = "message-markdown";
+      box.replaceChildren(renderMarkdown(data.content || ""));
+      artifactPreviewBody.replaceChildren(box);
+    } else {
+      const pre = document.createElement("pre");
+      pre.className = "memory-item-content";
+      pre.textContent = data.content || "";
+      artifactPreviewBody.replaceChildren(pre);
+    }
+  } catch (err) {
+    artifactPreviewMeta.textContent = err instanceof Error ? err.message : "预览失败";
+  }
+}
+
+closeArtifactPreviewDialogButton.addEventListener("click", () => artifactPreviewDialog.close());
+
+exportChatButton.addEventListener("click", () => {
+  const rows = Array.from(messages.querySelectorAll("article.message.user, article.message.assistant"));
+  if (!rows.length) {
+    historyStatus.textContent = "当前没有可导出的对话内容。";
+    return;
+  }
+  const md = rows.map((row) => {
+    const roleTitle = row.classList.contains("user") ? "## 用户" : "## Agent";
+    const body = (row.querySelector(".bubble")?.textContent || "").trim();
+    return `${roleTitle}\n\n${body}`;
+  }).join("\n\n---\n\n");
+  const blob = new Blob([`${md}\n`], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `axu-chat-${currentThreadId || "session"}.md`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || "");
+      const comma = result.indexOf(",");
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(new Error(`读取文件失败：${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function uploadWorkspaceFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  const uploaded = [];
+  for (const file of files) {
+    try {
+      const contentBase64 = await fileToBase64(file);
+      const resp = await serviceFetch("/workspace/upload", {
+        method: "POST",
+        body: { filename: file.name, content_base64: contentBase64, overwrite: false },
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || `导入失败：${file.name}`);
+      uploaded.push(data.relative_path);
+    } catch (err) {
+      addNotice(err instanceof Error ? err.message : `导入失败：${file.name}`, true);
+    }
+  }
+  if (uploaded.length) {
+    addNotice(`已导入到当前工作区：${uploaded.join("、")}`);
+    if (!input.value.trim()) {
+      input.value = `请查看工作区文件 ${uploaded.join("、")}：`;
+    }
+    input.focus();
+  }
+}
+
+workspaceUploadButton.addEventListener("click", () => {
+  workspaceUploadInput.value = "";
+  workspaceUploadInput.click();
+});
+workspaceUploadInput.addEventListener("change", () => {
+  void uploadWorkspaceFiles(workspaceUploadInput.files);
+});
+form.addEventListener("dragover", (event) => {
+  event.preventDefault();
+});
+form.addEventListener("drop", (event) => {
+  if (event.dataTransfer?.files?.length) {
+    event.preventDefault();
+    void uploadWorkspaceFiles(event.dataTransfer.files);
   }
 });
 openHistorySettingsButton.addEventListener("click", () => {

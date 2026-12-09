@@ -367,6 +367,17 @@ main.chat-app {
 .memory-action { min-height: 30px; }
 .memory-action.danger { color: #a14b4b; border-color: #f0d9d9; }
 .memory-empty { padding: 34px 12px; color: #8995aa; text-align: center; font-size: 11px; }
+.code-block { margin: 8px 0; border: 1px solid #dfe5f1; border-radius: 10px; overflow: hidden; background: #f8faff; }
+.code-block-head { display: flex; align-items: center; justify-content: space-between; padding: 5px 10px; border-bottom: 1px solid #e7ecf5; background: #f1f5fc; color: #61708a; font-size: 10px; font-weight: 600; }
+.code-copy-btn { border: 1px solid #d7dfee; border-radius: 6px; padding: 2px 7px; background: #fff; color: #4a608a; font-size: 10px; cursor: pointer; }
+.code-block pre { margin: 0; padding: 10px 12px; overflow: auto; }
+.tok-keyword { color: #2f57d0; font-weight: 600; }
+.tok-string { color: #1a7f4b; }
+.tok-comment { color: #8a95a8; font-style: italic; }
+.tok-number { color: #b45309; }
+.math-inline { padding: 1px 4px; border-radius: 4px; background: #f2f5fc; font-family: ui-serif, Georgia, Cambria, serif; font-style: italic; }
+.math-block { margin: 8px 0; padding: 10px 12px; border-radius: 8px; background: #f4f7fd; text-align: center; font-family: ui-serif, Georgia, Cambria, serif; font-style: italic; white-space: pre-wrap; }
+.msg-edit-btn { margin-left: 8px; border: 0; background: transparent; color: #7a89a4; font-size: 10px; cursor: pointer; }
 
 .history-dialog { width: min(860px, calc(100vw - 28px)); max-height: min(88vh, 900px); border: 1px solid #e1e6f0; border-radius: 18px; padding: 0; color: #26334b; background: #f8faff; box-shadow: 0 24px 80px #1c2d4b30; }
 .history-dialog::backdrop { background: #18243c66; backdrop-filter: blur(3px); }

@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import base64
 import logging
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, Field
 
 from agent.redaction import redact_sensitive_text
-from agent.workspace import current_workspace
+from agent.workspace import current_workspace, match_workspace_rule, workspace_scope
 
 from .concurrency import THREAD_RUNS
 from .events import THINK_RE
@@ -112,6 +115,114 @@ def list_artifacts() -> list[dict]:
             "modified_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
         })
     return artifacts
+
+
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_PREVIEW_CHARS = 65_536
+
+
+class WorkspaceUploadRequest(BaseModel):
+    """向当前工作区导入本地文件的请求体。"""
+
+    filename: str = Field(min_length=1, max_length=255)
+    content_base64: str = Field(min_length=1)
+    overwrite: bool = False
+
+
+@router.get("/artifacts/preview")
+def preview_artifact(path: str = Query(..., min_length=1, max_length=512)) -> dict:
+    """只读预览当前工作区内的 Markdown、文本、JSON、CSV、Word、Excel 或 PDF 文件。"""
+    from agent.tools import files as files_mod
+    from runtime import server as server_mod
+
+    root = current_workspace(server_mod.DATA_DIR).resolve()
+    with workspace_scope(root):
+        resolved, error = files_mod._resolve_safe(path)
+        if error or resolved is None:
+            raise HTTPException(status_code=400, detail=error or "路径无效")
+        if files_mod._is_sensitive_path(path, resolved):
+            raise HTTPException(status_code=403, detail="受保护或敏感文件不允许预览")
+        if match_workspace_rule(resolved, root) == "blocked":
+            raise HTTPException(status_code=403, detail="该路径命中工作区禁止访问规则")
+        if not resolved.is_file():
+            raise HTTPException(status_code=404, detail="文件不存在")
+
+        suffix = resolved.suffix.lower()
+        rel = resolved.relative_to(root).as_posix()
+        if suffix == ".docx":
+            kind, raw = "docx", files_mod.read_docx.func(rel)
+        elif suffix == ".xlsx":
+            kind, raw = "xlsx", files_mod.read_xlsx.func(rel)
+        elif suffix == ".pdf":
+            kind, raw = "pdf", files_mod.read_pdf.func(rel)
+        elif suffix == ".csv":
+            kind, raw = "csv", files_mod.read_csv.func(rel)
+        elif suffix == ".json":
+            kind, raw = "json", files_mod.read_json.func(rel)
+        elif suffix in {".md", ".markdown"}:
+            kind, raw = "markdown", files_mod.read_file.func(rel, limit=400)
+        else:
+            kind, raw = "text", files_mod.read_file.func(rel, limit=400)
+
+    truncated = len(raw) > MAX_PREVIEW_CHARS
+    return {
+        "name": resolved.name,
+        "relative_path": rel,
+        "kind": kind,
+        "content": raw[:MAX_PREVIEW_CHARS],
+        "truncated": truncated,
+    }
+
+
+@router.post("/workspace/upload")
+def upload_workspace_file(payload: WorkspaceUploadRequest) -> dict:
+    """将用户拖拽或选择的本地文件安全写入当前工作区根目录。"""
+    from agent.tools import files as files_mod
+    from runtime import server as server_mod
+
+    name = payload.filename.strip()
+    if (
+        not name
+        or "/" in name
+        or "\\" in name
+        or name in {".", ".."}
+        or name.startswith(".")
+        or "\x00" in name
+    ):
+        raise HTTPException(status_code=400, detail="文件名无效，不能包含路径分隔符或以点号开头")
+
+    try:
+        raw_bytes = base64.b64decode(payload.content_base64, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="文件内容 Base64 编码无效") from exc
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail=f"单次导入文件不能超过 {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
+
+    root = current_workspace(server_mod.DATA_DIR).resolve()
+    with workspace_scope(root):
+        target, error = files_mod._resolve_safe(name)
+        if error or target is None:
+            raise HTTPException(status_code=400, detail=error or "目标路径无效")
+        if files_mod._is_sensitive_path(name, target):
+            raise HTTPException(status_code=403, detail="受保护文件名不允许导入覆盖")
+        if match_workspace_rule(target, root) in {"blocked", "read_only"}:
+            raise HTTPException(status_code=403, detail="该路径命中工作区只读或禁止访问规则")
+        if target.exists() and not payload.overwrite:
+            raise HTTPException(status_code=409, detail=f"工作区已存在同名文件：{name}")
+
+        tmp = target.with_name(f".upload-{target.name}.tmp")
+        try:
+            tmp.write_bytes(raw_bytes)
+            os.replace(tmp, target)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+
+    return {
+        "filename": target.name,
+        "relative_path": target.relative_to(root).as_posix(),
+        "size_bytes": len(raw_bytes),
+    }
 
 
 @router.get("/capabilities")

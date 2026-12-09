@@ -1,7 +1,30 @@
 /** 工作台 Markdown 流式安全渲染模块。 */
 
+const CODE_TOKEN_RE = /(#.*$|\/\/.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:def|class|return|import|from|as|if|elif|else|for|while|try|except|finally|with|async|await|yield|lambda|pass|break|continue|True|False|None|const|let|var|function|export|default|fn|pub|struct|impl|use|mod|match|true|false|null|undefined)\b|\b\d+(?:\.\d+)?\b)/gm;
+
+function appendHighlightedCode(parent, source) {
+  let offset = 0;
+  for (const match of source.matchAll(CODE_TOKEN_RE)) {
+    if (match.index > offset) {
+      parent.append(document.createTextNode(source.slice(offset, match.index)));
+    }
+    const token = match[0];
+    const span = document.createElement("span");
+    if (token.startsWith("#") || token.startsWith("//")) span.className = "tok-comment";
+    else if (token.startsWith('"') || token.startsWith("'")) span.className = "tok-string";
+    else if (/^\d/.test(token)) span.className = "tok-number";
+    else span.className = "tok-keyword";
+    span.textContent = token;
+    parent.append(span);
+    offset = match.index + token.length;
+  }
+  if (offset < source.length) {
+    parent.append(document.createTextNode(source.slice(offset)));
+  }
+}
+
 export function appendInlineMarkdown(parent, text) {
-  const pattern = /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\*[^*\n]+\*|_[^_\n]+_)/g;
+  const pattern = /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\$[^$\n]+\$|\*[^*\n]+\*|_[^_\n]+_)/g;
   let offset = 0;
   for (const match of text.matchAll(pattern)) {
     parent.append(document.createTextNode(text.slice(offset, match.index)));
@@ -11,8 +34,15 @@ export function appendInlineMarkdown(parent, text) {
       token.startsWith("**") || token.startsWith("__") ? -2 : -1,
     );
     const element = document.createElement(
-      token.startsWith("**") || token.startsWith("__") ? "strong" : token.startsWith("`") ? "code" : "em",
+      token.startsWith("**") || token.startsWith("__")
+        ? "strong"
+        : token.startsWith("`")
+          ? "code"
+          : token.startsWith("$")
+            ? "span"
+            : "em",
     );
+    if (token.startsWith("$")) element.className = "math-inline";
     element.textContent = content;
     parent.append(element);
     offset = match.index + token.length;
@@ -49,16 +79,54 @@ export function renderMarkdown(text) {
       index++;
       continue;
     }
-    if (/^\s*```/.test(lines[index])) {
+    const fenceMatch = lines[index].match(/^\s*```([A-Za-z0-9_+-]*)/);
+    if (fenceMatch) {
+      const lang = fenceMatch[1] || "";
       index++;
       const codeLines = [];
       while (index < lines.length && !/^\s*```/.test(lines[index])) codeLines.push(lines[index++]);
       if (index < lines.length) index++;
+      const rawCode = codeLines.join("\n");
+      const wrap = document.createElement("div");
+      wrap.className = "code-block";
+      const head = document.createElement("div");
+      head.className = "code-block-head";
+      const langLabel = document.createElement("span");
+      langLabel.textContent = lang || "code";
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "code-copy-btn";
+      copyBtn.textContent = "复制";
+      copyBtn.addEventListener("click", () => {
+        navigator.clipboard?.writeText(rawCode).then(() => {
+          copyBtn.textContent = "已复制";
+          setTimeout(() => { copyBtn.textContent = "复制"; }, 1200);
+        }).catch(() => {});
+      });
+      head.append(langLabel, copyBtn);
       const pre = document.createElement("pre");
       const code = document.createElement("code");
-      code.textContent = codeLines.join("\n");
+      appendHighlightedCode(code, rawCode);
       pre.append(code);
-      fragment.append(pre);
+      wrap.append(head, pre);
+      fragment.append(wrap);
+      continue;
+    }
+    if (/^\s*\$\$/.test(lines[index])) {
+      const firstLine = lines[index].trim();
+      const mathLines = [];
+      if (firstLine.length > 2 && firstLine.endsWith("$$")) {
+        mathLines.push(firstLine.slice(2, -2).trim());
+        index++;
+      } else {
+        index++;
+        while (index < lines.length && !/^\s*\$\$/.test(lines[index])) mathLines.push(lines[index++]);
+        if (index < lines.length) index++;
+      }
+      const block = document.createElement("div");
+      block.className = "math-block";
+      block.textContent = mathLines.join("\n");
+      fragment.append(block);
       continue;
     }
     const heading = lines[index].match(/^\s{0,3}(#{1,3})\s+(.+)$/);
