@@ -197,11 +197,10 @@ class StreamConsumer:
         # 为什么不用 state 里最后一条 AIMessage 的 content：
         # 那是**原始**内容，推理模型（MiniMax 等）会把 <think> 思考块混在里面 ——
         # 又脏又长，模型只输出了思考时甚至是空的。
-        # model.text 是归一化层滤过思考块的正文，那才是用户该看到的。
+        # 逐块流式输出正文；若本轮已出现 tool_call_chunks，则抑制工具调用附带的叙述文本。
         text_parts: list[str] = []
-        # 一轮模型输出是否同时包含工具调用，要到 values 中的完整 AIMessage 才能确认。
-        # 先暂存正文；工具调用前的叙述只留在模型轨迹，不进入用户答案。
-        pending_model_text: list[ModelText] = []
+        turn_text_start = 0
+        saw_tool_call_chunk = False
         verifier = None
 
         try:
@@ -232,12 +231,11 @@ class StreamConsumer:
                     if mode == "values":
                         final_state = payload
                         last = payload.get("messages", [])[-1:] if isinstance(payload, dict) else []
-                        if pending_model_text and last and isinstance(last[0], AIMessage):
-                            if not last[0].tool_calls:
-                                for text_event in pending_model_text:
-                                    text_parts.append(text_event.text)
-                                    self._emit(text_event)
-                            pending_model_text.clear()
+                        if last and isinstance(last[0], AIMessage):
+                            if last[0].tool_calls:
+                                del text_parts[turn_text_start:]
+                            turn_text_start = len(text_parts)
+                            saw_tool_call_chunk = False
                         if self.cancel_event.is_set() and self._pending_approval_result_committed(ctx, payload):
                             ctx.pending_approval_tool_call = None
                             raise TaskCancelledError("审批取消结果已写入检查点")
@@ -248,11 +246,16 @@ class StreamConsumer:
                             check_paused(ctx)
                         continue
 
+                    if mode == "messages" and isinstance(payload, tuple) and payload:
+                        chunk = payload[0]
+                        if getattr(chunk, "tool_call_chunks", None) or getattr(chunk, "tool_calls", None):
+                            saw_tool_call_chunk = True
+                    else:
+                        chunk = None
+
                     for event in self.normalizer.normalize(mode, payload):
                         if isinstance(event, ModelText):
-                            chunk = payload[0] if mode == "messages" and isinstance(payload, tuple) else None
-                            if isinstance(chunk, AIMessageChunk):
-                                pending_model_text.append(event)
+                            if isinstance(chunk, AIMessageChunk) and saw_tool_call_chunk:
                                 continue
                             if isinstance(chunk, AIMessage) and chunk.tool_calls:
                                 continue
@@ -262,12 +265,6 @@ class StreamConsumer:
                         self._emit(event)
             # 无增量输出或正常返回恰逢取消时，也不能误报成功。
             check_paused(ctx)
-            # 部分图只在结束时给完整状态；仍按最后一条消息判定正文归属。
-            last = final_state.get("messages", [])[-1:]
-            if pending_model_text and last and isinstance(last[0], AIMessage) and not last[0].tool_calls:
-                for text_event in pending_model_text:
-                    text_parts.append(text_event.text)
-                    self._emit(text_event)
 
         except Exception as exc:
             if isinstance(exc, TaskCancelledError) or self.cancel_event.is_set():

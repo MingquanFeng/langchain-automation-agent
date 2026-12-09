@@ -234,6 +234,39 @@ def test_tool_call_commentary_stays_out_of_visible_answer():
     assert "tool.end" in [event.type for event in events]
 
 
+def test_model_text_streams_incrementally_before_values_completes():
+    """纯文本回答必须在每个 chunk 到达时立刻推送 model.text，不能等到整轮结束。"""
+    import threading
+    from langchain_core.messages import AIMessageChunk
+
+    got_first = threading.Event()
+
+    class IncrementalStreamAgent:
+        def stream(self, *_args, **_kwargs):
+            yield ("messages", (AIMessageChunk(content="第一段"), {"langgraph_node": "model"}))
+            assert got_first.wait(timeout=2), "首个 chunk 未在 values 到来前推送"
+            yield ("messages", (AIMessageChunk(content="第二段"), {"langgraph_node": "model"}))
+            yield ("values", {"messages": [AIMessage(content="第一段第二段")]})
+
+    async def scenario():
+        queue = asyncio.Queue(maxsize=64)
+        thread = _run_consumer(IncrementalStreamAgent(), queue, asyncio.get_running_loop())
+        events = []
+        while True:
+            event = await asyncio.wait_for(queue.get(), timeout=3)
+            events.append(event)
+            if event.type == "model.text" and event.text == "第一段":
+                got_first.set()
+            if event.type in {"run.end", "run.cancelled", "run.error", "run.paused"}:
+                break
+        thread.join(timeout=5)
+        return events
+
+    events = asyncio.run(scenario())
+    text_events = [e for e in events if e.type == "model.text"]
+    assert [e.text for e in text_events] == ["第一段", "第二段"]
+
+
 def test_run_end_carries_final_answer_and_counts():
     """run.end 要带最终答案与消息条数。"""
     async def scenario():
