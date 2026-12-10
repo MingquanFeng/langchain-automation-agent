@@ -1022,14 +1022,20 @@ fn stop_runtime(state: &RuntimeState) {
 
     #[cfg(unix)]
     let pid = child.pid() as libc::pid_t;
+    #[cfg(not(unix))]
+    let pid_num = child.pid();
     // PyInstaller one-file mode can keep the server in a child process, so
     // signal the dedicated process group created for this sidecar.
     #[cfg(unix)]
     unsafe {
         libc::kill(-pid, libc::SIGTERM);
     }
-    #[cfg(not(unix))]
-    let _ = child.kill();
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid_num.to_string(), "/T", "/F"])
+            .output();
+    }
 
     let deadline = Instant::now() + Duration::from_secs(3);
     while (!state.exited.load(Ordering::Acquire)
@@ -1049,7 +1055,7 @@ fn stop_runtime(state: &RuntimeState) {
         #[cfg(windows)]
         {
             let _ = std::process::Command::new("taskkill")
-                .args(["/PID", &child.pid().to_string(), "/T", "/F"])
+                .args(["/PID", &pid_num.to_string(), "/T", "/F"])
                 .output();
         }
         let _ = child.kill();
