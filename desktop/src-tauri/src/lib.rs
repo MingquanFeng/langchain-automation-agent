@@ -1048,7 +1048,7 @@ fn stop_runtime(state: &RuntimeState) {
         }
         #[cfg(windows)]
         {
-            let _ = Command::new("taskkill")
+            let _ = std::process::Command::new("taskkill")
                 .args(["/PID", &child.pid().to_string(), "/T", "/F"])
                 .output();
         }
