@@ -25,9 +25,13 @@ _MAX_RESULTS_LIMIT = 10
 _MAX_FETCH_BYTES = 512_000
 _MIN_CHARS = 500
 _MAX_CHARS_LIMIT = 20_000
-_DEFAULT_USER_AGENT = "AxuDesktopAgent/1.0 (+https://localhost)"
+_DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 _TEXT_CONTENT_TYPES = ("text/", "application/json", "application/xml", "application/xhtml+xml")
 _DEFAULT_SEARCH_URL = "https://html.duckduckgo.com/html/"
+_FALLBACK_BING_SEARCH_URL = "https://cn.bing.com/search"
 
 
 def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -182,6 +186,112 @@ class _DuckDuckGoHtmlParser(HTMLParser):
             self._current_snippet.append(data)
 
 
+class _BingHtmlParser(HTMLParser):
+    """解析 Bing 搜索结果页（<li class="b_algo">）。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.results: list[dict[str, str]] = []
+        self._in_algo = False
+        self._algo_li_depth = 0
+        self._in_h2 = False
+        self._in_title_link = False
+        self._in_snippet = False
+        self._current_href = ""
+        self._current_title: list[str] = []
+        self._current_snippet: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        attr_map = dict(attrs)
+        cls = attr_map.get("class", "")
+        if tag == "li":
+            if "b_algo" in cls.split():
+                self._in_algo = True
+                self._algo_li_depth = 1
+                return
+            if self._in_algo:
+                self._algo_li_depth += 1
+        if not self._in_algo:
+            return
+        if tag == "h2":
+            self._in_h2 = True
+        elif tag == "a" and self._in_h2 and not self._in_title_link:
+            href = attr_map.get("href", "")
+            if href.startswith(("http://", "https://")):
+                self._in_title_link = True
+                self._current_href = href
+                self._current_title = []
+        elif tag == "p" and ("b_lineclamp" in cls or not self._current_snippet):
+            self._in_snippet = True
+            self._current_snippet = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if not self._in_algo:
+            return
+        if tag == "a" and self._in_title_link:
+            self._in_title_link = False
+            title = re.sub(r"\s+", " ", "".join(self._current_title)).strip()
+            if title and self._current_href:
+                self.results.append({
+                    "title": title,
+                    "url": self._current_href,
+                    "snippet": "",
+                })
+        elif tag == "h2":
+            self._in_h2 = False
+        elif tag == "p" and self._in_snippet:
+            self._in_snippet = False
+            snippet = re.sub(r"\s+", " ", "".join(self._current_snippet)).strip()
+            if self.results and snippet and not self.results[-1]["snippet"]:
+                self.results[-1]["snippet"] = snippet
+        elif tag == "li":
+            self._algo_li_depth -= 1
+            if self._algo_li_depth <= 0:
+                self._in_algo = False
+                self._in_h2 = False
+                self._in_title_link = False
+                self._in_snippet = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title_link:
+            self._current_title.append(data)
+        elif self._in_snippet:
+            self._current_snippet.append(data)
+
+
+def _fetch_search_results(
+    search_url: str,
+    query: str,
+    *,
+    parser_cls: type[HTMLParser],
+    headers: dict[str, str],
+) -> tuple[list[dict[str, str]], int | None, bool]:
+    """执行单次搜索请求并解析 HTML，返回 (结果列表, HTTP 状态码, 是否连接错误)。"""
+    try:
+        with build_cancellable_http_client(
+            timeout=15.0,
+            client_cls=httpx.Client,
+            follow_redirects=True,
+        ) as client:
+            with client.stream("GET", search_url, params={"q": query}, headers=headers) as response:
+                if response.status_code != 200:
+                    return [], response.status_code, False
+                data = bytearray()
+                for chunk in response.iter_bytes():
+                    check_current_cancelled()
+                    data.extend(chunk)
+                    if len(data) > _MAX_FETCH_BYTES:
+                        break
+    except httpx.HTTPError:
+        check_current_cancelled()
+        return [], None, True
+
+    parser = parser_cls()
+    parser.feed(data.decode("utf-8", errors="replace"))
+    parser.close()
+    return list(getattr(parser, "results", [])), 200, False
+
+
 @tool(parse_docstring=True)
 def web_search(query: str, max_results: int = 5) -> str:
     """在公网搜索引擎中检索公开网页信息，返回标题、链接与摘要。每次调用均需用户逐次审批。
@@ -198,31 +308,36 @@ def web_search(query: str, max_results: int = 5) -> str:
     if not 1 <= max_results <= _MAX_RESULTS_LIMIT:
         return f"max_results 必须在 1 到 {_MAX_RESULTS_LIMIT} 之间。"
 
-    search_url = os.environ.get("AXU_WEB_SEARCH_URL", "").strip() or _DEFAULT_SEARCH_URL
-    headers = {"User-Agent": _DEFAULT_USER_AGENT}
-    try:
-        with build_cancellable_http_client(
-            timeout=15.0,
-            client_cls=httpx.Client,
-            follow_redirects=False,
-        ) as client:
-            with client.stream("GET", search_url, params={"q": cleaned}, headers=headers) as response:
-                if response.status_code != 200:
-                    return f"网络检索失败（HTTP {response.status_code}）；请稍后重试。"
-                data = bytearray()
-                for chunk in response.iter_bytes():
-                    check_current_cancelled()
-                    data.extend(chunk)
-                    if len(data) > _MAX_FETCH_BYTES:
-                        break
-    except httpx.HTTPError:
-        check_current_cancelled()
-        return "网络检索连接失败；请检查网络或稍后重试。"
+    custom_url = os.environ.get("AXU_WEB_SEARCH_URL", "").strip()
+    headers = {
+        "User-Agent": _DEFAULT_USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    if custom_url:
+        items, status, conn_err = _fetch_search_results(
+            custom_url, cleaned, parser_cls=_DuckDuckGoHtmlParser, headers=headers,
+        )
+        if conn_err:
+            return "网络检索连接失败；请检查网络或稍后重试。"
+        if status != 200:
+            return f"网络检索失败（HTTP {status}）；请稍后重试。"
+    else:
+        items, status, conn_err = _fetch_search_results(
+            _DEFAULT_SEARCH_URL, cleaned, parser_cls=_DuckDuckGoHtmlParser, headers=headers,
+        )
+        if not items:
+            bing_items, bing_status, bing_err = _fetch_search_results(
+                _FALLBACK_BING_SEARCH_URL, cleaned, parser_cls=_BingHtmlParser, headers=headers,
+            )
+            if bing_items:
+                items = bing_items
+            elif conn_err and bing_err:
+                return "网络检索连接失败；请检查网络或稍后重试。"
+            elif status not in (None, 200) and bing_status not in (None, 200):
+                return f"网络检索失败（HTTP {status} / {bing_status}）；请稍后重试。"
 
-    parser = _DuckDuckGoHtmlParser()
-    parser.feed(data.decode("utf-8", errors="replace"))
-    parser.close()
-    items = parser.results[:max_results]
+    items = items[:max_results]
     if not items:
         return f"未检索到与 {cleaned!r} 相关的公开网页结果。"
 

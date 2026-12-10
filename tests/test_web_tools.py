@@ -93,3 +93,31 @@ def test_fetch_web_page_blocks_ssrf_and_extracts_html_text(monkeypatch) -> None:
     assert "Content line." in out
     assert "secret()" not in out
     assert "color:red" not in out
+
+
+def test_web_search_falls_back_to_bing_on_http_202(monkeypatch) -> None:
+    from agent.tools import web as web_mod
+
+    bing_html = (
+        '<html><body><ol id="b_results">'
+        '<li class="b_algo"><h2><a href="https://weather.example.com/beijing">北京今日天气预报</a></h2>'
+        '<div class="b_caption"><p class="b_lineclamp2">北京今天晴，最高气温 8 度。</p></div></li>'
+        '</ol></body></html>'
+    )
+    real_client = httpx.Client
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "duckduckgo.com" in str(req.url):
+            return httpx.Response(202, text="<html>challenge</html>")
+        return httpx.Response(200, text=bing_html, headers={"content-type": "text/html; charset=utf-8"})
+
+    monkeypatch.delenv("AXU_WEB_SEARCH_URL", raising=False)
+    monkeypatch.setattr(
+        web_mod.httpx,
+        "Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    out = web_mod.web_search.invoke({"query": "北京天气", "max_results": 3})
+    assert "北京今日天气预报" in out
+    assert "https://weather.example.com/beijing" in out
+    assert "北京今天晴" in out
