@@ -61,6 +61,7 @@ from pathlib import Path
 from langchain_core.tools import tool
 
 from ..context import check_current_cancelled
+from ..knowledge import search_knowledge_index
 from ..workspace import current_workspace, match_workspace_rule
 
 # DATA_DIR：项目的数据目录，定义在 agent/config.py。
@@ -1764,6 +1765,23 @@ def delete_directory(path: str, recursive: bool = False) -> str:
     return f"已删除目录 {target.relative_to(workspace_root())}"
 
 
+@tool(parse_docstring=True)
+def search_knowledge(query: str, limit: int = 5) -> str:
+    """按关键词检索工作区知识索引（Markdown 与文本文档），返回最相关的标题与片段。
+
+    Args:
+        query: 检索关键词或问题。
+        limit: 最多返回片段条数（1 到 10，默认 5）。
+
+    Returns:
+        命中的文档路径、标题与片段列表，或未命中说明。
+    """
+    hits = search_knowledge_index(workspace_root(), query, limit=max(1, min(limit, 10)))
+    if not hits:
+        return f"工作区知识索引中未找到与「{query}」相关的文档片段。"
+    return json.dumps({"query": query, "items": hits}, ensure_ascii=False, indent=2)
+
+
 # ============================================================
 # 4. 工具清单
 # ============================================================
@@ -1779,6 +1797,7 @@ FILE_TOOLS = [
     directory_tree,
     search_files,
     search_text,
+    search_knowledge,
     list_files,
     file_info,
     read_file,

@@ -108,3 +108,8 @@ P3-1 首个门槛样本：以公开仓库指定版本的源码核对为固定任
 - 2026-12-10 P2 模型热切换与总任务时限补齐：`agent/config.py` 新增 `reload_model_config()` 与 `MAX_RUN_DURATION_SECONDS`；`runtime/runner.py` 新增 `reload_agent()`（复用现有 Checkpointer 与 Store）；`runtime/server.py` 新增 `POST /model/reload`（活跃任务返回 409）并在 `desktop/web/index.html` 保存模型配置后自动触发热切换；`runtime/runs.py` 与 `runtime/consumer.py` 接入 `MAX_RUN_DURATION_SECONDS` 墙钟超时强杀并落 `run.error`。新增 `tests/test_p2_hot_reload_and_timeout.py`（4 项通过）。
 - 2026-12-10 P2 通用网络检索工具补齐：新增 `agent/tools/web.py`（`web_search` 与 `fetch_web_page`），在 `agent/tools/risk.py` 登记为 `external_read`（逐次审批），内置 SSRF 防护（拦截私有/回环/保留 IP 及非 HTTP(S) 协议）、字节/字符上限、HTML 正文提取及硬中断支持。新增 `tests/test_web_tools.py`。
 - 2026-12-10 P2 可选执行模式与调度进阶策略补齐：`agent/context.py`、`agent/tools/risk.py`、`runtime/ws.py` 与 `desktop/web/workbench.*` 新增 `execution_mode`（`standard`/`readonly`/`strict`），支持只读硬拒绝与严格逐次审批；`runtime/scheduler.py` 与 `runtime/routes_tasks.py` 新增跨进程调度锁/任务执行锁及 `POST /jobs/missed/{missed_id}/confirm` 人工确认补跑或忽略。新增 `tests/test_execution_mode.py` 并扩展 `tests/test_runtime.py`。
+- 2026-12-10 P2 知识索引、任务经验治理、实体表与对抗测试补齐：
+  - `agent/knowledge.py` 新增工作区 SQLite FTS5 增量知识索引（隔离存储于 `DATA_DIR/knowledge_index/`，跳过敏感文件与 `blocked_paths`），新增只读工具 `search_knowledge` 与 `GET /knowledge/search`，并接入 `ContextInjectionMiddleware` 自动注入与 `context_debug`；
+  - `agent/memory.py`、`agent/tools/memories.py`、`runtime/routes_memories.py` 及工作台新增 `experience` 任务经验类型与敏感凭据写入拦截；
+  - `runtime/storage.py` 新增 `task_items` 与独立 `artifacts` 实体表及级联清理，`runtime/ws.py` 终态自动同步，`runtime/routes_history.py` 新增 `GET /runs/{run_id}/tasks` 并升级 `GET /artifacts`；
+  - 新增 `tests/test_knowledge_and_experience.py`、`tests/test_storage_entities.py` 及 `tests/test_specialized_and_adversarial.py`（覆盖 Excel/Word/PDF/SVG 图表/网页研究 SSRF 与 Prompt Injection/外传/记忆投毒对抗）。

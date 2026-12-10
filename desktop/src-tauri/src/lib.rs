@@ -1020,12 +1020,17 @@ fn stop_runtime(state: &RuntimeState) {
     }
     state.log("正在有序停止 Agent 服务。");
 
+    #[cfg(unix)]
     let pid = child.pid() as libc::pid_t;
     // PyInstaller one-file mode can keep the server in a child process, so
     // signal the dedicated process group created for this sidecar.
+    #[cfg(unix)]
     unsafe {
         libc::kill(-pid, libc::SIGTERM);
     }
+    #[cfg(not(unix))]
+    let _ = child.kill();
+
     let deadline = Instant::now() + Duration::from_secs(3);
     while (!state.exited.load(Ordering::Acquire)
         || health_check(&runtime.service_url, &runtime.readiness))
@@ -1037,8 +1042,15 @@ fn stop_runtime(state: &RuntimeState) {
         || health_check(&runtime.service_url, &runtime.readiness)
     {
         state.log("Agent 服务未在 3 秒内退出，正在终止 sidecar 进程组。");
+        #[cfg(unix)]
         unsafe {
             libc::kill(-pid, libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &child.pid().to_string(), "/T", "/F"])
+                .output();
         }
         let _ = child.kill();
     }

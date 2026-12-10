@@ -30,7 +30,7 @@ class MemoryWriteRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     scope: Literal["user", "project"] = "project"
-    memory_type: Literal["preference", "fact"] = "preference"
+    memory_type: Literal["preference", "fact", "experience"] = "preference"
     content: str = Field(min_length=1, max_length=MAX_MEMORY_CONTENT_CHARS)
     expiration_policy: Literal["never", "30_days", "90_days", "365_days"] = "never"
     expected_revision: int | None = Field(default=None, ge=1)
@@ -67,8 +67,9 @@ def list_memories_api(
     offset: int = Query(default=0, ge=0),
     query: str = Query(default="", max_length=200),
     include_disabled: bool = Query(default=True),
+    memory_type: Literal["preference", "fact", "experience"] | None = Query(default=None),
 ) -> dict:
-    """分页查看用户明确保存的当前用户级或项目级长期记忆，支持 FTS/词项检索。"""
+    """分页查看用户明确保存的当前用户级或项目级长期记忆，支持 FTS/词项检索与类型过滤。"""
     try:
         return list_memory_records(
             _agent_memory_store(),
@@ -77,6 +78,7 @@ def list_memories_api(
             offset=offset,
             query=query,
             include_disabled=include_disabled,
+            memory_type=memory_type,
         )
     except MemoryValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -195,3 +197,19 @@ def clear_memories_api(
         raise HTTPException(status_code=400, detail="全清长期记忆必须显式确认（confirm=true）")
     deleted_count = clear_memory_records(_agent_memory_store(), scope=scope)
     return {"scope": scope, "deleted_count": deleted_count}
+
+
+@router.get("/knowledge/search")
+def search_knowledge_api(
+    query: str = Query(min_length=1, max_length=200),
+    limit: int = Query(default=5, ge=1, le=20),
+) -> dict:
+    """检索当前工作区文档知识索引。"""
+    from agent.knowledge import search_knowledge_index
+    from agent.workspace import current_workspace, workspace_scope
+    from agent import config
+
+    ws = current_workspace(config.DATA_DIR)
+    with workspace_scope(ws):
+        items = search_knowledge_index(ws, query, limit=limit)
+    return {"query": query, "items": items}

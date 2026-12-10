@@ -45,6 +45,7 @@ from langgraph.runtime import Runtime
 # AgentContext：单次调用的运行时上下文结构，见 agent/context.py。
 from ..config import MODEL, RUNTIME
 from ..context import AgentContext, RunBudgetExceededError, check_paused
+from ..knowledge import relevant_knowledge_context
 from ..memory import relevant_memory_context
 from ..tools.risk import TOOL_RISK_LEVELS, decide_tool_permission
 from ..mcp import mcp_context_for
@@ -358,6 +359,14 @@ class ContextInjectionMiddleware(AgentMiddleware):
             except Exception:
                 # Store 暂时不可读时继续当前任务；不退回其他工作目录的记忆。
                 logger.exception("读取相关长期记忆失败，本轮跳过注入")
+        knowledge_part = ""
+        if latest is not None and ctx.workspace is not None:
+            try:
+                with workspace_scope(ctx.workspace):
+                    knowledge_part = relevant_knowledge_context(ctx.workspace, latest.content)
+                    extra += knowledge_part
+            except Exception:
+                logger.exception("读取工作区知识索引失败，本轮跳过注入")
         extra += ctx.plan_state.consume_prompt_guidance()
         # 部分兼容模型在工具调用前仍会用英文叙述行动。每次模型调用都把语言规则
         # 放在动态上下文末尾，覆盖长会话里旧消息或工具输出的语言惯性。
@@ -412,6 +421,8 @@ class ContextInjectionMiddleware(AgentMiddleware):
             "mcp_chars": len(mcp_part),
             "memory_injected": bool(memory_part),
             "memory_chars": len(memory_part),
+            "knowledge_injected": bool(knowledge_part),
+            "knowledge_chars": len(knowledge_part),
             "raw_messages_count": len(request.messages),
             "filtered_messages_count": len(filtered_messages),
             "sent_messages_count": len(compacted_messages),

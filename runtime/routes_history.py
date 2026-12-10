@@ -118,17 +118,42 @@ def get_agent_run(run_id: str, scope: HistoryScope = "current") -> dict:
     return run
 
 
+@router.get("/runs/{run_id}/tasks")
+def list_run_task_items(run_id: str, scope: str = Query(default="workspace")) -> dict:
+    """获取指定运行持久化的子任务清单（task_items）。"""
+    from runtime import server as server_mod
+
+    store = server_mod.app.state.runtime_store
+    ws = _history_workspace(scope)
+    if store.get_run(run_id, workspace=ws) is None:
+        raise HTTPException(status_code=404, detail="此范围内没有该运行记录")
+    return {"run_id": run_id, "items": store.list_task_items(run_id, workspace=ws)}
+
+
 @router.get("/artifacts")
 def list_artifacts() -> list[dict]:
-    """从当前工作目录的已核验报告记录读取实时磁盘元数据。"""
+    """优先从独立 artifacts 表读取，并兼容旧运行记录中的 verified_report_path，结合磁盘实时核对。"""
     from runtime import server as server_mod
 
     root = current_workspace(server_mod.DATA_DIR).resolve()
-    reports = server_mod.app.state.runtime_store.list_verified_reports(workspace=str(root), limit=100)
+    store = server_mod.app.state.runtime_store
+    records = store.list_artifacts(workspace=str(root), limit=100)
+    seen: set[tuple[str, str]] = {(r["run_id"], r["path"]) for r in records}
+    for legacy in store.list_verified_reports(workspace=str(root), limit=100):
+        key = (legacy["run_id"], legacy["verified_report_path"])
+        if key not in seen:
+            records.append({
+                "run_id": legacy["run_id"],
+                "task_name": legacy["task_name"],
+                "path": legacy["verified_report_path"],
+                "kind": "verified_report",
+            })
+            seen.add(key)
+
     artifacts: list[dict] = []
-    for report in reports:
+    for record in records:
         try:
-            path = Path(report["verified_report_path"]).resolve(strict=True)
+            path = Path(record["path"]).resolve(strict=True)
             relative = path.relative_to(root)
             if not path.is_file():
                 continue
@@ -136,11 +161,13 @@ def list_artifacts() -> list[dict]:
         except (OSError, ValueError):
             continue
         artifacts.append({
-            "run_id": report["run_id"],
-            "task_name": report["task_name"],
+            "artifact_id": record.get("artifact_id"),
+            "run_id": record["run_id"],
+            "task_name": record["task_name"],
             "name": path.name,
             "path": str(path),
             "relative_path": relative.as_posix(),
+            "kind": record.get("kind", "verified_report"),
             "size_bytes": stat.st_size,
             "modified_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
         })

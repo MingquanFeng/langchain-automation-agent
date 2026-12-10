@@ -98,7 +98,7 @@ def save_memory(
     Args:
         content: 一条简短、独立的偏好或事实；不要传整段对话或长文档。
         scope: project 只在当前项目复用；user 可在该用户的所有项目复用。
-        memory_type: preference 表示用户偏好，fact 表示明确事实。
+        memory_type: preference 表示用户偏好，fact 表示明确事实，experience 表示可复用任务经验。
         memory_id: 修改已有记忆时传 list_memories 返回的 ID；新建时留空。
         expiration_policy: never 永不过期，也可选 30_days、90_days、365_days。
         expected_revision: 修改时必须传 list_memories 返回的 revision；新建时保持 0。

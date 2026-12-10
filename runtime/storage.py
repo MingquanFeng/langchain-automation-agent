@@ -18,6 +18,7 @@ import os
 import json
 import hashlib
 import math
+import uuid
 
 # sqlite3：保存任务注册表与 Agent 执行记录。
 import sqlite3
@@ -431,6 +432,43 @@ class RuntimeStore:
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS idx_repair_change_groups_run "
                     "ON repair_change_groups(repair_run_id)"
+                )
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS task_items (
+                        run_id TEXT NOT NULL,
+                        item_id TEXT NOT NULL,
+                        position INTEGER NOT NULL,
+                        content TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        depends_on_json TEXT NOT NULL DEFAULT '[]',
+                        expected_result TEXT,
+                        actual_result TEXT,
+                        reason TEXT,
+                        updated_at REAL NOT NULL,
+                        PRIMARY KEY (run_id, item_id)
+                    )"""
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_task_items_run ON task_items(run_id, position)"
+                )
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS artifacts (
+                        artifact_id TEXT PRIMARY KEY,
+                        run_id TEXT NOT NULL,
+                        thread_id TEXT NOT NULL,
+                        workspace TEXT NOT NULL,
+                        task_name TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        relative_path TEXT NOT NULL,
+                        kind TEXT NOT NULL DEFAULT 'verified_report',
+                        size_bytes INTEGER,
+                        sha256 TEXT,
+                        created_at REAL NOT NULL,
+                        UNIQUE(run_id, path)
+                    )"""
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_artifacts_workspace ON artifacts(workspace, created_at DESC)"
                 )
 
             # 指令和输出可能包含用户数据；POSIX 下数据库文件仅允许当前用户读写。
@@ -1478,6 +1516,12 @@ class RuntimeStore:
                 f"DELETE FROM run_events WHERE run_id IN ({placeholders})", batch,
             )
             connection.execute(
+                f"DELETE FROM task_items WHERE run_id IN ({placeholders})", batch,
+            )
+            connection.execute(
+                f"DELETE FROM artifacts WHERE run_id IN ({placeholders})", batch,
+            )
+            connection.execute(
                 f"DELETE FROM repair_sessions WHERE repair_run_id IN ({placeholders}) OR source_run_id IN ({placeholders})",
                 (*batch, *batch),
             )
@@ -1746,6 +1790,129 @@ class RuntimeStore:
         total = len(filtered)
         page = filtered[offset:offset + limit]
         return {"total": total, "limit": limit, "offset": offset, "items": page}
+
+    def replace_task_items(self, run_id: str, items: list[dict[str, Any]]) -> None:
+        """同步保存指定运行的子任务列表。"""
+        self.initialize()
+        now = time.time()
+        with self._connect() as connection:
+            connection.execute("DELETE FROM task_items WHERE run_id = ?", (run_id,))
+            rows = []
+            for pos, item in enumerate(items):
+                item_id = str(item.get("id") or f"item_{pos + 1}")
+                depends_on = item.get("depends_on") or []
+                rows.append((
+                    run_id,
+                    item_id,
+                    pos,
+                    str(item.get("content") or ""),
+                    str(item.get("status") or "pending"),
+                    json.dumps(depends_on, ensure_ascii=False),
+                    item.get("expected_result"),
+                    item.get("actual_result"),
+                    item.get("reason"),
+                    now,
+                ))
+            if rows:
+                connection.executemany(
+                    """
+                    INSERT INTO task_items(
+                        run_id, item_id, position, content, status,
+                        depends_on_json, expected_result, actual_result, reason, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+
+    def list_task_items(self, run_id: str, *, workspace: str | None = None) -> list[dict[str, Any]]:
+        """读取指定运行的子任务列表（受工作区作用域过滤）。"""
+        self.initialize()
+        if self.get_run(run_id, workspace=workspace) is None:
+            return []
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT run_id, item_id, position, content, status,
+                       depends_on_json, expected_result, actual_result, reason, updated_at
+                FROM task_items
+                WHERE run_id = ?
+                ORDER BY position ASC
+                """,
+                (run_id,),
+            ).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                depends = json.loads(row["depends_on_json"] or "[]")
+            except ValueError:
+                depends = []
+            result.append({
+                "id": row["item_id"],
+                "position": row["position"],
+                "content": row["content"],
+                "status": row["status"],
+                "depends_on": depends if isinstance(depends, list) else [],
+                "expected_result": row["expected_result"],
+                "actual_result": row["actual_result"],
+                "reason": row["reason"],
+                "updated_at": row["updated_at"],
+            })
+        return result
+
+    def record_artifact(
+        self,
+        *,
+        run_id: str,
+        thread_id: str,
+        workspace: str,
+        task_name: str,
+        path: str,
+        relative_path: str,
+        kind: str = "verified_report",
+        size_bytes: int | None = None,
+        sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """写入或更新独立成果实体记录。"""
+        self.initialize()
+        now = time.time()
+        artifact_id = f"art_{uuid.uuid4().hex}"
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO artifacts(
+                    artifact_id, run_id, thread_id, workspace, task_name,
+                    path, relative_path, kind, size_bytes, sha256, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id, path) DO UPDATE SET
+                    relative_path = excluded.relative_path,
+                    kind = excluded.kind,
+                    size_bytes = excluded.size_bytes,
+                    sha256 = excluded.sha256
+                """,
+                (artifact_id, run_id, thread_id, workspace, task_name, path, relative_path, kind, size_bytes, sha256, now),
+            )
+            row = connection.execute(
+                "SELECT * FROM artifacts WHERE run_id = ? AND path = ?",
+                (run_id, path),
+            ).fetchone()
+        return dict(row) if row is not None else {}
+
+    def list_artifacts(self, *, workspace: str, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
+        """按工作区列出已记录的成果实体。"""
+        self.initialize()
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT artifact_id, run_id, thread_id, workspace, task_name,
+                       path, relative_path, kind, size_bytes, sha256, created_at
+                FROM artifacts
+                WHERE workspace = ?
+                ORDER BY created_at DESC
+                LIMIT ? OFFSET ?
+                """,
+                (workspace, limit, offset),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
 
 # ============================================================

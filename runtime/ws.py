@@ -7,6 +7,7 @@ import json
 import logging
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -620,6 +621,29 @@ def _record_terminal_event(store, event: BaseEvent, ctx: AgentContext | None = N
             metrics=ctx.metrics.snapshot() if ctx is not None else None,
             context_debug=ctx.context_debug if ctx is not None and ctx.context_debug else None,
         )
+        if ctx is not None:
+            todos = ctx.plan_state.snapshot().get("todos") or []
+            if todos:
+                store.replace_task_items(event.run_id, todos)
+        if verification is not None and verification.status == "passed" and verification.path and ctx is not None:
+            ws_root = Path(ctx.workspace).resolve() if ctx.workspace else None
+            art_path = Path(verification.path).resolve()
+            rel_path = (
+                art_path.relative_to(ws_root).as_posix()
+                if ws_root and art_path.is_relative_to(ws_root)
+                else art_path.name
+            )
+            size_bytes = art_path.stat().st_size if art_path.is_file() else None
+            store.record_artifact(
+                run_id=event.run_id,
+                thread_id=getattr(ctx, "thread_id", "") or "",
+                workspace=str(ws_root or ""),
+                task_name=ctx.task_name or "桌面任务",
+                path=str(art_path),
+                relative_path=rel_path,
+                kind="verified_report",
+                size_bytes=size_bytes,
+            )
     except Exception:
         logger.exception("无法保存 Agent 运行结果：%s", event.run_id)
 

@@ -593,7 +593,8 @@ function renderMemories() {
     head.className = "memory-item-head";
     const badge = document.createElement("span");
     badge.className = "memory-badge";
-    badge.textContent = `${record.memory_type === "preference" ? "偏好" : "事实"}${record.disabled ? " · 已禁用" : ""}`;
+    const typeLabels = { preference: "偏好", fact: "事实", experience: "任务经验" };
+    badge.textContent = `${typeLabels[record.memory_type] || "事实"}${record.disabled ? " · 已禁用" : ""}`;
     const time = document.createElement("span");
     time.className = "memory-item-time";
     time.textContent = `更新于 ${formatRunDate(record.updated_at)}`;
