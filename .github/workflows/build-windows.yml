@@ -44,6 +44,7 @@ jobs:
         working-directory: desktop
         env:
           AUTOMATION_AGENT_PYTHON: ${{ env.pythonLocation }}\python.exe
+          PYTHONUTF8: "1"
         run: |
           python scripts/build_runtime.py
           npx tauri build
