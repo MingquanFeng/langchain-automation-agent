@@ -121,3 +121,25 @@ def test_web_search_falls_back_to_bing_on_http_202(monkeypatch) -> None:
     assert "北京今日天气预报" in out
     assert "https://weather.example.com/beijing" in out
     assert "北京今天晴" in out
+
+
+def test_validate_public_url_allows_fake_ip_for_domains_only(monkeypatch) -> None:
+    from agent.tools import web as web_mod
+
+    # 直接传入 198.18.0.1 IP 字面量仍拦截
+    ok_url, err = web_mod._validate_public_url("https://198.18.0.1/test")
+    assert ok_url is None and "禁止访问" in err
+
+    # 公网域名解析到 Fake-IP（198.18.0.42）应放行，解析到内网 10.0.0.1 仍拦截
+    monkeypatch.setattr(
+        web_mod.socket,
+        "getaddrinfo",
+        lambda host, *args, **kwargs: [(2, 1, 6, "", ("198.18.0.42", 0))]
+        if host == "proxy-domain.example.com"
+        else [(2, 1, 6, "", ("10.0.0.1", 0))],
+    )
+    ok_url, err = web_mod._validate_public_url("https://proxy-domain.example.com/today")
+    assert ok_url == "https://proxy-domain.example.com/today" and err == ""
+
+    bad_url, err = web_mod._validate_public_url("https://internal.example.com/admin")
+    assert bad_url is None and "已拦截" in err

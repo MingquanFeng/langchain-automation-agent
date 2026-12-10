@@ -34,7 +34,12 @@ _DEFAULT_SEARCH_URL = "https://html.duckduckgo.com/html/"
 _FALLBACK_BING_SEARCH_URL = "https://cn.bing.com/search"
 
 
-def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_fake_ip: bool = False) -> bool:
+    if allow_fake_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_NETWORK:
+        return False
     return (
         ip.is_private
         or ip.is_loopback
@@ -78,8 +83,8 @@ def _validate_public_url(raw_url: str) -> tuple[str | None, str]:
             resolved_ip = ipaddress.ip_address(addr.split("%", 1)[0])
         except ValueError:
             continue
-        if _is_disallowed_ip(resolved_ip):
-            return None, "出于安全原因，目标域名解析到内网或保留 IP 地址，已拦截。"
+        if _is_disallowed_ip(resolved_ip, allow_fake_ip=True):
+            return None, "出于安全原因，目标域名解析到内网或保留 IP 地址，已拦截；请勿重复尝试该地址。"
     return url, ""
 
 
