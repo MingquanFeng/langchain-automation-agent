@@ -195,6 +195,7 @@ class CsvReportVerifier:
         self.started: dict[str, tuple[str, str]] = {}
         self.reads: set[str] = set()
         self.writes: list[str] = []
+        self.chart_writes: list[str] = []
         try:
             total_bytes = 0
             with workspace_scope(self.root):
@@ -231,7 +232,10 @@ class CsvReportVerifier:
         if name in {"read_csv", "read_file"} and path.lower().endswith(".csv"):
             self.reads.add(self._relative(path))
         elif TOOL_RISK_LEVELS.get(name) == "workspace_write":
-            self.writes.append(path)
+            if name == "generate_chart" or path.lower().endswith(".svg"):
+                self.chart_writes.append(path)
+            else:
+                self.writes.append(path)
 
     def _relative(self, path: str) -> str:
         target = (self.root / path).resolve()
@@ -248,8 +252,30 @@ class CsvReportVerifier:
             "sources_read": False,
             "originals_unchanged": False,
         }
+        if self.chart_writes:
+            checks["charts_verified"] = False
         path_text = ""
         try:
+            if self.chart_writes:
+                charts_ok = True
+                for chart_raw in self.chart_writes:
+                    chart_path = (self.root / chart_raw).resolve()
+                    if not chart_path.is_relative_to(self.root):
+                        charts_ok = False
+                        break
+                    chart_rel = chart_path.relative_to(self.root).as_posix()
+                    if chart_rel in self.sources or not chart_path.is_file():
+                        charts_ok = False
+                        break
+                    if chart_path.suffix.lower() == ".svg":
+                        svg_text = chart_path.read_text(encoding="utf-8").lower()
+                        if "<svg" not in svg_text or "</svg>" not in svg_text:
+                            charts_ok = False
+                            break
+                    elif chart_path.stat().st_size <= 0:
+                        charts_ok = False
+                        break
+                checks["charts_verified"] = charts_ok
             if self.writes:
                 candidate = (self.root / self.writes[0]).resolve()
                 if candidate.is_relative_to(self.root):

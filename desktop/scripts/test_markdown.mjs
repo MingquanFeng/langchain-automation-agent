@@ -45,3 +45,17 @@ test("未完成的表格分隔行按普通段落渲染", () => {
   assert.equal(result.children.length, 1);
   assert.equal(result.children[0].tag, "p");
 });
+
+test("单词内部下划线路径与标识符不被解析为斜体或粗体", () => {
+  const result = render("文件 axu_acceptance_20261210.txt 与 one_report_write 及 __init__.py，以及 _斜体_ 和 __粗体__");
+  const p = result.children[0];
+  assert.equal(p.tag, "p");
+  const ems = p.children.filter((node) => node.tag === "em").map((node) => node.textContent);
+  const strongs = p.children.filter((node) => node.tag === "strong").map((node) => node.textContent);
+  assert.deepEqual(ems, ["斜体"]);
+  assert.deepEqual(strongs, ["粗体"]);
+  const plainText = p.children.map((node) => node.text ?? node.textContent ?? "").join("");
+  assert.ok(plainText.includes("axu_acceptance_20261210.txt"));
+  assert.ok(plainText.includes("one_report_write"));
+  assert.ok(plainText.includes("__init__.py"));
+});

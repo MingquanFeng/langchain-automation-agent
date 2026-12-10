@@ -32,7 +32,7 @@ function renderMathInto(element, tex, displayMode) {
 }
 
 export function appendInlineMarkdown(parent, text) {
-  const pattern = /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\$[^$\n]+\$|\*[^*\n]+\*|_[^_\n]+_)/g;
+  const pattern = /(\*\*[^*]+\*\*|(?<![\p{L}\p{N}_])__[^_\n]+__(?![\p{L}\p{N}_]|\.[A-Za-z0-9_])|`[^`]+`|\$[^$\n]+\$|\*[^*\n]+\*|(?<![\p{L}\p{N}_])_[^_\n]+_(?![\p{L}\p{N}_]|\.[A-Za-z0-9_]))/gu;
   let offset = 0;
   for (const match of text.matchAll(pattern)) {
     parent.append(document.createTextNode(text.slice(offset, match.index)));

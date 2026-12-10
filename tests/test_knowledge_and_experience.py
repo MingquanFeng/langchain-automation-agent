@@ -79,6 +79,8 @@ def test_knowledge_context_and_read_only_tool(tmp_path: Path, monkeypatch) -> No
         ctx_text = relevant_knowledge_context(ws, "Windows 安装包怎么构建")
         assert "[工作区知识索引" in ctx_text
         assert "guide.md" in ctx_text
+        assert relevant_knowledge_context(str(ws), "Windows 安装包怎么构建") == ctx_text
+        assert search_knowledge_index(str(ws), "GitHub Actions", limit=3)
 
         tool_out = search_knowledge.invoke({"query": "GitHub Actions", "limit": 3})
         assert "guide.md" in tool_out

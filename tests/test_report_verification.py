@@ -156,6 +156,39 @@ def test_csv_report_verification_passes_and_rejects_missing_evidence(tmp_path):
     assert verifier.verify().checks["originals_unchanged"] is False
 
 
+def test_csv_report_verification_allows_chart_plus_report(tmp_path):
+    workspace = tmp_path / "csv_chart_ws"
+    workspace.mkdir()
+    csv_file = workspace / "sales.csv"
+    csv_file.write_text("category,amount\nHardware,100\nSoftware,200\n", encoding="utf-8")
+    instruction = "分析 sales.csv，生成图表 out/chart.svg 并写入 out/report.md 报告"
+
+    verifier = create_output_verifier(str(workspace), instruction)
+    assert isinstance(verifier, CsvReportVerifier)
+    _observe(verifier, "read_csv", "sales.csv", "read-1")
+
+    chart = workspace / "out/chart.svg"
+    chart.parent.mkdir()
+    chart.write_text('<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>', encoding="utf-8")
+    _observe(verifier, "generate_chart", "out/chart.svg", "chart-1")
+
+    report = workspace / "out/report.md"
+    report.write_text("# 销售分析报告\n\n来源：`sales.csv`\n\n图表见 `out/chart.svg`。\n", encoding="utf-8")
+    _observe(verifier, "write_file", "out/report.md", "write-1")
+
+    passed = verifier.verify()
+    assert passed.status == "passed"
+    assert passed.path == str(report)
+    assert passed.checks["one_report_write"] is True
+    assert passed.checks["charts_verified"] is True
+
+    # 图表缺失或损坏时必须判失败
+    chart.write_text("not svg", encoding="utf-8")
+    bad = verifier.verify()
+    assert bad.status == "failed"
+    assert bad.checks["charts_verified"] is False
+
+
 def test_general_write_verifier_skips_qa_and_enforces_disk_evidence(tmp_path):
     workspace = tmp_path / "gen_ws"
     workspace.mkdir()

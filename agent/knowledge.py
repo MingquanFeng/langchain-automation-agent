@@ -44,8 +44,12 @@ _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _COMMON_TERMS = {"当前", "项目", "任务", "文件", "使用", "什么", "怎么", "请问"}
 
 
-def _knowledge_db_path(workspace: Path) -> Path:
-    canonical = str(workspace.expanduser().resolve())
+def _normalize_workspace(workspace: str | Path) -> Path:
+    return Path(workspace).expanduser().resolve()
+
+
+def _knowledge_db_path(workspace: str | Path) -> Path:
+    canonical = str(_normalize_workspace(workspace))
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:20]
     index_dir = config.DATA_DIR / "knowledge_index"
     index_dir.mkdir(parents=True, exist_ok=True)
@@ -113,8 +117,8 @@ def _is_sensitive_knowledge_file(path: Path) -> bool:
     return False
 
 
-def _iter_knowledge_files(workspace: Path) -> dict[str, tuple[int, int, Path]]:
-    root = workspace.expanduser().resolve()
+def _iter_knowledge_files(workspace: str | Path) -> dict[str, tuple[int, int, Path]]:
+    root = _normalize_workspace(workspace)
     if not root.is_dir():
         return {}
     rules = current_workspace_rules()
@@ -193,9 +197,9 @@ def _chunk_text(text: str) -> list[tuple[str, str]]:
     return chunks
 
 
-def ensure_knowledge_index(workspace: Path) -> Path:
+def ensure_knowledge_index(workspace: str | Path) -> Path:
     """增量同步工作区知识索引并返回 SQLite 索引路径。"""
-    root = workspace.expanduser().resolve()
+    root = _normalize_workspace(workspace)
     db_path = _knowledge_db_path(root)
     files = _iter_knowledge_files(root)
 
@@ -244,7 +248,7 @@ def _query_terms(text: str) -> set[str]:
 
 
 def search_knowledge_index(
-    workspace: Path,
+    workspace: str | Path,
     query: str,
     *,
     limit: int = 5,
@@ -302,7 +306,7 @@ def search_knowledge_index(
     return [item[1] for item in ranked[:bounded_limit]]
 
 
-def relevant_knowledge_context(workspace: Path, query: str) -> str:
+def relevant_knowledge_context(workspace: str | Path, query: str) -> str:
     """为本轮模型调用构建受预算限制的工作区知识上下文。"""
     hits = search_knowledge_index(workspace, query, limit=KNOWLEDGE_CONTEXT_MAX_ITEMS)
     if not hits:
