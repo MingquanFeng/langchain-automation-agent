@@ -440,8 +440,10 @@ fn reveal_workspace_file(path: String, state: State<'_, Arc<RuntimeState>>) -> R
     }
     #[cfg(target_os = "windows")]
     {
+        let display_str = target.display().to_string();
+        let clean_path = display_str.strip_prefix(r"\\?\").unwrap_or(&display_str);
         std::process::Command::new("explorer")
-            .arg(format!("/select,{}", target.display()))
+            .arg(format!("/select,{clean_path}"))
             .spawn()
             .map_err(|error| format!("无法在资源管理器中定位文件：{error}"))?;
         return Ok(());

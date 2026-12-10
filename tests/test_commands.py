@@ -778,4 +778,19 @@ def test_process_timeout_and_cancellation_terminate_the_child_group(command_work
         commands_mod._run_process(
             [sys.executable, "-c", "import time; time.sleep(2)"],
             command_workspace, 10, context,
-        )  
+        )
+
+
+def test_windows_venv_scripts_python_resolution(command_workspace, monkeypatch):
+    """Windows 下应识别 .venv/Scripts/python.exe 而非强求 .venv/bin/python3 符号链接。"""
+    venv = command_workspace / ".venv"
+    (venv / "Scripts").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = C:\\Python313\n", encoding="utf-8")
+    win_py = venv / "Scripts" / "python.exe"
+    win_py.write_bytes(b"MZ")
+    (command_workspace / "requirements.txt").write_text("fastapi==0.115.0\n", encoding="utf-8")
+
+    monkeypatch.setattr(commands_mod.os, "name", "nt")
+    preview, err = commands_mod.prepare_install_preview({"package": "fastapi", "version": "0.115.0"})
+    assert err == ""
+    assert preview["argv"][0] == str(win_py)

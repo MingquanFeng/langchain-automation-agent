@@ -97,10 +97,23 @@ def _nearest_python_project_root(cwd: Path, root: Path) -> Path | None:
 
 
 def _project_venv_python(project_root: Path | None, name: str) -> Path | None:
-    """仅选用指向当前 PATH 中同一 Python 的项目虚拟环境解释器。"""
+    """仅选用项目可信虚拟环境解释器（POSIX 校验符号链接，Windows 校验 Scripts/python.exe）。"""
     if project_root is None or not (project_root / ".venv" / "pyvenv.cfg").is_file():
         return None
-    candidate = project_root / ".venv" / "bin" / name
+    if os.name == "nt":
+        venv_scripts = project_root / ".venv" / "Scripts"
+        if venv_scripts.is_symlink():
+            return None
+        exe_name = "python.exe" if name in {"python", "python3"} else f"{name}.exe"
+        candidate = venv_scripts / exe_name
+        if not candidate.is_file() or candidate.is_symlink():
+            return None
+        return candidate
+
+    venv_bin = project_root / ".venv" / "bin"
+    if venv_bin.is_symlink():
+        return None
+    candidate = venv_bin / name
     installed = shutil.which(name, path=_safe_environment()["PATH"])
     if not candidate.is_symlink() or installed is None:
         return None
@@ -206,7 +219,10 @@ def prepare_command_preview(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
         "cwd": str(resolved_cwd.relative_to(_workspace_root())) or ".",
         "timeout_seconds": timeout_seconds,
         "category": category,
-        "sandbox": "macos_sandbox_exec" if is_os_sandbox_supported() else "none",
+        "sandbox": (
+            "macos_sandbox_exec" if sys.platform == "darwin"
+            else ("linux_bwrap" if is_os_sandbox_supported() else "none")
+        ),
     }
     if category == "node_script":
         project_root = _nearest_project_root(resolved_cwd, _workspace_root(), ("package.json",))
@@ -238,11 +254,12 @@ def prepare_install_preview(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
     if project_root is None:
         return {"argv": []}, "当前工作目录未识别为 Python 项目。"
     venv = project_root / ".venv"
-    if venv.is_symlink() or (venv / "bin").is_symlink():
+    venv_sub = "Scripts" if os.name == "nt" else "bin"
+    if venv.is_symlink() or (venv / venv_sub).is_symlink():
         return {"argv": []}, "项目虚拟环境目录不能是符号链接。"
-    interpreter = _project_venv_python(project_root, "python3")
+    interpreter = _project_venv_python(project_root, "python" if os.name == "nt" else "python3")
     if interpreter is None:
-        return {"argv": []}, "当前项目没有可用的 .venv/bin/python3；请先由用户创建虚拟环境。"
+        return {"argv": []}, "当前项目没有可用的 .venv 虚拟环境解释器；请先由用户创建虚拟环境（python -m venv .venv）。"
     argv = [
         str(interpreter), "-I", "-m", "pip", "--isolated", "install",
         "--require-virtualenv", "--no-input", "--no-cache-dir",
@@ -256,7 +273,10 @@ def prepare_install_preview(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
         "category": "python_dependency",
         "package": package,
         "version": version,
-        "sandbox": "macos_sandbox_exec" if is_os_sandbox_supported() else "none",
+        "sandbox": (
+            "macos_sandbox_exec" if sys.platform == "darwin"
+            else ("linux_bwrap" if is_os_sandbox_supported() else "none")
+        ),
     }, ""
 
 
