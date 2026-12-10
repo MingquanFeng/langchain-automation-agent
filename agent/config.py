@@ -240,12 +240,21 @@ class ModelConfig:
             "temperature": self.temperature,
         }
 
-        # Ollama 通过 httpx 客户端参数配置超时；其余常用供应商使用 timeout。
+        # Ollama 通过 httpx 客户端参数配置超时；其余常用供应商使用 http_client + timeout。
+        from agent.http_abort import CancellableHTTPTransport, build_cancellable_http_client
+
         if self.provider == "ollama":
-            kwargs["client_kwargs"] = {"timeout": self.request_timeout}
+            kwargs["client_kwargs"] = {
+                "timeout": self.request_timeout,
+                "transport": CancellableHTTPTransport(),
+            }
         else:
             kwargs["timeout"] = self.request_timeout
             kwargs["max_retries"] = 0
+            if effective_provider in {"openai", "deepseek", "anthropic"}:
+                kwargs["http_client"] = build_cancellable_http_client(
+                    timeout=self.request_timeout,
+                )
 
         # 仅在配置了 API Key 时传入。
         if self.api_key:
@@ -496,6 +505,23 @@ class RuntimeConfig:
     max_run_cost_usd: float = field(
         default_factory=lambda: max(0.0, float(_env("MAX_RUN_COST_USD", "0")))
     )
+    # 单次运行总墙钟时限（秒）；0 表示不限制。
+    max_run_duration_seconds: int = field(
+        default_factory=lambda: max(0, int(_env("MAX_RUN_DURATION_SECONDS", "0")))
+    )
+
+
+def reload_model_config() -> ModelConfig:
+    """从 .env 与系统凭据重新加载模型配置，并原地刷新全局 MODEL。"""
+    if APP_HOME is None:
+        load_dotenv(override=True)
+    else:
+        APP_HOME.mkdir(parents=True, exist_ok=True)
+        load_dotenv(dotenv_path=APP_HOME / ".env", override=True)
+    fresh = ModelConfig()
+    for field_name in ModelConfig.__dataclass_fields__:
+        object.__setattr__(MODEL, field_name, getattr(fresh, field_name))
+    return MODEL
 
 
 # ============================================================

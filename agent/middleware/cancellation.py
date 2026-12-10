@@ -8,7 +8,7 @@
 from langchain.agents.middleware import AgentMiddleware
 
 # 取消异常单独传播，避免重试中间件把它当作普通失败或模型回答。
-from agent.context import TaskCancelledError, check_cancelled
+from agent.context import TaskCancelledError, check_cancelled, get_current_context, run_context_scope
 
 
 # ============================================================
@@ -37,6 +37,12 @@ class CancellationMiddleware(AgentMiddleware):
     def _call(self, request, handler):
         ctx = getattr(getattr(request, "runtime", None), "context", None)
         check_cancelled(ctx)
+        if ctx is not None and get_current_context() is None:
+            with run_context_scope(ctx):
+                return self._call_checked(ctx, request, handler)
+        return self._call_checked(ctx, request, handler)
+
+    def _call_checked(self, ctx, request, handler):
         try:
             result = handler(request)
         except Exception:

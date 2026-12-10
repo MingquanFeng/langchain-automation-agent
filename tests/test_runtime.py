@@ -378,7 +378,11 @@ def test_scheduler_records_missed_jobs_without_replaying():
     })()
     _on_scheduler_event(fake_event)
     missed = list_missed_jobs()
-    assert missed == [{"id": "daily_digest", "scheduled_run_time": "2026-12-09 09:00:00"}]
+    assert len(missed) == 1
+    assert missed[0]["id"] == "daily_digest"
+    assert missed[0]["scheduled_run_time"] == "2026-12-09 09:00:00"
+    assert missed[0]["status"] == "pending"
+    assert missed[0]["missed_id"]
 
 
 def test_desktop_scheduler_requires_explicit_authorization(tmp_path, monkeypatch):
@@ -428,4 +432,58 @@ def test_desktop_scheduler_requires_explicit_authorization(tmp_path, monkeypatch
             assert removed.status_code == 200
     finally:
         server_mod.app.state.desktop_access = None
+
+
+def test_scheduler_cross_process_lock_and_missed_job_confirm(tmp_path, monkeypatch):
+    """跨进程锁阻止双调度器启动；错过触发支持人工确认补跑或忽略。"""
+    import fcntl
+    import os
+    import threading
+    from apscheduler.events import EVENT_JOB_MISSED
+    from agent import config as config_mod
+    from runtime import scheduler as scheduler_mod
+    from runtime.tasks import ScheduledTask
+
+    monkeypatch.setattr(config_mod, "APP_HOME", tmp_path)
+    lock_file = tmp_path / "scheduler.lock"
+    fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        try:
+            scheduler_mod.start_scheduler([])
+            raise AssertionError("应因锁被占用而拒绝启动第二个调度器")
+        except RuntimeError as exc:
+            assert "跨进程锁" in str(exc)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+    scheduler_mod._MISSED_JOBS.clear()
+    task = ScheduledTask(name="daily_digest", cron="0 9 * * *", instruction="汇总待办", enabled=True)
+    monkeypatch.setattr(scheduler_mod, "all_tasks", lambda: [task])
+    ran = threading.Event()
+    monkeypatch.setattr(
+        scheduler_mod,
+        "run_task",
+        lambda **kwargs: (ran.set() or {"output": "done"}),
+    )
+
+    scheduler_mod._on_scheduler_event(type("Missed", (), {
+        "code": EVENT_JOB_MISSED,
+        "job_id": "daily_digest",
+        "scheduled_run_time": "2026-12-10 09:00:00",
+    })())
+    missed_id = scheduler_mod.list_missed_jobs()[-1]["missed_id"]
+    replayed = scheduler_mod.confirm_missed_job(missed_id, action="replay")
+    assert replayed["status"] == "replayed"
+    assert ran.wait(timeout=2.0)
+
+    scheduler_mod._on_scheduler_event(type("Missed", (), {
+        "code": EVENT_JOB_MISSED,
+        "job_id": "daily_digest",
+        "scheduled_run_time": "2026-12-10 10:00:00",
+    })())
+    dismiss_id = scheduler_mod.list_missed_jobs()[-1]["missed_id"]
+    dismissed = scheduler_mod.confirm_missed_job(dismiss_id, action="dismiss")
+    assert dismissed["status"] == "dismissed"
 

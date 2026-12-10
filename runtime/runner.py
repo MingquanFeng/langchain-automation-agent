@@ -38,6 +38,7 @@ from agent.config import MODEL, RUNTIME
 from agent.context import AgentContext, Trigger, TaskCancelledError, check_cancelled
 
 # build_agent：Agent 装配入口，见 agent/graph.py。
+from agent.config import reload_model_config
 from agent.graph import build_agent
 from runtime.storage import get_runtime_store
 from runtime.concurrency import THREAD_RUNS
@@ -82,6 +83,17 @@ def get_agent():
             if _AGENT is None:
                 _AGENT = build_agent()
     return _AGENT
+
+
+def reload_agent():
+    """热重载模型配置并重建进程内 Agent 单例（复用现有 Checkpointer 与 Store）。"""
+    global _AGENT
+    with _AGENT_LOCK:
+        reload_model_config()
+        checkpointer = getattr(_AGENT, "checkpointer", None) if _AGENT is not None else None
+        store = getattr(_AGENT, "store", None) if _AGENT is not None else None
+        _AGENT = build_agent(checkpointer=checkpointer, store=store)
+        return _AGENT
 
 
 # ============================================================

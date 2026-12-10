@@ -242,3 +242,56 @@ for line in sys.stdin:
     }
     assert not outside_target.exists()
     assert (ws / "mcp_ok.txt").read_text(encoding="utf-8") == "ok"
+
+
+def test_linux_bwrap_sandbox_args_and_backend_detection(tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    sb_tmp = tmp_path / "sb_tmp"
+    app_home = tmp_path / "app_home"
+    ws.mkdir()
+    sb_tmp.mkdir()
+    app_home.mkdir()
+    monkeypatch.setattr(config_mod, "APP_HOME", app_home)
+    monkeypatch.setattr(sandbox_mod.sys, "platform", "linux")
+    monkeypatch.setattr(sandbox_mod.shutil, "which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+
+    assert sandbox_mod.sandbox_backend() == "linux-bwrap"
+    assert sandbox_mod.is_os_sandbox_supported() is True
+
+    wrapped_no_net, active = sandbox_mod.wrap_command_for_sandbox(
+        ["pytest", "-q"],
+        workspace=ws,
+        temp_dir=sb_tmp,
+        allow_network=False,
+    )
+    assert active is True
+    assert wrapped_no_net[0] == "/usr/bin/bwrap"
+    assert "--ro-bind" in wrapped_no_net
+    assert "--unshare-net" in wrapped_no_net
+    assert "--die-with-parent" in wrapped_no_net
+    assert str(ws.resolve()) in wrapped_no_net
+    assert str(sb_tmp.resolve()) in wrapped_no_net
+    assert str(app_home.resolve()) in wrapped_no_net
+    assert wrapped_no_net[-3:] == ["--", "pytest", "-q"]
+
+    wrapped_net, active_net = sandbox_mod.wrap_command_for_sandbox(
+        ["python3", "-V"],
+        workspace=ws,
+        temp_dir=sb_tmp,
+        allow_network=True,
+    )
+    assert active_net is True
+    assert "--unshare-net" not in wrapped_net
+
+    # 无 bwrap 或 Windows 平台安全降级
+    monkeypatch.setattr(sandbox_mod.shutil, "which", lambda _name: None)
+    assert sandbox_mod.sandbox_backend() == "none"
+    monkeypatch.setattr(sandbox_mod.sys, "platform", "win32")
+    assert sandbox_mod.sandbox_backend() == "none"
+    fallback, active_win = sandbox_mod.wrap_command_for_sandbox(
+        ["python", "-V"],
+        workspace=ws,
+        temp_dir=sb_tmp,
+    )
+    assert fallback == ["python", "-V"]
+    assert active_win is False

@@ -1,7 +1,7 @@
-"""受控子进程 OS 沙箱辅助模块（macOS sandbox-exec）。
+"""受控子进程 OS 沙箱辅助模块（macOS sandbox-exec / Linux bwrap）。
 
 为 run_command、install_python_dependency 与 Stdio MCP 子进程提供统一的
-目录写入边界、敏感路径禁读与默认禁网约束；非 macOS 平台安全降级。
+目录写入边界、敏感路径禁读与默认禁网约束；未安装对应沙箱工具或 Windows 平台安全降级。
 """
 
 from __future__ import annotations
@@ -18,6 +18,8 @@ from . import config as config_mod
 
 SANDBOX_EXEC_BIN = "/usr/bin/sandbox-exec"
 
+BWRAP_BIN = "bwrap"
+
 # 常见个人凭据与浏览器敏感目录（相对于用户主目录）
 _HOME_SENSITIVE_SUBPATHS = (
     ".ssh",
@@ -25,6 +27,8 @@ _HOME_SENSITIVE_SUBPATHS = (
     ".gnupg",
     ".kube",
     ".docker",
+    ".config/google-chrome",
+    ".mozilla/firefox",
     "Library/Keychains",
     "Library/Cookies",
     "Library/Application Support/Google/Chrome",
@@ -32,9 +36,18 @@ _HOME_SENSITIVE_SUBPATHS = (
 )
 
 
+def sandbox_backend() -> str:
+    """返回当前平台可用的 OS 沙箱后端：macos-sandbox-exec / linux-bwrap / none。"""
+    if sys.platform == "darwin" and Path(SANDBOX_EXEC_BIN).is_file():
+        return "macos-sandbox-exec"
+    if sys.platform.startswith("linux") and shutil.which(BWRAP_BIN):
+        return "linux-bwrap"
+    return "none"
+
+
 def is_os_sandbox_supported() -> bool:
-    """当前平台是否支持 macOS sandbox-exec 进程隔离。"""
-    return sys.platform == "darwin" and Path(SANDBOX_EXEC_BIN).is_file()
+    """当前平台是否支持 OS 级进程隔离（macOS sandbox-exec 或 Linux bwrap）。"""
+    return sandbox_backend() != "none"
 
 
 def _sbpl_quote(value: str) -> str:
@@ -116,6 +129,46 @@ def build_macos_sandbox_profile(
     return "\n".join(lines) + "\n"
 
 
+def build_linux_bwrap_args(
+    argv: list[str],
+    *,
+    workspace: Path | None,
+    temp_dir: Path,
+    allow_network: bool = False,
+    deny_read_paths: Iterable[Path] = (),
+    bwrap_bin: str | None = None,
+) -> list[str]:
+    """构造 Linux Bubblewrap (bwrap) 沙箱命令：根只读、工作区/临时目录可写、屏蔽敏感目录、按需断网。"""
+    binary = bwrap_bin or shutil.which(BWRAP_BIN) or BWRAP_BIN
+    args = [
+        binary,
+        "--ro-bind", "/", "/",
+        "--dev", "/dev",
+        "--proc", "/proc",
+    ]
+    if workspace is not None:
+        ws = str(_resolve_existing_or_norm(workspace))
+        args.extend(["--bind", ws, ws])
+    td = str(_resolve_existing_or_norm(temp_dir))
+    args.extend(["--bind", td, td])
+
+    ws_resolved = _resolve_existing_or_norm(workspace) if workspace is not None else None
+    masked: list[Path] = []
+    for candidate in [*default_deny_read_paths(workspace), *deny_read_paths]:
+        resolved = _resolve_existing_or_norm(candidate)
+        if ws_resolved is not None and (ws_resolved == resolved or ws_resolved.is_relative_to(resolved)):
+            continue
+        if resolved not in masked and resolved.is_dir():
+            masked.append(resolved)
+    for path in masked:
+        args.extend(["--tmpfs", str(path)])
+
+    if not allow_network:
+        args.append("--unshare-net")
+    args.extend(["--die-with-parent", "--", *argv])
+    return args
+
+
 def wrap_command_for_sandbox(
     argv: list[str],
     *,
@@ -124,16 +177,27 @@ def wrap_command_for_sandbox(
     allow_network: bool = False,
     deny_read_paths: Iterable[Path] = (),
 ) -> tuple[list[str], bool]:
-    """在支持的平台上用 sandbox-exec 包装命令；返回 (实际 argv, 是否已启用 OS 沙箱)。"""
+    """在支持的平台上用 OS 沙箱包装命令；返回 (实际 argv, 是否已启用 OS 沙箱)。"""
     if not is_os_sandbox_supported():
         return list(argv), False
-    profile = build_macos_sandbox_profile(
-        workspace=workspace,
-        temp_dir=temp_dir,
-        allow_network=allow_network,
-        deny_read_paths=deny_read_paths,
-    )
-    return [SANDBOX_EXEC_BIN, "-p", profile, *argv], True
+    backend = sandbox_backend()
+    if backend == "macos-sandbox-exec":
+        profile = build_macos_sandbox_profile(
+            workspace=workspace,
+            temp_dir=temp_dir,
+            allow_network=allow_network,
+            deny_read_paths=deny_read_paths,
+        )
+        return [SANDBOX_EXEC_BIN, "-p", profile, *argv], True
+    if backend == "linux-bwrap":
+        return build_linux_bwrap_args(
+            argv,
+            workspace=workspace,
+            temp_dir=temp_dir,
+            allow_network=allow_network,
+            deny_read_paths=deny_read_paths,
+        ), True
+    return list(argv), False
 
 
 @contextmanager

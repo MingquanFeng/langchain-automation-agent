@@ -98,6 +98,8 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     "call_mcp_tool": "external_read",
     "read_mcp_resource": "external_read",
     "get_mcp_prompt": "external_read",
+    "web_search": "external_read",
+    "fetch_web_page": "external_read",
 }
 
 # 中间件提供的内部状态工具不属于 Agent 的业务工具清单，单独登记，
@@ -177,6 +179,7 @@ def decide_tool_permission(
     tool_name: str | None,
     *,
     allow_write: bool,
+    execution_mode: str = "standard",
 ) -> PermissionDecision:
     """按工具风险等级给出统一的权限决策。
 
@@ -197,9 +200,15 @@ def decide_tool_permission(
     # 未登记工具没有经过风险审查；旧入口的整轮写权限也不能代替登记。
     if risk_level is None:
         return "deny"
+    if execution_mode == "allow_all":
+        return "allow"
+    if execution_mode == "readonly" and risk_level not in {"read_only", "internal_state"}:
+        return "deny"
     # 命令执行不能被旧的整轮 allow_write 绕过：它只在工作台获得本次授权
     # 后才会执行；没有 approval_handler 的入口默认拒绝。
     if risk_level in {"workspace_command", "external_read"}:
+        return "require_approval"
+    if execution_mode == "strict" and risk_level not in {"read_only", "internal_state"}:
         return "require_approval"
     # 旧入口显式授权整轮写操作时，保持既有文件/通知兼容语义。
     if allow_write:

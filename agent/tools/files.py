@@ -59,6 +59,8 @@ from pathlib import Path
 # 3. 函数的类型注解变成参数的 JSON Schema。
 # 4. 函数体多出 .invoke() 等调用方式。
 from langchain_core.tools import tool
+
+from ..context import check_current_cancelled
 from ..workspace import current_workspace, match_workspace_rule
 
 # DATA_DIR：项目的数据目录，定义在 agent/config.py。
@@ -384,6 +386,7 @@ def _is_visible_file(root: Path, candidate: Path, stats: _ScanStats) -> bool:
 def _iter_visible_files(root: Path, stats: _ScanStats):
     """产生扫描根目录内可读取的普通文件，不跟随越界软链接。"""
     for current, _, filenames in _walk_visible(root, stats):
+        check_current_cancelled()
         for filename in filenames:
             candidate = current / filename
             if _is_visible_file(root, candidate, stats):
@@ -1622,6 +1625,7 @@ def _scan_dir_safety(directory: Path, action: str, *, write: bool) -> tuple[int,
     file_count = 0
     total_bytes = 0
     for current, dirnames, filenames in os.walk(directory, topdown=True, followlinks=False):
+        check_current_cancelled()
         cur = Path(current)
         for name in [*dirnames, *filenames]:
             entry = cur / name

@@ -7,6 +7,9 @@ import re
 import httpx
 from langchain_core.tools import tool
 
+from ..context import check_current_cancelled
+from ..http_abort import build_cancellable_http_client
+
 
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 # shortcut: 暂不支持带斜杠的分支名；出现真实分支核对任务时再解析 ref 与路径边界。
@@ -38,8 +41,12 @@ def github_source(repo_name: str, ref: str, path: str, start_line: int = 1, max_
 
     url = f"https://raw.githubusercontent.com/{repo_name}/{ref}/{path}"
     try:
-        # URL 主机固定，不跟随重定向；分块读取避免大文件占满运行时内存。
-        with httpx.Client(timeout=15.0, follow_redirects=False) as client:
+        # URL 主机固定，不跟随重定向；分块读取避免大文件占满运行时内存，并支持运行取消硬中断。
+        with build_cancellable_http_client(
+            timeout=15.0,
+            client_cls=httpx.Client,
+            follow_redirects=False,
+        ) as client:
             with client.stream("GET", url) as response:
                 if response.status_code == 404:
                     return "指定仓库、版本或文件不存在，或不是公开内容。"
@@ -47,10 +54,12 @@ def github_source(repo_name: str, ref: str, path: str, start_line: int = 1, max_
                     return "GitHub 源码读取失败；请稍后重试。"
                 data = bytearray()
                 for chunk in response.iter_bytes():
+                    check_current_cancelled()
                     data.extend(chunk)
                     if len(data) > _MAX_BYTES:
                         return "源码文件超过 256000 字节上限，请选择较小文件。"
     except httpx.HTTPError:
+        check_current_cancelled()
         return "GitHub 源码连接失败；请稍后重试。"
 
     lines = data.decode("utf-8", errors="replace").splitlines()

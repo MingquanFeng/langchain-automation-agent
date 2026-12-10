@@ -11,11 +11,14 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 from langchain_core.tools import tool
 
+from ..context import TaskCancelledError, check_cancelled, get_current_context
 from ..sandbox import SANDBOX_EXEC_BIN, build_macos_sandbox_profile, default_deny_read_paths, is_os_sandbox_supported, sandbox_temp_dir
 from . import files as files_mod
+from .commands import _terminate_process_group
 
 _SWIFT_BIN = "/usr/bin/swift"
 _IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".tiff", ".tif", ".bmp", ".webp", ".heic"})
@@ -158,26 +161,58 @@ def run_local_ocr(
             "HOME": os.environ.get("HOME", ""),
             "TMPDIR": str(temp_dir),
         }
+        ctx = get_current_context()
+        check_cancelled(ctx)
         try:
-            proc = subprocess.run(
+            process = subprocess.Popen(
                 sandbox_argv,
                 env=env,
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=_OCR_TIMEOUT_SECONDS,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=os.name == "posix",
             )
-        except subprocess.TimeoutExpired:
-            return f"OCR 识别超时（超过 {_OCR_TIMEOUT_SECONDS} 秒），请减小 limit 分页重试。"
         except OSError as exc:
             return f"无法启动 OCR：{type(exc).__name__}: {exc}"
 
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()
-        return err or f"OCR 执行失败（退出码 {proc.returncode}）。"
+        unregister_abort = (
+            ctx.register_abort(lambda: _terminate_process_group(process))
+            if ctx is not None
+            else (lambda: None)
+        )
+        deadline = time.monotonic() + _OCR_TIMEOUT_SECONDS
+        timed_out = False
+        try:
+            while process.poll() is None:
+                check_cancelled(ctx)
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    _terminate_process_group(process)
+                    break
+                time.sleep(0.05)
+            check_cancelled(ctx)
+            stdout_bytes, stderr_bytes = process.communicate(timeout=2)
+        except TaskCancelledError:
+            _terminate_process_group(process)
+            raise
+        except subprocess.TimeoutExpired:
+            _terminate_process_group(process)
+            stdout_bytes, stderr_bytes = process.communicate(timeout=2)
+        finally:
+            unregister_abort()
+            if process.poll() is None:
+                _terminate_process_group(process)
+
+    if timed_out:
+        return f"OCR 识别超时（超过 {_OCR_TIMEOUT_SECONDS} 秒），请减小 limit 分页重试。"
+    stdout_text = stdout_bytes.decode("utf-8", errors="replace")
+    stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+    if process.returncode != 0:
+        err = (stderr_text or stdout_text or "").strip()
+        return err or f"OCR 执行失败（退出码 {process.returncode}）。"
 
     try:
-        payload = json.loads(proc.stdout.strip() or "{}")
+        payload = json.loads(stdout_text.strip() or "{}")
     except json.JSONDecodeError:
         return "OCR 输出解析失败。"
 

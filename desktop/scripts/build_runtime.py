@@ -26,6 +26,16 @@ EXCLUDED_MODULES: tuple[str, ...] = (
 )
 
 
+SUPPORTED_TARGETS: frozenset[str] = frozenset({
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+})
+
+
 def fail(message: str) -> None:
     raise SystemExit(f"桌面运行时打包失败：{message}")
 
@@ -35,7 +45,10 @@ def find_python() -> Path:
     if configured:
         python = Path(configured).expanduser()
     else:
-        venv_python = PROJECT_ROOT / ".venv" / "bin" / "python"
+        if sys.platform == "win32":
+            venv_python = PROJECT_ROOT / ".venv" / "Scripts" / "python.exe"
+        else:
+            venv_python = PROJECT_ROOT / ".venv" / "bin" / "python"
         python = venv_python if venv_python.is_file() else Path(sys.executable)
     if not python.is_file():
         fail(f"Python 解释器不存在：{python}")
@@ -69,7 +82,7 @@ def build_pyinstaller_args(python: Path) -> list[str]:
         str(PROJECT_ROOT),
         # 内置 Skill 是按需读取的文本资源；PyInstaller 不会仅凭 Python import 收集。
         "--add-data",
-        f"{PROJECT_ROOT / 'agent' / 'skills'}:agent/skills",
+        f"{PROJECT_ROOT / 'agent' / 'skills'}{os.pathsep}agent/skills",
         # jsonschema 的 URL 格式校验依赖 rfc3987_syntax 的 Lark 语法文件。
         "--collect-data",
         "rfc3987_syntax",
@@ -95,9 +108,6 @@ def build_pyinstaller_args(python: Path) -> list[str]:
 
 
 def main() -> None:
-    if sys.platform != "darwin":
-        fail("当前只配置了 macOS sidecar 打包目标。")
-
     python = find_python()
     check = subprocess.run(
         [
@@ -129,16 +139,18 @@ def main() -> None:
     target = subprocess.check_output(
         [find_rustc(), "--print", "host-tuple"], text=True
     ).strip()
-    if target not in {"aarch64-apple-darwin", "x86_64-apple-darwin"}:
+    if target not in SUPPORTED_TARGETS:
         fail(f"暂不支持当前 Rust 构建目标：{target}")
 
-    output_binary = OUTPUT_DIR / "automation-agent-runtime"
+    exe_suffix = ".exe" if "windows" in target else ""
+    output_binary = OUTPUT_DIR / f"automation-agent-runtime{exe_suffix}"
     subprocess.run(build_pyinstaller_args(python), cwd=PROJECT_ROOT, check=True)
 
     TARGET_DIR.mkdir(parents=True, exist_ok=True)
-    target_binary = TARGET_DIR / f"automation-agent-runtime-{target}"
+    target_binary = TARGET_DIR / f"automation-agent-runtime-{target}{exe_suffix}"
     shutil.copy2(output_binary, target_binary)
-    target_binary.chmod(0o755)
+    if os.name == "posix":
+        target_binary.chmod(0o755)
     print(f"已生成 Tauri sidecar：{target_binary}")
 
 

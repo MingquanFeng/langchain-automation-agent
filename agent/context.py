@@ -18,6 +18,8 @@ from __future__ import annotations
 
 # dataclass：标准库的数据类装饰器。
 # 自动生成 __init__、__repr__、__eq__ 等方法。
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import threading
 
@@ -42,6 +44,7 @@ from typing import Any, Callable, Literal
 #
 # 新增触发方式时，要同步改这里。
 Trigger = Literal["schedule", "api", "cli", "lab"]
+ExecutionMode = Literal["standard", "readonly", "strict", "allow_all"]
 
 
 class TaskCancelledError(RuntimeError):
@@ -69,6 +72,32 @@ def check_paused(ctx) -> None:
     event = getattr(ctx, "pause_event", None)
     if event is not None and event.is_set():
         raise TaskPausedError("任务已在安全边界暂停")
+
+
+_CURRENT_RUN_CONTEXT: ContextVar[AgentContext | None] = ContextVar(
+    "axu_current_run_context",
+    default=None,
+)
+
+
+def get_current_context() -> AgentContext | None:
+    """获取当前工作线程绑定的 AgentContext。"""
+    return _CURRENT_RUN_CONTEXT.get()
+
+
+@contextmanager
+def run_context_scope(ctx: AgentContext | None):
+    """在当前执行作用域内绑定 AgentContext，供无参工具与传输层读取。"""
+    token = _CURRENT_RUN_CONTEXT.set(ctx)
+    try:
+        yield ctx
+    finally:
+        _CURRENT_RUN_CONTEXT.reset(token)
+
+
+def check_current_cancelled() -> None:
+    """检查当前作用域上下文是否已请求取消。"""
+    check_cancelled(get_current_context())
 
 
 @dataclass
@@ -422,6 +451,7 @@ class AgentContext:
     # 保留原代码默认值 True。
     # 无人值守场景建议考虑默认 False。
     allow_write: bool = True
+    execution_mode: ExecutionMode = "standard"
 
     # WebSocket 交互任务提供的单次工具授权回调。
     #
@@ -494,7 +524,66 @@ class AgentContext:
     # 单次运行硬预算覆盖与上下文调试快照；不写入 Checkpointer。
     max_run_tokens: int | None = field(default=None, repr=False, compare=False)
     max_run_cost_usd: float | None = field(default=None, repr=False, compare=False)
+    max_run_duration_seconds: int | None = field(default=None, repr=False, compare=False)
+    abort_reason: str = field(default="", repr=False, compare=False)
     context_debug: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+    _abort_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+    _abort_callbacks: dict[int, Callable[[], None]] = field(default_factory=dict, init=False, repr=False, compare=False)
+    _abort_seq: int = field(default=0, init=False, repr=False, compare=False)
+    _cleanup_callbacks: list[Callable[[], None]] = field(default_factory=list, init=False, repr=False, compare=False)
+
+    def register_abort(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """登记活跃同步调用的中止回调；若已取消则立即触发。"""
+        with self._abort_lock:
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                already_cancelled = True
+                token = None
+            else:
+                already_cancelled = False
+                self._abort_seq += 1
+                token = self._abort_seq
+                self._abort_callbacks[token] = callback
+        if already_cancelled:
+            try:
+                callback()
+            except Exception:
+                pass
+            return lambda: None
+
+        def unregister() -> None:
+            with self._abort_lock:
+                self._abort_callbacks.pop(token, None)
+
+        return unregister
+
+    def register_cleanup(self, callback: Callable[[], None]) -> None:
+        """登记运行结束时的资源清理回调。"""
+        with self._abort_lock:
+            self._cleanup_callbacks.append(callback)
+
+    def abort_active(self) -> None:
+        """立即触发所有活跃同步调用的中止回调。"""
+        if self.cancel_event is not None:
+            self.cancel_event.set()
+        with self._abort_lock:
+            callbacks = list(self._abort_callbacks.values())
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        """释放本轮运行绑定的传输与临时资源。"""
+        with self._abort_lock:
+            cleanups = list(self._cleanup_callbacks)
+            self._cleanup_callbacks.clear()
+            self._abort_callbacks.clear()
+        for callback in reversed(cleanups):
+            try:
+                callback()
+            except Exception:
+                pass
 
 
 def resolve_runtime_store(ctx: object | None = None) -> Any:

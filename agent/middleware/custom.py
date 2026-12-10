@@ -113,7 +113,11 @@ class TaskGateMiddleware(AgentMiddleware):
         tool_calls = (last.tool_calls or []) if isinstance(last, AIMessage) else []
         blocked = []
         for tc in tool_calls:
-            decision = decide_tool_permission(tc.get("name"), allow_write=ctx.allow_write)
+            decision = decide_tool_permission(
+                tc.get("name"),
+                allow_write=ctx.allow_write,
+                execution_mode=getattr(ctx, "execution_mode", "standard"),
+            )
             if decision == "allow":
                 continue
             # 有交互授权回调时，把决定留给 EventBridgeMiddleware 在执行前请求；
@@ -135,7 +139,11 @@ class TaskGateMiddleware(AgentMiddleware):
         return {
             "messages": [
                 ToolMessage(
-                    content=_blocked_tool_message(tc.get("name"), decision),
+                    content=_blocked_tool_message(
+                        tc.get("name"),
+                        decision,
+                        execution_mode=getattr(ctx, "execution_mode", "standard"),
+                    ),
                     name=str(tc.get("name", "")),
                     tool_call_id=tc["id"],
                     status="error",
@@ -145,10 +153,17 @@ class TaskGateMiddleware(AgentMiddleware):
         }
 
 
-def _blocked_tool_message(tool_name: str | None, decision: str) -> str:
+def _blocked_tool_message(
+    tool_name: str | None,
+    decision: str,
+    *,
+    execution_mode: str = "standard",
+) -> str:
     """给模型一条与拦截原因对应的工具结果。"""
     name = tool_name or "<未知>"
     if decision == "deny":
+        if execution_mode == "readonly":
+            return f"当前处于只读执行模式，工具 {name} 已被禁止执行。"
         return f"工具 {name} 没有登记风险等级，按默认拒绝策略未执行。"
     return f"工具 {name} 需要对本次调用单独授权，但当前入口没有授权回调，未执行。"
 
@@ -290,15 +305,24 @@ class ContextInjectionMiddleware(AgentMiddleware):
         check_paused(ctx)
 
         # 要追加到系统提示词末尾的上下文信息。
-        permission_text = (
-            "需要逐次授权"
-            if not ctx.allow_write and ctx.approval_handler is not None
-            else "允许" if ctx.allow_write else "禁止"
-        )
+        mode = getattr(ctx, "execution_mode", "standard")
+        if mode == "readonly":
+            permission_text = "只读模式（禁止所有写入、命令及外部访问）"
+        elif mode == "allow_all":
+            permission_text = "完全允许（所有已登记工具直接执行，无需审批；仍受工作区边界与 OS 沙箱约束）"
+        elif mode == "strict":
+            permission_text = "严格审批（所有有副作用及外部访问工具均需逐次审批，禁用会话级自动放行）"
+        else:
+            permission_text = (
+                "需要逐次授权"
+                if not ctx.allow_write and ctx.approval_handler is not None
+                else "允许" if ctx.allow_write else "禁止"
+            )
         extra = (
             f"\n\n[运行时上下文]\n"
             f"任务名：{ctx.task_name}\n"
             f"触发方式：{ctx.trigger}\n"
+            f"执行模式：{mode}\n"
             f"写权限：{permission_text}"
         )
         latest = next((message for message in reversed(request.messages)

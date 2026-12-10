@@ -44,17 +44,40 @@ def is_csv_report_request(instruction: str) -> bool:
     )
 
 
+_NEGATED_WRITE_RE = re.compile(
+    r"(?:不要|不用|无需|不必|切勿|禁止|不能|不可|别|勿|do\s+not|don't|without)\s*"
+    r"(?:再)?\s*(?:写入|保存|生成|创建|新建|修改|编辑|追加|删除|移动|复制|导出|write|save|create|edit|append|delete|move|copy)"
+    r"[^，。；,.!?\n]*",
+    re.I,
+)
+
+
+_WRITE_QUESTION_RE = re.compile(
+    r"(?:是否|需不需要|需要(?:审批|授权|确认|批准)吗|要不要|能不能|会不会|可以.*吗)"
+    r"|(?:吗|呢|么)[？?/\s]*$"
+    r"|[？?]\s*$",
+    re.I,
+)
+_EXPLICIT_FILE_TARGET_RE = re.compile(
+    r"[\w./-]+\.(?:md|txt|json|csv|py|js|ts|jsx|tsx|html|css|ya?ml|toml|xml|log)\b",
+    re.I,
+)
+
+
 def is_file_write_request(instruction: str) -> bool:
     """判断指令是否明确要求在工作区创建、修改、移动或删除文件/目录。"""
+    cleaned = _NEGATED_WRITE_RE.sub("", instruction).strip()
+    if _WRITE_QUESTION_RE.search(cleaned) and not _EXPLICIT_FILE_TARGET_RE.search(cleaned):
+        return False
     if re.search(
         r"(?:写入|保存|生成|创建|新建|修改|编辑|追加|删除|移动|复制|导出)\s*(?:到|为)?\s*(?:文件|目录|文件夹|报告|JSON|CSV|Markdown)"
         r"|(?:write|save|create|edit|append|delete|move|copy)\s+(?:to\s+)?(?:a\s+|the\s+)?(?:file|directory|folder|report)\b",
-        instruction, re.I,
+        cleaned, re.I,
     ):
         return True
     return bool(
-        re.search(r"[\w./-]+\.(?:md|txt|json|csv|py|js|ts|jsx|tsx|html|css|ya?ml|toml|xml|log)\b", instruction, re.I)
-        and re.search(r"写入|保存|生成|创建|新建|修改|编辑|追加|删除|移动|复制|导出|\b(?:write|save|create|edit|append|delete|move|copy)\b", instruction, re.I)
+        _EXPLICIT_FILE_TARGET_RE.search(cleaned)
+        and re.search(r"写入|保存|生成|创建|新建|修改|编辑|追加|删除|移动|复制|导出|\b(?:write|save|create|edit|append|delete|move|copy)\b", cleaned, re.I)
     )
 
 

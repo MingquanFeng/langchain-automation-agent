@@ -38,7 +38,7 @@ from .routes_tasks import (
     delete_task,
     router as tasks_router,
 )
-from .runner import get_agent
+from .runner import get_agent, reload_agent
 from .runs import RunManager
 from .scheduler import start_scheduler, stop_scheduler
 from .storage import get_runtime_store
@@ -259,6 +259,23 @@ def update_workspace_rules(payload: WorkspaceRulesRequest) -> dict:
 async def check_active_model() -> dict[str, str]:
     """对当前运行中的模型做一次连接和工具调用探测；错误不含原始供应商响应。"""
     return await asyncio.to_thread(MODEL.probe)
+
+
+@app.post("/model/reload")
+async def reload_active_model() -> dict[str, str]:
+    """热重载模型配置并重建空闲中的 Agent 单例；有活跃任务时拒绝切换。"""
+    run_manager = getattr(app.state, "run_manager", None)
+    if run_manager is not None and run_manager.active():
+        raise HTTPException(
+            status_code=409,
+            detail="当前有任务正在运行，请等待完成或取消后再热切换模型配置。",
+        )
+    await asyncio.to_thread(reload_agent)
+    return {
+        "status": "ok",
+        "provider": MODEL.provider,
+        "model": MODEL.model,
+    }
 
 
 app.include_router(tasks_router)

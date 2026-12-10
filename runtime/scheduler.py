@@ -23,7 +23,18 @@ from __future__ import annotations
 
 # logging：标准库的日志模块。
 from collections import deque
+from contextlib import contextmanager
 import logging
+import os
+from pathlib import Path
+import threading
+from typing import Iterator, Literal
+import uuid
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
 
 from apscheduler.events import EVENT_JOB_MISSED
 # BackgroundScheduler：APScheduler 的后台调度器。
@@ -50,15 +61,94 @@ logger = logging.getLogger(__name__)
 # 进程内唯一的调度器实例。
 # None 表示当前没有启动。
 _scheduler: BackgroundScheduler | None = None
+_scheduler_lock_fd: int | None = None
 _MISSED_JOBS: deque[dict[str, str]] = deque(maxlen=50)
 
 
+def _scheduler_lock_dir() -> Path:
+    from agent import config as config_mod
+
+    base = config_mod.APP_HOME if config_mod.APP_HOME is not None else (config_mod.ROOT / "data")
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def _try_flock_nb(fd: int) -> bool:
+    if fcntl is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+    return True
+
+
+def _release_flock(fd: int) -> None:
+    if fcntl is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+
+
+def _acquire_scheduler_lock() -> None:
+    """获取跨进程调度器文件锁，防止多进程重复启动独立调度器。"""
+    global _scheduler_lock_fd
+    if _scheduler_lock_fd is not None:
+        return
+    lock_path = _scheduler_lock_dir() / "scheduler.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    if not _try_flock_nb(fd):
+        os.close(fd)
+        raise RuntimeError(f"调度器跨进程锁已被占用：{lock_path}")
+    os.ftruncate(fd, 0)
+    os.write(fd, str(os.getpid()).encode("ascii"))
+    _scheduler_lock_fd = fd
+
+
+def _release_scheduler_lock() -> None:
+    global _scheduler_lock_fd
+    if _scheduler_lock_fd is None:
+        return
+    fd = _scheduler_lock_fd
+    _scheduler_lock_fd = None
+    _release_flock(fd)
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+@contextmanager
+def _task_execution_lock(task_name: str) -> Iterator[bool]:
+    """为单个定时任务加跨进程非阻塞文件锁，防止多实例并发重放。"""
+    safe_name = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in task_name)[:80] or "job"
+    lock_dir = _scheduler_lock_dir() / "locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / f"job-{safe_name}.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    if not _try_flock_nb(fd):
+        os.close(fd)
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        _release_flock(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def _on_scheduler_event(event) -> None:
-    """记录错过的定时触发，不自动补跑。"""
+    """记录错过的定时触发，不自动补跑；等待人工确认补跑或忽略。"""
     if event.code == EVENT_JOB_MISSED:
         record = {
+            "missed_id": uuid.uuid4().hex[:10],
             "id": str(getattr(event, "job_id", "")),
             "scheduled_run_time": str(getattr(event, "scheduled_run_time", "")),
+            "status": "pending",
         }
         _MISSED_JOBS.append(record)
         logger.warning("定时任务错过触发（已跳过，不自动补跑）：%s @ %s", record["id"], record["scheduled_run_time"])
@@ -67,6 +157,34 @@ def _on_scheduler_event(event) -> None:
 def list_missed_jobs() -> list[dict[str, str]]:
     """返回最近记录的错过定时触发列表（只读）。"""
     return list(_MISSED_JOBS)
+
+
+def confirm_missed_job(
+    missed_id: str,
+    *,
+    action: Literal["replay", "dismiss"] = "replay",
+) -> dict[str, str]:
+    """对错过的定时触发执行人工确认：补跑一次（replay）或忽略（dismiss）。"""
+    target = next((item for item in _MISSED_JOBS if item.get("missed_id") == missed_id), None)
+    if target is None:
+        raise KeyError(f"未找到错过触发记录：{missed_id}")
+    if target.get("status") != "pending":
+        raise ValueError(f"该错过触发已处理（当前状态：{target.get('status')}）。")
+    if action == "dismiss":
+        target["status"] = "dismissed"
+        return dict(target)
+
+    task = next((t for t in all_tasks() if t.name == target["id"] and t.enabled), None)
+    if task is None:
+        raise LookupError(f"任务 {target['id']} 不存在或已停用，无法补跑。")
+    target["status"] = "replayed"
+    threading.Thread(
+        target=_execute,
+        args=(task,),
+        name=f"missed-replay-{task.name}",
+        daemon=True,
+    ).start()
+    return dict(target)
 
 
 # ============================================================
@@ -90,23 +208,27 @@ def _execute(task: ScheduledTask) -> None:
     只有跑完之后的一条最终结果。
     """
     task_label = redact_sensitive_text(task.name)
-    logger.info("定时任务开始：%s", task_label)
-    try:
-        result = run_task(
-            instruction=task.instruction,
-            task_name=task.name,
-            trigger="schedule",
-            allow_write=task.allow_write,
-            # 同一任务共用一个 thread，保留跨天记忆
-            #
-            # 固定用 cron-{任务名}，
-            # 这样「每日待办汇总」每天跑都知道自己昨天推过什么。
-            thread_id=f"cron-{task.name}",
-        )
-        logger.info("定时任务完成：%s -> %s", task_label, redact_sensitive_text(result["output"][:200]))
-    except Exception:
-        # logger.exception 会连同堆栈一起打出来，方便定位。
-        logger.exception("定时任务失败：%s", task_label)
+    with _task_execution_lock(task.name) as acquired:
+        if not acquired:
+            logger.warning("定时任务 %s 正在由其他进程执行，跳过本次触发。", task_label)
+            return
+        logger.info("定时任务开始：%s", task_label)
+        try:
+            result = run_task(
+                instruction=task.instruction,
+                task_name=task.name,
+                trigger="schedule",
+                allow_write=task.allow_write,
+                # 同一任务共用一个 thread，保留跨天记忆
+                #
+                # 固定用 cron-{任务名}，
+                # 这样「每日待办汇总」每天跑都知道自己昨天推过什么。
+                thread_id=f"cron-{task.name}",
+            )
+            logger.info("定时任务完成：%s -> %s", task_label, redact_sensitive_text(result["output"][:200]))
+        except Exception:
+            # logger.exception 会连同堆栈一起打出来，方便定位。
+            logger.exception("定时任务失败：%s", task_label)
 
 
 # ============================================================
@@ -184,10 +306,15 @@ def start_scheduler(tasks: list[ScheduledTask] | None = None) -> BackgroundSched
         )
         logger.info("已注册定时任务：%s (%s)", task.name, task.cron)
 
-    # 首次创建才启动；更新已运行调度器时保留原有 executor 和在途任务。
+    # 首次创建才获取跨进程锁并启动；更新已运行调度器时保留原有 executor 和在途任务。
     if created:
-        scheduler.add_listener(_on_scheduler_event, EVENT_JOB_MISSED)
-        scheduler.start()
+        _acquire_scheduler_lock()
+        try:
+            scheduler.add_listener(_on_scheduler_event, EVENT_JOB_MISSED)
+            scheduler.start()
+        except Exception:
+            _release_scheduler_lock()
+            raise
 
     # 保存实例，供 stop_scheduler() 和 list_jobs() 使用。
     _scheduler = scheduler
@@ -212,7 +339,10 @@ def stop_scheduler() -> None:
     if _scheduler is not None:
         _scheduler.shutdown(wait=False)
         _scheduler = None
+        _release_scheduler_lock()
         logger.info("调度器已停止")
+    else:
+        _release_scheduler_lock()
 
 
 # ============================================================

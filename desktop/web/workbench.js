@@ -10,6 +10,7 @@ const connectionText = $("#connectionText");
 const connectionHost = $("#connectionHost");
 const retryConnectionButton = $("#retryConnectionButton");
 const sendButton = $("#sendButton");
+const executionModeSelect = $("#executionModeSelect");
 const workingDirectoryButton = $("#workingDirectoryButton");
 const workingDirectoryName = $("#workingDirectoryName");
 const workingDirectoryAnnouncement = $("#workingDirectoryAnnouncement");
@@ -1907,6 +1908,7 @@ function startRepair(source) {
   void connect().then((ws) => {
     ws.send(JSON.stringify({
       type: "run.start", instruction, task_name: "修复失败检查", thread_id: threadId,
+      execution_mode: executionModeSelect?.value || "standard",
       workspace: currentWorkingDirectory || undefined,
       repair_source_run_id: source.runId, repair_source_call_id: source.callId,
     }));
@@ -2208,6 +2210,7 @@ form.addEventListener("submit", async (submitEvent) => {
       task_name: instruction.slice(0, 30),
       thread_id: threadId || undefined,
       workspace: currentWorkingDirectory || undefined,
+      execution_mode: executionModeSelect?.value || "standard",
     }));
   } catch (error) {
     setBusy(false);

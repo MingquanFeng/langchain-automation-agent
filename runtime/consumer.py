@@ -73,7 +73,14 @@ from runtime.redaction import redact_sensitive_text
 from runtime.report_verification import create_output_verifier
 
 # AgentContext：运行时上下文。
-from agent.context import AgentContext, TaskCancelledError, TaskPausedError, check_cancelled, check_paused
+from agent.context import (
+    AgentContext,
+    TaskCancelledError,
+    TaskPausedError,
+    check_cancelled,
+    check_paused,
+    run_context_scope,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -190,14 +197,28 @@ class StreamConsumer:
         started = time.perf_counter()
         ctx.cancel_event = self.cancel_event
         ctx.pause_event = self.pause_event
-        # 每步的完整状态，留最后一份。
+        try:
+            with run_context_scope(ctx):
+                self._run_in_scope(
+                    instruction,
+                    ctx,
+                    thread_id,
+                    resume=resume,
+                    started=started,
+                )
+        finally:
+            ctx.close()
+
+    def _run_in_scope(
+        self,
+        instruction: str,
+        ctx: AgentContext,
+        thread_id: str,
+        *,
+        resume: bool,
+        started: float,
+    ) -> None:
         final_state: dict = {}
-        # 累积模型说出来的正文。
-        #
-        # 为什么不用 state 里最后一条 AIMessage 的 content：
-        # 那是**原始**内容，推理模型（MiniMax 等）会把 <think> 思考块混在里面 ——
-        # 又脏又长，模型只输出了思考时甚至是空的。
-        # 逐块流式输出正文；若本轮已出现 tool_call_chunks，则抑制工具调用附带的叙述文本。
         text_parts: list[str] = []
         turn_text_start = 0
         saw_tool_call_chunk = False
@@ -268,6 +289,16 @@ class StreamConsumer:
 
         except Exception as exc:
             if isinstance(exc, TaskCancelledError) or self.cancel_event.is_set():
+                if ctx.abort_reason:
+                    self._persist_cancelled_approval_result(ctx, thread_id, message=ctx.abort_reason)
+                    if ctx.repair_session is not None:
+                        ctx.repair_session.close("error", ctx.abort_reason)
+                    self._emit_terminal(RunError(
+                        run_id=self.run_id,
+                        message=ctx.abort_reason,
+                        recoverable=False,
+                    ))
+                    return
                 self._persist_cancelled_approval_result(ctx, thread_id)
                 disconnected = self.disconnect_event.is_set()
                 if ctx.repair_session is not None:

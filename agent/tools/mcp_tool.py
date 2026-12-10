@@ -12,11 +12,37 @@ from typing import Any
 
 from langchain_core.tools import tool
 
+from ..context import TaskCancelledError, check_cancelled, get_current_context
 from ..mcp import (
     get_mcp_prompt as _get_mcp_prompt,
     invoke_mcp_tool,
     read_mcp_resource as _read_mcp_resource,
 )
+
+
+def _run_cancellable_coro(coro):
+    """在独立事件循环执行异步 MCP 调用，并支持运行取消时立即中断。"""
+    ctx = get_current_context()
+    check_cancelled(ctx)
+    loop = asyncio.new_event_loop()
+    task = loop.create_task(coro)
+    unregister = (
+        ctx.register_abort(
+            lambda: loop.call_soon_threadsafe(task.cancel) if not loop.is_closed() else None,
+        )
+        if ctx is not None
+        else (lambda: None)
+    )
+    try:
+        return loop.run_until_complete(task)
+    except asyncio.CancelledError as exc:
+        raise TaskCancelledError("任务已请求取消") from exc
+    finally:
+        unregister()
+        try:
+            loop.close()
+        except Exception:
+            pass
 
 
 @tool
@@ -29,13 +55,13 @@ def call_mcp_tool(server_name: str, tool_name: str, arguments_json: str = "{}") 
         return "arguments_json 必须是合法的 JSON 对象字符串。"
     if not isinstance(parsed, dict):
         return "arguments_json 必须是 JSON 对象（例如 {}）。"
-    return asyncio.run(invoke_mcp_tool(server_name, tool_name, parsed))
+    return _run_cancellable_coro(invoke_mcp_tool(server_name, tool_name, parsed))
 
 
 @tool
 def read_mcp_resource(server_name: str, uri: str) -> str:
     """读取已启用的外部 MCP Server 资源；server_name 为服务名，uri 为资源 URI。每次调用均需用户逐次审批。"""
-    return asyncio.run(_read_mcp_resource(server_name, uri))
+    return _run_cancellable_coro(_read_mcp_resource(server_name, uri))
 
 
 @tool
@@ -49,7 +75,7 @@ def get_mcp_prompt(server_name: str, prompt_name: str, arguments_json: str = "{}
     if not isinstance(parsed, dict):
         return "arguments_json 必须是 JSON 对象（例如 {}）。"
     str_args = {str(k): str(v) for k, v in parsed.items()}
-    return asyncio.run(_get_mcp_prompt(server_name, prompt_name, str_args))
+    return _run_cancellable_coro(_get_mcp_prompt(server_name, prompt_name, str_args))
 
 
 MCP_TOOLS = [call_mcp_tool, read_mcp_resource, get_mcp_prompt]

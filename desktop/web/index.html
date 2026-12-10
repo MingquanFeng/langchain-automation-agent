@@ -49,67 +49,80 @@
     .workspace { position: relative; min-height: 0; }
     #workbench { display: block; width: 100%; height: 100%; border: 0; background: #f4f6f8; }
     #workbench[hidden] { display: none; }
-    /* 星环只在原始图片外部运动，Logo 内的图案始终保持原样。 */
+    /* 灵动胶囊（极光透镜收束）：保留原版阿序 Logo，就绪时向心收束切入工作台。 */
     .launch-scene {
       position: absolute; z-index: 1; inset: 0; display: grid; place-items: center; overflow: hidden;
-      background: radial-gradient(circle at 50% 43%, #1c2850 0, #101a33 43%, #090f20 100%);
-      color: #f3f6ff; opacity: 1; transition: opacity 300ms ease;
+      padding: 16px; background: #090d1a; color: #f8fafc;
+      clip-path: circle(140% at 50% 50%);
+      transition: clip-path 520ms cubic-bezier(0.65, 0, 0.35, 1), opacity 260ms ease 240ms;
     }
-    .launch-scene::before {
-      content: ""; position: absolute; width: min(570px, 80vw); aspect-ratio: 1; border-radius: 50%;
-      background: radial-gradient(circle, #666cdb28 0, #5263c412 38%, transparent 69%);
-      opacity: 0; animation: halo-enter 500ms ease-out forwards;
+    .launch-scene[data-state="ready"] {
+      clip-path: circle(0% at 50% 50%); opacity: 0; pointer-events: none;
     }
-    .launch-scene[data-state="ready"] { opacity: 0; pointer-events: none; transition: opacity 250ms ease 100ms; }
-    .launch-scene[data-state="ready"] .launch-orbit { animation: orbit-release 300ms ease-out forwards; }
-    .launch-scene[data-state="ready"] .launch-logo { filter: drop-shadow(0 0 19px #a8b8ff8c); }
-    .workspace:not([data-mode="loading"]) .launch-scene { display: none; }
-    .launch-content { position: relative; width: min(100%, 520px); padding: 28px 20px; text-align: center; }
-    .launch-brand { margin: 0 0 31px; color: #c3cef0; font: 600 12px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .28em; }
-    .launch-art { position: relative; display: grid; place-items: center; width: 220px; height: 220px; margin: 0 auto 26px; }
-    .launch-orbit {
-      position: absolute; inset: 8px; border: 1px solid #a8b8ff42; border-radius: 50%;
-      box-shadow: 0 0 28px #7589ed16, inset 0 0 23px #7589ed12;
-      animation: orbit-breathe 6s ease-in-out infinite; transition: transform 300ms ease, opacity 300ms ease;
+    .launch-aurora {
+      position: absolute; border-radius: 50%; filter: blur(22px); pointer-events: none;
     }
-    .launch-orbit::after {
-      content: ""; position: absolute; inset: -5px; border-radius: 50%;
-      border: 1px solid transparent; border-top-color: #9db7ff69; border-right-color: #998aff38;
-      animation: orbit-turn 14s linear infinite;
+    .launch-aurora-1 {
+      width: min(460px, 72vw); height: min(320px, 52vh); top: -8%; left: -4%;
+      background: radial-gradient(circle, rgba(192, 114, 252, 0.34) 0%, transparent 70%);
+      animation: aurora-drift 6s ease-in-out infinite alternate;
     }
+    .launch-aurora-2 {
+      width: min(480px, 76vw); height: min(340px, 56vh); bottom: -10%; right: -6%;
+      background: radial-gradient(circle, rgba(24, 134, 248, 0.36) 0%, transparent 70%);
+      animation: aurora-drift 6s ease-in-out 1.4s infinite alternate-reverse;
+    }
+    .launch-capsule {
+      position: relative; z-index: 2; display: flex; align-items: center; gap: 15px;
+      min-width: 290px; max-width: min(440px, calc(100vw - 32px));
+      padding: 13px 18px 13px 13px; border-radius: 26px;
+      background: linear-gradient(135deg, rgba(28, 37, 68, 0.94), rgba(16, 22, 43, 0.96));
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      box-shadow: 0 24px 56px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+      animation: capsule-enter 380ms cubic-bezier(0.22, 1, 0.36, 1);
+      transition: transform 340ms cubic-bezier(0.2, 1.2, 0.3, 1);
+    }
+    .launch-scene[data-state="ready"] .launch-capsule { transform: scale(0.86); }
     .launch-logo {
-      position: relative; width: 148px; height: 148px; display: block; object-fit: contain;
-      opacity: 0; animation: logo-enter 500ms ease-out forwards, logo-float 3s ease-in-out 500ms infinite;
-      transition: filter 300ms ease;
+      display: block; flex: 0 0 auto; width: 58px; height: 58px;
+      border-radius: 14px; object-fit: cover;
+      box-shadow: 0 6px 18px rgba(18, 28, 72, 0.45);
     }
-    .launch-title { margin: 0 0 11px; font-size: clamp(26px, 4vw, 28px); font-weight: 550; letter-spacing: -.025em; }
-    .launch-status { margin: 0; min-height: 20px; color: #aab8d3; font-size: 13px; line-height: 1.6; }
-    .launch-track { position: relative; width: 210px; height: 2px; margin: 27px auto 0; overflow: hidden; border-radius: 3px; background: #aab8d32a; }
-    .launch-track::before, .launch-track::after { content: ""; position: absolute; left: 0; top: 0; height: 100%; background: linear-gradient(90deg, #777ee9, #a5c7ff); }
-    .launch-track::before { width: 35%; animation: track-run 1.8s ease-in-out infinite; }
-    .launch-track::after { width: 100%; opacity: 0; transform: scaleX(.15); transform-origin: left; transition: transform 230ms ease-out, opacity 120ms ease; }
-    .launch-scene[data-state="ready"] .launch-track::before { opacity: 0; }
-    .launch-scene[data-state="ready"] .launch-track::after { opacity: 1; transform: scaleX(1); }
-    @keyframes halo-enter { to { opacity: 1; } }
-    @keyframes logo-enter { from { opacity: 0; transform: scale(.85); } to { opacity: 1; transform: scale(1); } }
-    @keyframes logo-float { 50% { transform: translateY(-4px); } }
-    @keyframes orbit-breathe { 50% { opacity: .58; transform: scale(1.025); } }
-    @keyframes orbit-turn { to { transform: rotate(360deg); } }
-    @keyframes orbit-release { to { opacity: 0; transform: scale(1.14); } }
-    @keyframes track-run { from { transform: translateX(-100%); } to { transform: translateX(290%); } }
+    .launch-meta { min-width: 0; flex: 1; text-align: left; }
+    .launch-heading { display: flex; align-items: center; gap: 8px; }
+    .launch-title { margin: 0; font-size: 15px; font-weight: 620; letter-spacing: -.015em; color: #f8fafc; }
+    .launch-step-pill {
+      padding: 2px 8px; border-radius: 999px;
+      background: rgba(99, 102, 241, 0.28); color: #c7d2fe;
+      font: 600 11px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums;
+    }
+    .launch-scene[data-state="ready"] .launch-step-pill {
+      background: rgba(52, 211, 153, 0.24); color: #6ee7b7;
+    }
+    .launch-status {
+      margin: 4px 0 0; min-height: 18px; color: #cbd5e1; font-size: 12px; line-height: 1.5;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px;
+    }
+    .launch-ring { flex: 0 0 auto; transform: rotate(-90deg); }
+    .launch-ring-arc { transition: stroke-dashoffset 420ms ease, stroke 280ms ease; }
+    @keyframes aurora-drift {
+      from { transform: translate(0, 0) scale(1); }
+      to { transform: translate(36px, 18px) scale(1.12); }
+    }
+    @keyframes capsule-enter {
+      from { transform: translateY(10px) scale(0.96); }
+      to { transform: translateY(0) scale(1); }
+    }
+    .workspace:not([data-mode="loading"]) .launch-scene { display: none; }
     .workspace[data-mode="loading"] .setup-card { display: none; }
     @media (prefers-reduced-motion: reduce) {
-      .launch-scene, .launch-orbit, .launch-logo { transition: none; }
-      .launch-scene::before, .launch-orbit, .launch-orbit::after, .launch-logo, .launch-track::before { animation: none; }
-      .launch-scene::before, .launch-logo { opacity: 1; }
-      .launch-scene[data-state="ready"] .launch-orbit { animation: none; }
-      .launch-track::after { transition: none; }
+      .launch-scene, .launch-capsule, .launch-ring-arc { transition: none; }
+      .launch-aurora-1, .launch-aurora-2, .launch-capsule { animation: none; }
     }
-    @media (max-height: 480px) {
-      .launch-brand { margin-bottom: 8px; }
-      .launch-art { width: 176px; height: 176px; margin-bottom: 8px; }
-      .launch-logo { width: 128px; height: 128px; }
-      .launch-track { margin-top: 14px; }
+    @media (max-width: 420px) {
+      .launch-capsule { gap: 12px; padding: 11px 14px 11px 11px; border-radius: 22px; }
+      .launch-logo { width: 48px; height: 48px; border-radius: 12px; }
+      .launch-status { max-width: 170px; }
     }
     .setup-card {
       position: absolute; z-index: 1; top: 50%; left: 50%; width: min(470px, calc(100vw - 32px));
@@ -198,15 +211,21 @@
   <main class="workspace" id="workspace" data-mode="loading">
     <iframe id="workbench" title="Agent 聊天工作台" hidden></iframe>
     <section class="launch-scene" id="launchScene" aria-labelledby="launchTitle">
-      <div class="launch-content">
-        <p class="launch-brand">AXU · 阿序</p>
-        <div class="launch-art" aria-hidden="true">
-          <span class="launch-orbit"></span>
-          <img class="launch-logo" src="./assets/automation-agent-logo-source.png" alt="" width="148" height="148">
+      <div class="launch-aurora launch-aurora-1" aria-hidden="true"></div>
+      <div class="launch-aurora launch-aurora-2" aria-hidden="true"></div>
+      <div class="launch-capsule">
+        <img class="launch-logo" src="./assets/automation-agent-logo-source.png" alt="" width="58" height="58">
+        <div class="launch-meta">
+          <div class="launch-heading">
+            <h1 class="launch-title" id="launchTitle">阿序 · Axu</h1>
+            <span class="launch-step-pill" id="launchStepPill">1/2</span>
+          </div>
+          <p class="launch-status" id="launchStatus" role="status" aria-live="polite">正在启动本机服务…</p>
         </div>
-        <h1 class="launch-title" id="launchTitle">阿序，正在赶来</h1>
-        <p class="launch-status" id="launchStatus" role="status" aria-live="polite">正在启动本机服务…</p>
-        <div class="launch-track" aria-hidden="true"></div>
+        <svg class="launch-ring" width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+          <circle cx="16" cy="16" r="12" stroke="rgba(255,255,255,0.14)" stroke-width="3" fill="none" />
+          <circle class="launch-ring-arc" id="launchRingArc" cx="16" cy="16" r="12" stroke="#818cf8" stroke-width="3" fill="none" stroke-linecap="round" stroke-dasharray="75.4" stroke-dashoffset="50" />
+        </svg>
       </div>
     </section>
     <section class="setup-card" id="setupCard" data-open="true" aria-labelledby="setupTitle">
@@ -289,6 +308,8 @@
     const status = $("#setupStatus");
     const launchScene = $("#launchScene");
     const launchStatus = $("#launchStatus");
+    const launchStepPill = $("#launchStepPill");
+    const launchRingArc = $("#launchRingArc");
     const connection = $("#connection");
     const connectionText = $("#connectionText");
     const serviceLabel = $("#serviceLabel");
@@ -331,6 +352,7 @@
     let attemptId = 0;
     let frameTimer = null;
     let runtimePollTimer = null;
+    let launchFinishTimer = null;
     let pageActive = true;
     let modelProbeController = null;
 
@@ -346,22 +368,56 @@
       retryWorkbenchButton.hidden = !frameLoaded || state === "connected" || state === "connecting";
     }
 
+    function updateLaunchProgress(stage) {
+      const stages = {
+        1: { pill: "1/2", offset: "44", color: "#818cf8" },
+        2: { pill: "2/2", offset: "12", color: "#60a5fa" },
+        ready: { pill: "OK", offset: "0", color: "#34d399" },
+      };
+      const cfg = stages[stage] || stages[1];
+      launchStepPill.textContent = cfg.pill;
+      launchRingArc.style.strokeDashoffset = cfg.offset;
+      launchRingArc.style.stroke = cfg.color;
+    }
+
     function setStatus(state, text) {
       status.dataset.state = state;
       status.textContent = text;
       launchStatus.textContent = text;
+      if (state === "connected") {
+        updateLaunchProgress("ready");
+      } else if (text.includes("载入桌面内置工作台") || text.includes("建立 Agent 连接") || text.includes("连接工作台")) {
+        updateLaunchProgress(2);
+      } else {
+        updateLaunchProgress(1);
+      }
     }
 
     function finishLaunch() {
       if (workspace.dataset.mode !== "loading" || launchScene.dataset.state === "ready") return;
+      clearTimeout(launchFinishTimer);
       setStatus("connected", "准备就绪");
-      launchScene.dataset.state = "ready";
-      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) workspace.dataset.mode = "app";
+      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        launchScene.dataset.state = "ready";
+        workspace.dataset.mode = "app";
+        return;
+      }
+      // 先让 2/2 → OK 绿环点亮 140ms，再触发极光透镜收束，避免步骤一闪而过
+      launchFinishTimer = setTimeout(() => {
+        if (workspace.dataset.mode !== "loading") return;
+        launchScene.dataset.state = "ready";
+        launchFinishTimer = setTimeout(() => {
+          if (launchScene.dataset.state === "ready" && workspace.dataset.mode === "loading") {
+            workspace.dataset.mode = "app";
+          }
+        }, 620);
+      }, 140);
     }
 
     function onLaunchTransitionEnd(event) {
-      if (event.target === launchScene && event.propertyName === "opacity" &&
+      if (event.target === launchScene && (event.propertyName === "clip-path" || event.propertyName === "opacity") &&
           launchScene.dataset.state === "ready" && workspace.dataset.mode === "loading") {
+        clearTimeout(launchFinishTimer);
         workspace.dataset.mode = "app";
       }
     }
@@ -369,7 +425,9 @@
 
     function failLaunch() {
       if (workspace.dataset.mode !== "loading") return;
+      clearTimeout(launchFinishTimer);
       launchScene.dataset.state = "";
+      updateLaunchProgress(1);
       workspace.dataset.mode = "setup";
       showSettings(true);
     }
@@ -594,6 +652,7 @@
       pageActive = false;
       clearTimeout(frameTimer);
       clearTimeout(runtimePollTimer);
+      clearTimeout(launchFinishTimer);
       window.removeEventListener("message", onWorkbenchMessage);
       launchScene.removeEventListener("transitionend", onLaunchTransitionEnd);
     }, { once: true });
@@ -644,7 +703,25 @@
           baseUrl: modelBaseUrl.value, apiKey,
         });
         modelApiKey.value = "";
-        setModelStatus("saved", "已保存。重启桌面应用后，新配置生效；测试按钮检查当前运行配置。");
+        if (managedRuntime?.origin && managedRuntime?.token) {
+          try {
+            const reloadResp = await fetch(`${managedRuntime.origin}/model/reload`, {
+              method: "POST", cache: "no-store",
+              headers: { Authorization: `Bearer ${managedRuntime.token}` },
+            });
+            if (reloadResp.ok) {
+              setModelStatus("saved", "已保存并热切换生效，可直接点击测试按钮验证。");
+            } else if (reloadResp.status === 409) {
+              setModelStatus("saved", "已保存；当前有任务正在运行，将在空闲或重启后生效。");
+            } else {
+              setModelStatus("saved", "已保存。重启桌面应用后，新配置生效；测试按钮检查当前运行配置。");
+            }
+          } catch {
+            setModelStatus("saved", "已保存。重启桌面应用后，新配置生效；测试按钮检查当前运行配置。");
+          }
+        } else {
+          setModelStatus("saved", "已保存。重启桌面应用后，新配置生效；测试按钮检查当前运行配置。");
+        }
       } catch (error) {
         setModelStatus("error", `保存失败：${error.message || error}`);
       } finally {

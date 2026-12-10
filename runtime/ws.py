@@ -45,6 +45,7 @@ class StartCommand(WSCommand):
     thread_id: Annotated[str, StringConstraints(min_length=1, max_length=256)] | None = None
     workspace: Annotated[str, StringConstraints(min_length=1, max_length=4096)] | None = None
     allow_write: bool = False
+    execution_mode: Literal["standard", "readonly", "strict", "allow_all"] = "standard"
     repair_source_run_id: Annotated[str, StringConstraints(min_length=1, max_length=256)] | None = None
     repair_source_call_id: Annotated[str, StringConstraints(min_length=1, max_length=256)] | None = None
 
@@ -260,6 +261,7 @@ async def _launch_ws_run(
     thread_id: str | None,
     workspace: str | None,
     allow_write: bool,
+    execution_mode: Literal["standard", "readonly", "strict", "allow_all"] = "standard",
     repair_session: RepairSession | None = None,
     resume_source_run_id: str | None = None,
     resume: bool = False,
@@ -271,6 +273,7 @@ async def _launch_ws_run(
         task_name=task_name,
         trigger="api",
         allow_write=allow_write,
+        execution_mode=execution_mode,
         workspace=workspace,
         notify_channel=RUNTIME.notify_channel,
         repair_session=repair_session,
@@ -409,6 +412,7 @@ async def _handle_run_start(
         thread_id=command.thread_id,
         workspace=workspace,
         allow_write=command.allow_write,
+        execution_mode=command.execution_mode,
         repair_session=repair_session,
     )
 

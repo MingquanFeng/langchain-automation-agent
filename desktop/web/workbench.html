@@ -123,6 +123,12 @@
             <span class="working-directory-status" id="workingDirectoryAnnouncement" aria-live="polite"></span>
             <textarea id="messageInput" required rows="2" placeholder="输入你的任务…"></textarea>
             <div class="composer-controls">
+              <select class="working-directory-button" id="executionModeSelect" aria-label="执行模式" title="选择执行模式">
+                <option value="standard" selected>标准模式</option>
+                <option value="readonly">只读模式</option>
+                <option value="strict">严格审批</option>
+                <option value="allow_all">完全允许</option>
+              </select>
               <button class="pause-inline hidden" id="pauseButton" type="button">暂停</button>
               <button class="cancel-inline hidden" id="cancelButton" type="button">取消</button>
               <button class="send-button" id="sendButton" type="submit" aria-label="发送任务"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 3-7.5 18-3.8-7.7L2 9.5 21 3Z"/><path d="M9.7 13.3 21 3"/></svg></button>

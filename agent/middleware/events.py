@@ -229,7 +229,11 @@ class EventBridgeMiddleware(AgentMiddleware):
             self._record_plan_receipt(ctx, name, ok=False, message=str(blocked.content))
             return blocked
 
-        decision = decide_tool_permission(name, allow_write=bool(getattr(ctx, "allow_write", False)))
+        decision = decide_tool_permission(
+            name,
+            allow_write=bool(getattr(ctx, "allow_write", False)),
+            execution_mode=getattr(ctx, "execution_mode", "standard"),
+        )
         session, repair_blocked = self._check_repair_policy(ctx, name, args, call_id)
         if repair_blocked is not None:
             self._record_plan_receipt(ctx, name, ok=False, message=str(repair_blocked.content))
@@ -416,7 +420,10 @@ class EventBridgeMiddleware(AgentMiddleware):
             if ctx is not None:
                 ctx.pending_approval_tool_call = None
             if decision == "deny":
-                message = f"工具 {name or '<未知>'} 没有风险登记，按默认拒绝策略未执行。"
+                if getattr(ctx, "execution_mode", "standard") == "readonly":
+                    message = f"当前处于只读执行模式，工具 {name or '<未知>'} 已被禁止执行。"
+                else:
+                    message = f"工具 {name or '<未知>'} 没有风险登记，按默认拒绝策略未执行。"
             elif callable(approval_handler):
                 message = "用户未批准本次工具调用，工具未执行。"
             else:

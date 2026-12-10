@@ -47,6 +47,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 # AgentContext：运行时上下文。
+from agent.config import RUNTIME
 from agent.context import AgentContext
 
 # StreamConsumer：真正地执行体（阶段 3）。
@@ -217,11 +218,15 @@ class RunManager:
             outcomes=ctx.approval_results,
             modified_args_out=ctx.approval_modified_args,
             on_outcome=on_approval,
-            is_session_allowed=lambda name: self.is_session_tool_allowed(
-                owner, resolved_thread_id, workspace_key, name,
+            is_session_allowed=lambda name: (
+                False
+                if getattr(ctx, "execution_mode", "standard") == "strict"
+                else self.is_session_tool_allowed(owner, resolved_thread_id, workspace_key, name)
             ),
-            on_session_grant=lambda name: self.grant_session_tool(
-                owner, resolved_thread_id, workspace_key, name,
+            on_session_grant=lambda name: (
+                None
+                if getattr(ctx, "execution_mode", "standard") == "strict"
+                else self.grant_session_tool(owner, resolved_thread_id, workspace_key, name)
             ),
         )
         handle.approval_broker = broker
@@ -236,6 +241,23 @@ class RunManager:
         ctx.pause_event = handle.pause_event
         ctx.run_id = run_id
 
+        timeout_sec = (
+            ctx.max_run_duration_seconds
+            if ctx.max_run_duration_seconds is not None
+            else RUNTIME.max_run_duration_seconds
+        )
+        deadline_timer: threading.Timer | None = None
+        if timeout_sec and timeout_sec > 0:
+            def _on_deadline() -> None:
+                ctx.abort_reason = f"任务执行超过总时限（{timeout_sec} 秒），已强制中止。"
+                ctx.abort_active()
+                if handle.approval_broker is not None:
+                    handle.approval_broker.cancel_pending()
+
+            deadline_timer = threading.Timer(float(timeout_sec), _on_deadline)
+            deadline_timer.daemon = True
+            deadline_timer.start()
+
         # executor 执行同步消费器；仅工作线程的 finally 能释放会话。
         # 消费器结束时自己会发结束事件（run.end / run.cancelled / run.error），
         # 这里的任务只是等它跑完。
@@ -243,6 +265,8 @@ class RunManager:
             try:
                 consumer.run(instruction, ctx, resolved_thread_id, resume=resume)
             finally:
+                if deadline_timer is not None:
+                    deadline_timer.cancel()
                 handle.worker_finished.set()
                 self.finish(run_id)
 
@@ -313,6 +337,8 @@ class RunManager:
         if disconnect:
             handle.disconnect_event.set()
         handle.cancel_event.set()
+        if handle.ctx is not None:
+            handle.ctx.abort_active()
         if disconnect and handle.consumer is not None:
             handle.consumer.close()
         if handle.approval_broker is not None:

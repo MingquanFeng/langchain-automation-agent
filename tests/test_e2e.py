@@ -201,6 +201,10 @@ def test_tool_is_callable(tool, tmp_path, monkeypatch):
         })
     elif tool.name == "ocr_document":
         result = tool.invoke({"path": "missing.png"})
+    elif tool.name == "web_search":
+        result = tool.invoke({"query": ""})
+    elif tool.name == "fetch_web_page":
+        result = tool.invoke({"url": "http://127.0.0.1/blocked"})
     elif tool.name in {"edit_file", "edit_files", "restore_file_backup"}:
         if tool.name == "edit_files":
             args["edits"] = [{"path": "probe.txt", "old_text": "hello", "new_text": "world"}]

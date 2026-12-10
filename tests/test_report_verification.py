@@ -214,3 +214,13 @@ def test_general_write_verifier_checks_json_and_directory_and_delete(tmp_path):
     bad = verifier.verify()
     assert bad is not None
     assert bad.status == "failed"
+
+
+def test_is_file_write_request_ignores_negated_write_clauses() -> None:
+    from runtime.report_verification import is_file_write_request
+
+    assert is_file_write_request("读取 verify_20261210/note_a.md 和 note_b.md，用一句话总结，不要创建新文件。") is False
+    assert is_file_write_request("Summarize note_a.md without creating a new file.") is False
+    assert is_file_write_request("你现在写入文件需要审批吗/") is False
+    assert is_file_write_request("写入文件需要授权吗？") is False
+    assert is_file_write_request("读取 note_a.md 并生成报告 summary.md，不要修改原文件。") is True

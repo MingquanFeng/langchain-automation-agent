@@ -356,6 +356,11 @@ def _run_process(
         reader.start()
         deadline = time.monotonic() + timeout_seconds
         status = "succeeded"
+        unregister_abort = (
+            context.register_abort(lambda: _terminate_process_group(process))
+            if context is not None
+            else (lambda: None)
+        )
         try:
             while process.poll() is None:
                 check_cancelled(context)
@@ -364,11 +369,13 @@ def _run_process(
                     _terminate_process_group(process)
                     break
                 time.sleep(0.05)
+            check_cancelled(context)
         except TaskCancelledError:
             status = "cancelled"
             _terminate_process_group(process)
             raise
         finally:
+            unregister_abort()
             if process.poll() is None:
                 _terminate_process_group(process)
             reader.join(timeout=2)

@@ -438,10 +438,27 @@ fn reveal_workspace_file(path: String, state: State<'_, Arc<RuntimeState>>) -> R
             .map_err(|error| format!("无法在 Finder 中打开：{error}"))?;
         return Ok(());
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{}", target.display()))
+            .spawn()
+            .map_err(|error| format!("无法在资源管理器中定位文件：{error}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let parent = target.parent().unwrap_or(&target);
+        std::process::Command::new("xdg-open")
+            .arg(parent)
+            .spawn()
+            .map_err(|error| format!("无法打开文件所在目录：{error}"))?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = target;
-        Err("当前仅支持在 macOS Finder 中定位文件。".into())
+        Err("当前平台暂不支持文件定位。".into())
     }
 }
 
