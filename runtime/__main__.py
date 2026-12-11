@@ -27,6 +27,7 @@ import argparse
 
 # logging：标准库的日志模块。
 import logging
+import os
 import sys
 
 # uvicorn：ASGI 服务器，用来承载 FastAPI 应用。
@@ -35,6 +36,15 @@ import uvicorn
 # RUNTIME：应用运行配置，提供 host/port 默认值。
 from agent.config import RUNTIME
 from runtime.redaction import install_log_redaction
+
+
+def _apply_schedule_override(config_mod, *, no_schedule: bool, desktop_mode: bool) -> None:
+    """根据命令行与桌面授权状态设置 SCHEDULER_ENABLED 覆盖值。"""
+    desktop_authorized = os.getenv("AUTOMATION_AGENT_DESKTOP_SCHEDULE") == "1"
+    if no_schedule or (desktop_mode and not desktop_authorized):
+        config_mod.set_cli_override("SCHEDULER_ENABLED", "0")
+    elif desktop_mode and desktop_authorized:
+        config_mod.set_cli_override("SCHEDULER_ENABLED", "1")
 
 
 def main(*, desktop_credentials: tuple[str, str] | None = None) -> None:
@@ -127,8 +137,11 @@ def main(*, desktop_credentials: tuple[str, str] | None = None) -> None:
     # 模块还没导入就调不到。
     import agent.config
 
-    if args.no_schedule or desktop_credentials is not None:
-        agent.config.set_cli_override("SCHEDULER_ENABLED", "0")
+    _apply_schedule_override(
+        agent.config,
+        no_schedule=args.no_schedule,
+        desktop_mode=desktop_credentials is not None,
+    )
 
     # importlib：标准库模块，用来重新加载模块。
     #

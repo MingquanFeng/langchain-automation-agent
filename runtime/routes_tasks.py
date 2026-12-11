@@ -8,19 +8,20 @@ from apscheduler.triggers.cron import CronTrigger
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from .scheduler import confirm_missed_job, list_jobs, list_missed_jobs
+from .scheduler import confirm_missed_job, list_jobs, list_missed_jobs, trigger_task
 from .tasks import ScheduledTask, all_tasks
 
 router = APIRouter()
 
 
 class ScheduledTaskRequest(BaseModel):
-    """POST /tasks 的请求体：新增一个定时任务。"""
+    """POST /tasks 与 PUT /tasks/{name} 的请求体。"""
 
     name: str
     cron: str = Field(..., description="cron 表达式，如 '0 9 * * *'")
     instruction: str
     allow_write: bool = False
+    enabled: bool = True
 
 
 @router.get("/tasks")
@@ -92,12 +93,58 @@ def create_task(req: ScheduledTaskRequest, request: Request) -> dict:
         cron=req.cron,
         instruction=req.instruction,
         allow_write=req.allow_write,
+        enabled=req.enabled,
     )
     server_mod.add_task(task)
 
     if server_mod.RUNTIME.scheduler_enabled:
         server_mod.start_scheduler()
-    return {"created": task.name, "cron": task.cron}
+    return {"created": task.name, "cron": task.cron, "enabled": task.enabled}
+
+
+@router.put("/tasks/{name}")
+def update_task(name: str, req: ScheduledTaskRequest, request: Request) -> dict:
+    """修改一个已有定时任务（支持更新 cron、指令、权限、启停或重命名）。"""
+    from runtime import server as server_mod
+
+    if not server_mod.desktop_schedule_authorized(request.app):
+        raise HTTPException(status_code=403, detail="桌面托管服务未启用定时任务管理")
+    if not any(t.name == name for t in all_tasks()):
+        raise HTTPException(status_code=404, detail=f"未找到定时任务：{name}")
+    try:
+        CronTrigger.from_crontab(req.cron, timezone=server_mod.RUNTIME.timezone)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=f"无效的 cron 表达式：{exc}") from exc
+
+    updated = ScheduledTask(
+        name=req.name,
+        cron=req.cron,
+        instruction=req.instruction,
+        allow_write=req.allow_write,
+        enabled=req.enabled,
+    )
+    if req.name != name:
+        server_mod.remove_task(name)
+    server_mod.add_task(updated)
+    if server_mod.RUNTIME.scheduler_enabled:
+        server_mod.start_scheduler()
+    return {"updated": updated.name, "cron": updated.cron, "enabled": updated.enabled}
+
+
+@router.post("/tasks/{name}/run")
+def run_task_now(name: str, request: Request) -> dict[str, str]:
+    """手动立即触发一次指定定时任务。"""
+    from runtime import server as server_mod
+
+    from agent.workspace import current_workspace
+
+    if not server_mod.desktop_schedule_authorized(request.app):
+        raise HTTPException(status_code=403, detail="桌面托管服务未启用定时任务管理")
+    try:
+        workspace = str(current_workspace(server_mod.DATA_DIR))
+        return trigger_task(name, workspace=workspace)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.delete("/tasks/{name}")

@@ -31,7 +31,7 @@ from typing import Any
 from langchain_core.messages import HumanMessage
 
 # RUNTIME：应用运行配置，这里主要取通知渠道。
-from agent.config import MODEL, RUNTIME
+from agent.config import DATA_DIR, MODEL, RUNTIME
 
 # AgentContext：单次调用的运行时上下文结构。
 # Trigger：触发来源的字面量类型（schedule/api/cli/lab）。
@@ -108,6 +108,7 @@ def run_task(
     thread_id: str | None = None,
     *,
     cancel_event: threading.Event | None = None,
+    workspace: str | None = None,
 ) -> dict[str, Any]:
     """执行一次任务。
 
@@ -155,6 +156,7 @@ def run_task(
     # notify_channel 从全局配置取，
     # 保证所有入口的通知走同一个渠道。
     store = get_runtime_store()
+    resolved_workspace = workspace or str(DATA_DIR.resolve())
     ctx = AgentContext(
         task_name=task_name or instruction[:30],
         trigger=trigger,
@@ -162,6 +164,7 @@ def run_task(
         notify_channel=RUNTIME.notify_channel,
         cancel_event=cancel_event,
         runtime_store=store,
+        workspace=resolved_workspace,
     )
 
     # --------------------------------------------------------
@@ -194,6 +197,7 @@ def _execute_task(instruction, ctx, config, run_id, resolved_thread_id) -> dict[
             trigger=ctx.trigger,
             instruction=instruction,
             started_at=started_at,
+            workspace=ctx.workspace,
             model_provider=MODEL.provider,
             model_name=MODEL.model,
         )

@@ -187,11 +187,26 @@ def confirm_missed_job(
     return dict(target)
 
 
+def trigger_task(name: str, *, workspace: str | None = None) -> dict[str, str]:
+    """手动触发一次指定定时任务（在后台线程异步执行，不阻塞接口返回）。"""
+    task = next((t for t in all_tasks() if t.name == name), None)
+    if task is None:
+        raise KeyError(f"未找到定时任务：{name}")
+    threading.Thread(
+        target=_execute,
+        args=(task,),
+        kwargs={"workspace": workspace},
+        name=f"manual-run-{task.name}",
+        daemon=True,
+    ).start()
+    return {"started": task.name, "status": "running"}
+
+
 # ============================================================
 # 1. 定时任务执行入口
 # ============================================================
 
-def _execute(task: ScheduledTask) -> None:
+def _execute(task: ScheduledTask, *, workspace: str | None = None) -> None:
     """定时任务执行入口。异常不能让它把调度器带崩。
 
     为什么这里必须吞掉异常：
@@ -224,6 +239,7 @@ def _execute(task: ScheduledTask) -> None:
                 # 固定用 cron-{任务名}，
                 # 这样「每日待办汇总」每天跑都知道自己昨天推过什么。
                 thread_id=f"cron-{task.name}",
+                workspace=workspace,
             )
             logger.info("定时任务完成：%s -> %s", task_label, redact_sensitive_text(result["output"][:200]))
         except Exception:

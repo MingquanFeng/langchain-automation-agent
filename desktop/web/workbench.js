@@ -95,6 +95,7 @@ const taskNameInput = $("#taskNameInput");
 const taskCronInput = $("#taskCronInput");
 const taskInstructionInput = $("#taskInstructionInput");
 const taskAllowWriteInput = $("#taskAllowWriteInput");
+const taskEnabledInput = $("#taskEnabledInput");
 const cancelTaskFormButton = $("#cancelTaskFormButton");
 const tasksList = $("#tasksList");
 const workspaceUploadInput = $("#workspaceUploadInput");
@@ -2808,13 +2809,26 @@ mcpForm.addEventListener("submit", async (event) => {
 });
 
 let desktopSchedulerEnabled = false;
+let editingTaskName = null;
+
+function openTaskFormForEdit(item) {
+  editingTaskName = item.name;
+  taskNameInput.value = item.name;
+  taskCronInput.value = item.cron;
+  taskInstructionInput.value = item.instruction;
+  taskAllowWriteInput.checked = Boolean(item.allow_write);
+  taskEnabledInput.checked = Boolean(item.enabled);
+  taskForm.hidden = false;
+  taskCronInput.focus();
+}
 
 function renderTasksList(tasks, jobs, missed) {
   tasksList.innerHTML = "";
-  const nextByName = new Map((jobs || []).map((j) => [j.id || j.name, j.next_run_time]));
+  const nextByName = new Map((jobs || []).map((j) => [j.id || j.name, j.next_run ?? j.next_run_time]));
   if (!tasks.length) {
     tasksList.innerHTML = '<div class="memory-empty">暂无定时任务。</div>';
   } else {
+    const disabledTitle = "请先在「服务设置」开启后台保活与定时调度";
     for (const item of tasks) {
       const card = document.createElement("article");
       card.className = "memory-item";
@@ -2839,25 +2853,84 @@ function renderTasksList(tasks, jobs, missed) {
 
       const actions = document.createElement("div");
       actions.className = "memory-item-actions";
-      if (desktopSchedulerEnabled) {
-        const delBtn = document.createElement("button");
-        delBtn.type = "button";
-        delBtn.className = "memory-action danger";
-        delBtn.textContent = "删除";
-        delBtn.addEventListener("click", async () => {
-          tasksStatus.textContent = "删除中…";
-          try {
-            const resp = await serviceFetch(`/tasks/${encodeURIComponent(item.name)}`, { method: "DELETE" });
-            const data = await resp.json();
-            if (!resp.ok) throw new Error(data.detail || "删除任务失败");
-            await loadTasks();
-          } catch (err) {
-            tasksStatus.textContent = err instanceof Error ? err.message : "删除任务失败";
-          }
-        });
-        actions.append(delBtn);
-      }
 
+      const runBtn = document.createElement("button");
+      runBtn.type = "button";
+      runBtn.className = "memory-action";
+      runBtn.textContent = "立即运行";
+      runBtn.disabled = !desktopSchedulerEnabled;
+      if (!desktopSchedulerEnabled) runBtn.title = disabledTitle;
+      runBtn.addEventListener("click", async () => {
+        tasksStatus.textContent = `正在触发「${item.name}」…`;
+        try {
+          const resp = await serviceFetch(`/tasks/${encodeURIComponent(item.name)}/run`, { method: "POST" });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.detail || "触发运行失败");
+          tasksStatus.textContent = `已触发「${item.name}」手动运行，稍后可在左侧会话或历史记录查看。`;
+          setTimeout(() => { void loadSidebarThreads(); }, 1000);
+        } catch (err) {
+          tasksStatus.textContent = err instanceof Error ? err.message : "触发运行失败";
+        }
+      });
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "memory-action";
+      editBtn.textContent = "编辑";
+      editBtn.disabled = !desktopSchedulerEnabled;
+      if (!desktopSchedulerEnabled) editBtn.title = disabledTitle;
+      editBtn.addEventListener("click", () => openTaskFormForEdit(item));
+
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "memory-action";
+      toggleBtn.textContent = item.enabled ? "停用" : "启用";
+      toggleBtn.disabled = !desktopSchedulerEnabled;
+      if (!desktopSchedulerEnabled) toggleBtn.title = disabledTitle;
+      toggleBtn.addEventListener("click", async () => {
+        tasksStatus.textContent = item.enabled ? "停用中…" : "启用中…";
+        try {
+          const resp = await serviceFetch(`/tasks/${encodeURIComponent(item.name)}`, {
+            method: "PUT",
+            body: {
+              name: item.name,
+              cron: item.cron,
+              instruction: item.instruction,
+              allow_write: Boolean(item.allow_write),
+              enabled: !item.enabled,
+            },
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.detail || "更新任务状态失败");
+          await loadTasks();
+        } catch (err) {
+          tasksStatus.textContent = err instanceof Error ? err.message : "更新任务状态失败";
+        }
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "memory-action danger";
+      delBtn.textContent = "删除";
+      delBtn.disabled = !desktopSchedulerEnabled;
+      if (!desktopSchedulerEnabled) delBtn.title = disabledTitle;
+      delBtn.addEventListener("click", async () => {
+        tasksStatus.textContent = "删除中…";
+        try {
+          const resp = await serviceFetch(`/tasks/${encodeURIComponent(item.name)}`, { method: "DELETE" });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.detail || "删除任务失败");
+          if (editingTaskName === item.name) {
+            editingTaskName = null;
+            taskForm.hidden = true;
+          }
+          await loadTasks();
+        } catch (err) {
+          tasksStatus.textContent = err instanceof Error ? err.message : "删除任务失败";
+        }
+      });
+
+      actions.append(runBtn, editBtn, toggleBtn, delBtn);
       card.append(head, body, meta, actions);
       tasksList.append(card);
     }
@@ -2900,32 +2973,44 @@ async function loadTasks() {
 }
 
 sidebarTasksButton.addEventListener("click", () => {
+  editingTaskName = null;
   taskForm.hidden = true;
   tasksDialog.showModal();
   void loadTasks();
 });
 closeTasksDialogButton.addEventListener("click", () => tasksDialog.close());
 newTaskButton.addEventListener("click", () => {
+  editingTaskName = null;
   taskForm.reset();
+  taskEnabledInput.checked = true;
   taskForm.hidden = false;
   taskNameInput.focus();
 });
-cancelTaskFormButton.addEventListener("click", () => { taskForm.hidden = true; });
+cancelTaskFormButton.addEventListener("click", () => {
+  editingTaskName = null;
+  taskForm.hidden = true;
+});
 taskForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   tasksStatus.textContent = "保存中…";
   try {
-    const resp = await serviceFetch("/tasks", {
-      method: "POST",
+    const endpoint = editingTaskName
+      ? `/tasks/${encodeURIComponent(editingTaskName)}`
+      : "/tasks";
+    const method = editingTaskName ? "PUT" : "POST";
+    const resp = await serviceFetch(endpoint, {
+      method,
       body: {
         name: taskNameInput.value.trim(),
         cron: taskCronInput.value.trim(),
         instruction: taskInstructionInput.value.trim(),
         allow_write: taskAllowWriteInput.checked,
+        enabled: taskEnabledInput.checked,
       },
     });
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.detail || "保存任务失败");
+    editingTaskName = null;
     taskForm.hidden = true;
     await loadTasks();
   } catch (err) {

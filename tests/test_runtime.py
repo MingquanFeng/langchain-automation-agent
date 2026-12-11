@@ -417,7 +417,18 @@ def test_desktop_scheduler_requires_explicit_authorization(tmp_path, monkeypatch
                 json={"name": "t1", "cron": "0 9 * * *", "instruction": "hi"},
             )
             assert denied.status_code == 403
+            assert client.put(
+                "/tasks/t1",
+                headers=headers,
+                json={"name": "t1", "cron": "0 10 * * *", "instruction": "hi2"},
+            ).status_code == 403
+            assert client.post("/tasks/t1/run", headers=headers).status_code == 403
 
+        triggered: list[tuple[str, str | None]] = []
+        monkeypatch.setattr(
+            "runtime.scheduler._execute",
+            lambda task, *, workspace=None: triggered.append((task.name, workspace)),
+        )
         monkeypatch.setenv("AUTOMATION_AGENT_DESKTOP_SCHEDULE", "1")
         server_mod.app.state.desktop_access = access
         with TestClient(server_mod.app) as client:
@@ -428,10 +439,53 @@ def test_desktop_scheduler_requires_explicit_authorization(tmp_path, monkeypatch
                 json={"name": "t1", "cron": "0 9 * * *", "instruction": "hi"},
             )
             assert created.status_code == 200
-            removed = client.delete("/tasks/t1", headers=headers)
+
+            updated = client.put(
+                "/tasks/t1",
+                headers=headers,
+                json={"name": "t1_renamed", "cron": "0 10 * * *", "instruction": "hi2", "allow_write": True, "enabled": False},
+            )
+            assert updated.status_code == 200
+            assert updated.json()["updated"] == "t1_renamed"
+            assert updated.json()["enabled"] is False
+            tasks = client.get("/tasks", headers=headers).json()
+            assert len(tasks) == 1 and tasks[0]["name"] == "t1_renamed" and tasks[0]["enabled"] is False
+
+            manual = client.post("/tasks/t1_renamed/run", headers=headers)
+            assert manual.status_code == 200
+            assert manual.json()["started"] == "t1_renamed"
+            assert client.post("/tasks/missing/run", headers=headers).status_code == 404
+            assert client.put(
+                "/tasks/missing",
+                headers=headers,
+                json={"name": "missing", "cron": "0 9 * * *", "instruction": "hi"},
+            ).status_code == 404
+
+            removed = client.delete("/tasks/t1_renamed", headers=headers)
             assert removed.status_code == 200
+            assert client.get("/tasks", headers=headers).json() == []
     finally:
         server_mod.app.state.desktop_access = None
+
+
+def test_desktop_entrypoint_respects_schedule_authorization(monkeypatch):
+    """桌面入口在授权后台调度后应开启 SCHEDULER_ENABLED，未授权时保持禁用。"""
+    import agent.config
+    from runtime.__main__ import _apply_schedule_override
+
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(agent.config, "set_cli_override", lambda k, v: calls.append((k, v)))
+
+    monkeypatch.delenv("AUTOMATION_AGENT_DESKTOP_SCHEDULE", raising=False)
+    _apply_schedule_override(agent.config, no_schedule=False, desktop_mode=True)
+    assert calls[-1] == ("SCHEDULER_ENABLED", "0")
+
+    monkeypatch.setenv("AUTOMATION_AGENT_DESKTOP_SCHEDULE", "1")
+    _apply_schedule_override(agent.config, no_schedule=False, desktop_mode=True)
+    assert calls[-1] == ("SCHEDULER_ENABLED", "1")
+
+    _apply_schedule_override(agent.config, no_schedule=True, desktop_mode=True)
+    assert calls[-1] == ("SCHEDULER_ENABLED", "0")
 
 
 def test_scheduler_cross_process_lock_and_missed_job_confirm(tmp_path, monkeypatch):
