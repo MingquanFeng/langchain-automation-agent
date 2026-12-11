@@ -165,6 +165,19 @@ let currentPlanTodos = [];
 const recentTaskList = $("#recentTaskList");
 const artifactList = $("#artifactList");
 const refreshArtifactsButton = $("#refreshArtifactsButton");
+const engineeringCheckBadge = $("#engineeringCheckBadge");
+const engineeringCheckRow = $("#engineeringCheckRow");
+const engineeringCheckCmd = $("#engineeringCheckCmd");
+const engineeringCheckMeta = $("#engineeringCheckMeta");
+const engineeringJumpCheckBtn = $("#engineeringJumpCheckBtn");
+const engineeringEmpty = $("#engineeringEmpty");
+const engineeringFileList = $("#engineeringFileList");
+const engineeringState = {
+  runId: null,
+  files: new Map(),
+  lastCheck: null,
+  previewCache: new Map(),
+};
 let socket = null;
 let connectPromise = null;
 let serviceOrigin = window.location.origin;
@@ -377,6 +390,7 @@ const riskLabels = {
   external_read: "联网查询公开仓库",
   persistent_state_write: "修改长期记忆",
   capability_config: "高风险能力配置",
+  git_write: "高风险 Git 变更",
 };
 const toolDescriptions = {
   write_file: "将创建或覆盖数据目录中的文件。",
@@ -397,6 +411,9 @@ const toolDescriptions = {
   github_source: "将公开仓库、精确版本和文件路径发往 GitHub，读取指定源码行。",
   install_skill: "将安装或写入纯文本 SKILL.md（仅声明文件，不执行任何脚本）；请核对作用域、来源 URL 或正文后仅批准本次。",
   configure_mcp_server: "将新增或更新外部 MCP Server 配置（仅允许 ${ENV_VAR} 环境变量引用，不含明文凭据）；请核对服务地址、命令与沙箱说明后仅批准本次。",
+  git_stage: "将在当前工作区暂存或取消暂存指定文件；请核对分支名、文件路径与变更摘要后仅批准本次。",
+  git_commit: "将提交当前工作区已暂存的变更到本地分支（禁止 --amend / --no-verify）；请核对分支、待提交文件列表、diff 摘要与 commit message 后仅批准本次。",
+  git_branch: "将在当前工作区执行受控本地分支操作（仅支持列出、新建或切换，禁止强制删除）；请核对分支名后仅批准本次。",
 };
 
 function setConnection(state, label) {
@@ -1235,6 +1252,21 @@ async function loadChecksForChat(runId) {
       renderCheckModel(check, card.details, check.repairable
         ? () => startRepair({ runId, callId: check.call_id }) : null);
     }
+    if (checks.length) {
+      const latest = checks[checks.length - 1];
+      if (!engineeringState.lastCheck || engineeringState.lastCheck.callId === latest.call_id) {
+        engineeringState.lastCheck = {
+          callId: latest.call_id,
+          runId,
+          argv: Array.isArray(latest.argv) ? latest.argv : [],
+          status: latest.status || "failed",
+          exitCode: latest.exit_code ?? null,
+          durationMs: engineeringState.lastCheck?.durationMs ?? null,
+          category: latest.category || "",
+        };
+        renderEngineeringVerify();
+      }
+    }
   } catch {
     // 聊天工具结果仍保留原始回执；历史面板可再次查询持久化检查记录。
   }
@@ -1839,6 +1871,41 @@ function renderNextApproval() {
     detailsSummary = "查看完整 MCP 配置与参数";
     detailsBody = JSON.stringify(args, null, 2);
     autoOpenDetails = true;
+  } else if (event.name === "git_stage") {
+    const paths = Array.isArray(args.paths) ? args.paths : [];
+    const actionLabel = args.action === "unstage" ? "取消暂存" : "暂存";
+    previewText = `分支：${args.branch || "(未知)"} · ${actionLabel} ${paths.length} 个路径\n路径：${paths.join("、") || "-"}`;
+    detailsSummary = "查看待暂存文件与变更摘要";
+    detailsBody = [
+      `分支：${args.branch || "-"}`,
+      `操作：${actionLabel}`,
+      `路径列表：\n${paths.map((p) => `  - ${p}`).join("\n") || "  (无)"}`,
+      "",
+      "变更摘要：",
+      args.diff_summary || "（无文本 diff）",
+    ].join("\n");
+    autoOpenDetails = true;
+  } else if (event.name === "git_commit") {
+    const stagedFiles = Array.isArray(args.staged_files) ? args.staged_files : [];
+    previewText = `分支：${args.branch || "(未知)"} · 待提交 ${stagedFiles.length} 个文件\nCommit Message：${args.message || "-"}`;
+    detailsSummary = diff ? "查看待提交文件列表与 diff 摘要" : "查看待提交文件列表";
+    detailsBody = [
+      `分支：${args.branch || "-"}`,
+      `Commit Message：${args.message || "-"}`,
+      "",
+      `待提交文件（${stagedFiles.length}）：`,
+      stagedFiles.map((f) => `  ${f}`).join("\n") || "  (无)",
+      "",
+      args.diff_summary ? `Diff 摘要：\n${args.diff_summary}\n` : "",
+      diff ? `Diff 详情：\n${diff}` : "",
+    ].filter(Boolean).join("\n");
+    autoOpenDetails = true;
+  } else if (event.name === "git_branch") {
+    const actionLabels = { list: "列出本地分支", create: "新建并切换分支", switch: "切换分支" };
+    previewText = `当前分支：${args.current_branch || "(未知)"} · 操作：${actionLabels[args.action] || args.action}${args.name ? ` · 目标分支：${args.name}` : ""}`;
+    detailsSummary = "查看分支操作参数";
+    detailsBody = JSON.stringify(args, null, 2);
+    autoOpenDetails = true;
   } else if (["run_command", "install_python_dependency"].includes(event.name) && Array.isArray(args.argv)) {
     previewText = `命令：${JSON.stringify(args.argv)} · 目录：${args.cwd || "."} · 超时：${args.timeout_seconds ?? "?"} 秒${args.project_script ? `\n项目脚本：${args.project_script}` : ""}`;
   } else if (diff) {
@@ -1958,6 +2025,81 @@ function startRepair(source) {
 
 const seenEventSequenceByRun = new Map();
 
+function jumpToToolCard(callId) {
+  const card = toolCards.get(callId);
+  if (!card) return;
+  if (card.recordGroup?.details) card.recordGroup.details.open = true;
+  if (card.details) card.details.open = true;
+  card.activity?.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+function triggerFileRollback(fileItem) {
+  const backupId = Array.isArray(fileItem?.backupIds) ? fileItem.backupIds[0] : "";
+  if (!backupId) return;
+  input.value = `请使用 restore_file_backup(backup_id="${backupId}", path="${fileItem.path}") 回滚该文件的本次修改。`;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  input.focus();
+  addNotice(`已在输入框预填 ${fileItem.path} 的回滚指令（备份 ${backupId}），确认后发送并审批即可恢复。`);
+}
+
+function renderEngineeringVerify() {
+  if (!engineeringCheckBadge || !engineeringFileList || !engineeringEmpty) return;
+  const check = engineeringState.lastCheck;
+  if (check) {
+    const statusMap = { succeeded: "通过", failed: "失败", timed_out: "超时" };
+    const statusText = statusMap[check.status] || check.status || "已执行";
+    const durationText = check.durationMs != null ? ` · ${check.durationMs} ms` : "";
+    engineeringCheckBadge.dataset.state = check.status || "idle";
+    engineeringCheckBadge.textContent = `${statusText}${durationText}`;
+    if (engineeringCheckRow && engineeringCheckCmd && engineeringCheckMeta) {
+      engineeringCheckRow.hidden = false;
+      engineeringCheckCmd.textContent = (check.argv || []).join(" ") || "run_command";
+      const exitText = check.exitCode != null ? `退出码 ${check.exitCode}` : "";
+      const catText = check.category ? `${check.category}` : "";
+      engineeringCheckMeta.textContent = [catText, exitText, check.durationMs != null ? `${check.durationMs} ms` : ""].filter(Boolean).join(" · ") || statusText;
+    }
+    if (engineeringJumpCheckBtn) {
+      engineeringJumpCheckBtn.onclick = () => jumpToToolCard(check.callId);
+      engineeringJumpCheckBtn.hidden = !toolCards.has(check.callId);
+    }
+  } else {
+    engineeringCheckBadge.dataset.state = "idle";
+    engineeringCheckBadge.textContent = "未检查";
+    if (engineeringCheckRow) engineeringCheckRow.hidden = true;
+  }
+
+  engineeringFileList.replaceChildren();
+  const files = Array.from(engineeringState.files.values());
+  engineeringEmpty.hidden = Boolean(check || files.length);
+  for (const item of files) {
+    const li = document.createElement("li");
+    li.className = "engineering-file-item";
+    const pathSpan = document.createElement("span");
+    pathSpan.className = "engineering-file-path";
+    pathSpan.textContent = item.path;
+    pathSpan.title = item.path;
+    const actions = document.createElement("div");
+    actions.className = "engineering-row-actions";
+    const viewBtn = document.createElement("button");
+    viewBtn.type = "button";
+    viewBtn.className = "engineering-btn";
+    viewBtn.textContent = "查看";
+    viewBtn.addEventListener("click", () => jumpToToolCard(item.callId));
+    actions.append(viewBtn);
+    if (Array.isArray(item.backupIds) && item.backupIds.length) {
+      const rollbackBtn = document.createElement("button");
+      rollbackBtn.type = "button";
+      rollbackBtn.className = "engineering-btn rollback";
+      rollbackBtn.textContent = "回滚";
+      rollbackBtn.title = `使用备份 ${item.backupIds[0]} 回滚`;
+      rollbackBtn.addEventListener("click", () => triggerFileRollback(item));
+      actions.append(rollbackBtn);
+    }
+    li.append(pathSpan, actions);
+    engineeringFileList.append(li);
+  }
+}
+
 function showEvent(event) {
   if (event && event.run_id && typeof event.sequence === "number") {
     const prevSeq = seenEventSequenceByRun.get(event.run_id) ?? 0;
@@ -1967,6 +2109,13 @@ function showEvent(event) {
   if (event.type === "run.start") {
     activeRunId = event.run_id;
     threadId = event.thread_id || threadId;
+    if (engineeringState.runId !== event.run_id) {
+      engineeringState.runId = event.run_id;
+      engineeringState.files.clear();
+      engineeringState.lastCheck = null;
+      engineeringState.previewCache.clear();
+      renderEngineeringVerify();
+    }
     if (currentTask) {
       currentTask.state = "running";
       renderRecentTasks();
@@ -2033,12 +2182,64 @@ function showEvent(event) {
       card.details.append(body);
     }
     dismissApproval(event);
+    if (event.type === "tool.end" && ["edit_file", "edit_files", "write_file", "append_file", "save_json", "restore_file_backup"].includes(event.name)) {
+      const cached = engineeringState.previewCache.get(event.call_id);
+      const backupIds = Array.isArray(event.backup_ids) ? event.backup_ids : [];
+      if (event.name === "edit_files") {
+        const fileEntries = Array.isArray(cached?.files) ? cached.files : (Array.isArray(card?.args?.edits) ? card.args.edits : []);
+        fileEntries.forEach((entry, idx) => {
+          const filePath = entry?.path;
+          if (!filePath) return;
+          const itemBackups = backupIds.length === fileEntries.length ? [backupIds[idx]] : backupIds;
+          engineeringState.files.set(filePath, {
+            path: filePath,
+            backupIds: itemBackups,
+            callId: event.call_id,
+            toolName: event.name,
+            diff: cached?.diff || "",
+          });
+        });
+      } else {
+        const filePath = cached?.path || card?.args?.path;
+        if (filePath) {
+          engineeringState.files.set(filePath, {
+            path: filePath,
+            backupIds,
+            callId: event.call_id,
+            toolName: event.name,
+            diff: cached?.diff || "",
+          });
+        }
+      }
+      renderEngineeringVerify();
+    } else if (event.name === "run_command") {
+      const cmdResult = event.command_result || {};
+      const status = cmdResult.status || (event.type === "tool.error" ? "failed" : "succeeded");
+      const argv = Array.isArray(card?.args?.argv) ? card.args.argv : [];
+      engineeringState.lastCheck = {
+        callId: event.call_id,
+        runId: event.run_id,
+        argv,
+        status,
+        exitCode: cmdResult.exit_code ?? null,
+        durationMs: event.duration_ms ?? null,
+        category: "",
+      };
+      renderEngineeringVerify();
+    }
     if (event.repair_status) {
       addNotice(event.repair_message || "受控修复已结束。", event.repair_status === "succeeded" ? "success" : "warning");
     }
     currentAssistantBubble = null;
   } else if (event.type === "approval.request") {
     if (event.run_id !== activeRunId || cancelButton.disabled || pendingApprovals.has(event.call_id)) return;
+    if (event.args && (event.args.diff || event.args.files || event.args.path)) {
+      engineeringState.previewCache.set(event.call_id, {
+        diff: event.args.diff || "",
+        files: event.args.files || null,
+        path: event.args.path || "",
+      });
+    }
     pendingApprovals.set(event.call_id, event);
     renderNextApproval();
   } else if (event.type === "approval.expired") {

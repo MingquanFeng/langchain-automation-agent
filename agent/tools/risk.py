@@ -22,6 +22,7 @@ ToolRiskLevel = Literal[
     "external_effect",
     "external_read",
     "capability_config",
+    "git_write",
 ]
 PermissionDecision = Literal["allow", "require_approval", "deny"]
 
@@ -36,6 +37,7 @@ RISK_LEVELS: frozenset[str] = frozenset({
     "external_effect",
     "external_read",
     "capability_config",
+    "git_write",
 })
 
 # 工具名到风险等级的映射，是权限策略读取风险信息的唯一来源。
@@ -112,6 +114,11 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     # 自主扩展能力（安装 Skill、配置 MCP Server）：高风险配置变更，必须逐次审批。
     "install_skill": "capability_config",
     "configure_mcp_server": "capability_config",
+
+    # 受控 Git 变更工具：高风险逐次审批，不得加入会话级放行。
+    "git_stage": "git_write",
+    "git_commit": "git_write",
+    "git_branch": "git_write",
 }
 
 # 中间件提供的内部状态工具不属于 Agent 的业务工具清单，单独登记，
@@ -218,7 +225,7 @@ def decide_tool_permission(
         return "deny"
     # 命令执行不能被旧的整轮 allow_write 绕过：它只在工作台获得本次授权
     # 后才会执行；没有 approval_handler 的入口默认拒绝。
-    if risk_level in {"workspace_command", "external_read", "capability_config"}:
+    if risk_level in {"workspace_command", "external_read", "capability_config", "git_write"}:
         return "require_approval"
     if execution_mode == "strict" and risk_level not in {"read_only", "internal_state"}:
         return "require_approval"

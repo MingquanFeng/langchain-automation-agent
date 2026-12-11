@@ -236,6 +236,12 @@ def test_tool_is_callable(tool, tmp_path, monkeypatch):
         result = tool.invoke({})
     elif tool.name == "git_log":
         result = tool.invoke({})
+    elif tool.name == "git_stage":
+        result = tool.invoke({"paths": ["probe.txt"]})
+    elif tool.name == "git_commit":
+        result = tool.invoke({"message": "probe commit"})
+    elif tool.name == "git_branch":
+        result = tool.invoke({"action": "list"})
     elif tool.name == "explore_codebase":
         result = tool.invoke({"task": ""})
     elif tool.name in {"edit_file", "edit_files", "restore_file_backup"}:

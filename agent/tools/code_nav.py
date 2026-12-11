@@ -10,7 +10,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from langchain_core.tools import tool
 
@@ -266,14 +266,14 @@ def batch_search_text(
     return "\n\n".join(sections) + files_mod._scan_filter_note(stats)
 
 
-def _run_git_readonly(args: list[str]) -> str:
+def _run_git(args: list[str], *, timeout: int = 15) -> tuple[int | None, str]:
     ws = files_mod.workspace_root()
     if not ws.is_dir():
-        return "当前工作目录不存在。"
+        return None, "当前工作目录不存在。"
     env = commands_mod._safe_environment()
     git_bin = shutil.which("git", path=env.get("PATH", "")) or shutil.which("git")
     if git_bin is None:
-        return "当前环境未找到 git 可执行文件。"
+        return None, "当前环境未找到 git 可执行文件。"
     try:
         proc = subprocess.run(
             [git_bin, "--no-pager", *args],
@@ -281,22 +281,27 @@ def _run_git_readonly(args: list[str]) -> str:
             env=env,
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        return "git 只读命令执行超时（15 秒）。"
+        return None, f"git 命令执行超时（{timeout} 秒）。"
     except OSError as exc:
-        return f"执行 git 失败：{type(exc).__name__}: {exc}"
+        return None, f"执行 git 失败：{type(exc).__name__}: {exc}"
 
     output = (proc.stdout or "") + (f"\n[stderr]\n{proc.stderr}" if proc.stderr else "")
     output = redact_sensitive_text(output.strip())
-    if proc.returncode != 0:
-        return output or f"git 命令返回非零退出码 {proc.returncode}。"
-    if not output:
-        return "（无输出）"
     if len(output) > MAX_GIT_OUTPUT_CHARS:
-        return output[:MAX_GIT_OUTPUT_CHARS] + "\n…[输出已截断]"
-    return output
+        output = output[:MAX_GIT_OUTPUT_CHARS] + "\n…[输出已截断]"
+    return proc.returncode, output
+
+
+def _run_git_readonly(args: list[str]) -> str:
+    code, output = _run_git(args, timeout=15)
+    if code is None:
+        return output
+    if code != 0:
+        return output or f"git 命令返回非零退出码 {code}。"
+    return output or "（无输出）"
 
 
 def _validate_optional_git_path(path: str) -> tuple[str | None, str]:
@@ -371,3 +376,209 @@ def git_log(limit: int = 10, path: str = "") -> str:
 
 
 CODE_NAV_TOOLS = [code_outline, batch_search_text, git_status, git_diff, git_log]
+
+
+_GIT_BRANCH_FORBIDDEN_RE = re.compile(r"[\s~^:?*\[\]\\]|@{|\.\.|\x00")
+
+
+def _validate_git_write_path(path: object) -> tuple[str | None, str]:
+    if not isinstance(path, str) or not path.strip():
+        return None, "路径必须是非空字符串。"
+    cleaned = path.strip()
+    if cleaned.startswith("-"):
+        return None, f"非法路径参数：{cleaned}"
+    rel, err = _validate_optional_git_path(cleaned)
+    if err:
+        return None, err
+    if not rel or rel == ".":
+        return None, "请明确指定要暂存的文件或子目录路径，禁止使用 `.` 批量暂存整个工作区。"
+    return rel, ""
+
+
+def _validate_git_stage_paths(raw_paths: object) -> tuple[list[str] | None, str]:
+    if not isinstance(raw_paths, list) or not raw_paths:
+        return None, "paths 必须是非空文件路径列表。"
+    if len(raw_paths) > 100:
+        return None, "单次最多暂存 100 个路径。"
+    validated: list[str] = []
+    for item in raw_paths:
+        rel, err = _validate_git_write_path(item)
+        if err or rel is None:
+            return None, err
+        if rel not in validated:
+            validated.append(rel)
+    return validated, ""
+
+
+def _validate_git_branch_name(name: object) -> tuple[str | None, str]:
+    if not isinstance(name, str) or not name.strip():
+        return None, "分支名不能为空。"
+    cleaned = name.strip()
+    if len(cleaned) > 120:
+        return None, "分支名长度不能超过 120 个字符。"
+    if cleaned.startswith("-") or cleaned.startswith("/") or cleaned.endswith("/") or cleaned.endswith(".") or cleaned.endswith(".lock"):
+        return None, f"非法分支名：{cleaned}"
+    if _GIT_BRANCH_FORBIDDEN_RE.search(cleaned):
+        return None, f"分支名包含非法字符：{cleaned}"
+    return cleaned, ""
+
+
+def _current_git_branch() -> str:
+    code, out = _run_git(["rev-parse", "--abbrev-ref", "HEAD"])
+    if code == 0 and out:
+        return out.splitlines()[0].strip()
+    return "(未知分支)"
+
+
+def prepare_git_preview(tool_name: str, args: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """为高风险 Git 变更工具生成审批预览数据（仅只读查询，不修改仓库）。"""
+    branch = _current_git_branch()
+    if tool_name == "git_stage":
+        unstage = args.get("unstage", False)
+        if not isinstance(unstage, bool):
+            return {"branch": branch, "paths": []}, "unstage 必须是布尔值。"
+        rel_paths, err = _validate_git_stage_paths(args.get("paths"))
+        if err or rel_paths is None:
+            return {"branch": branch, "paths": []}, err
+        diff_args = ["diff", "--stat"]
+        if unstage:
+            diff_args.append("--staged")
+        diff_args.extend(["--", *rel_paths])
+        _, diff_stat = _run_git(diff_args)
+        action_label = "取消暂存" if unstage else "暂存"
+        return {
+            "action": "unstage" if unstage else "stage",
+            "branch": branch,
+            "paths": rel_paths,
+            "diff_summary": diff_stat or "（无文本 diff，可能为新增未跟踪文件）",
+            "summary": f"{action_label} {len(rel_paths)} 个路径",
+        }, ""
+
+    if tool_name == "git_commit":
+        raw_msg = args.get("message")
+        if not isinstance(raw_msg, str) or not raw_msg.strip():
+            return {"branch": branch, "message": "", "staged_files": []}, "commit message 不能为空。"
+        message = raw_msg.strip()
+        if "\x00" in message or len(message) > 2000:
+            return {"branch": branch, "message": message[:100], "staged_files": []}, "commit message 长度或内容无效。"
+        code, names_out = _run_git(["diff", "--cached", "--name-status"])
+        if code != 0:
+            return {"branch": branch, "message": message, "staged_files": []}, names_out or "无法读取已暂存变更。"
+        staged_files = [line.strip() for line in names_out.splitlines() if line.strip()]
+        if not staged_files:
+            return {
+                "branch": branch,
+                "message": message,
+                "staged_files": [],
+            }, "当前没有已暂存（staged）的变更，无法提交。请先使用 git_stage 暂存文件。"
+        _, diff_stat = _run_git(["diff", "--cached", "--stat"])
+        _, diff_text = _run_git(["diff", "--cached"])
+        return {
+            "branch": branch,
+            "message": message,
+            "staged_files": staged_files,
+            "diff_summary": diff_stat or "",
+            "diff": diff_text or "",
+            "summary": f"提交 {len(staged_files)} 个已暂存文件到 {branch}",
+        }, ""
+
+    if tool_name == "git_branch":
+        action = args.get("action", "list")
+        if action not in {"list", "create", "switch"}:
+            return {"current_branch": branch, "action": str(action), "name": ""}, "git_branch 仅支持 list、create、switch 操作。"
+        name = ""
+        if action in {"create", "switch"}:
+            validated_name, err = _validate_git_branch_name(args.get("name"))
+            if err or validated_name is None:
+                return {"current_branch": branch, "action": action, "name": ""}, err
+            name = validated_name
+        return {
+            "action": action,
+            "name": name,
+            "current_branch": branch,
+            "summary": "列出本地分支" if action == "list" else f"{'创建并切换' if action == 'create' else '切换'}到分支 {name}",
+        }, ""
+
+    return dict(args), f"不支持的 Git 预览工具：{tool_name}"
+
+
+@tool(parse_docstring=True)
+def git_stage(paths: list[str], unstage: bool = False) -> str:
+    """在当前工作区暂存或取消暂存指定文件（高风险，需逐次审批）。
+
+    Args:
+        paths: 要暂存或取消暂存的工作区内文件或子目录路径列表（禁止使用 `.`）。
+        unstage: 是否取消暂存（执行 `git reset HEAD --`），默认 False。
+
+    Returns:
+        暂存结果与当前状态摘要。
+    """
+    if not isinstance(unstage, bool):
+        return "unstage 必须是布尔值。"
+    rel_paths, err = _validate_git_stage_paths(paths)
+    if err or rel_paths is None:
+        return err
+    args = ["reset", "HEAD", "--", *rel_paths] if unstage else ["add", "--", *rel_paths]
+    code, output = _run_git(args)
+    if code is None or code != 0:
+        return output or f"git {'reset' if unstage else 'add'} 失败（退出码 {code}）。"
+    _, status_out = _run_git(["status", "--short", "--", *rel_paths])
+    action = "已取消暂存" if unstage else "已暂存"
+    return f"{action} {len(rel_paths)} 个路径。\n{status_out}" if status_out else f"{action} {len(rel_paths)} 个路径。"
+
+
+@tool(parse_docstring=True)
+def git_commit(message: str) -> str:
+    """将当前工作区已暂存（staged）的变更提交到本地分支（高风险，需逐次审批）。
+
+    Args:
+        message: 提交说明（commit message，非空，最多 2000 字符）。
+
+    Returns:
+        Git commit 结果输出。
+    """
+    if not isinstance(message, str) or not message.strip():
+        return "commit message 不能为空。"
+    cleaned = message.strip()
+    if "\x00" in cleaned or len(cleaned) > 2000:
+        return "commit message 长度或内容无效。"
+    code, names_out = _run_git(["diff", "--cached", "--name-only"])
+    if code is None or code != 0:
+        return names_out or "无法检查已暂存变更。"
+    if not names_out.strip():
+        return "当前没有已暂存（staged）的变更，请先使用 git_stage 暂存要提交的文件。"
+    commit_code, output = _run_git(["commit", "-m", cleaned], timeout=20)
+    if commit_code is None or commit_code != 0:
+        return output or f"git commit 失败（退出码 {commit_code}）。"
+    return output or "已提交。"
+
+
+@tool(parse_docstring=True)
+def git_branch(action: Literal["list", "create", "switch"] = "list", name: str = "") -> str:
+    """受控管理当前工作区的本地 Git 分支（仅支持 list/create/switch，禁止强制删除或强推）。
+
+    Args:
+        action: 操作类型，支持 `list`（列出本地分支）、`create`（新建并切换分支）、`switch`（切换分支）。
+        name: 当 action 为 `create` 或 `switch` 时必填的目标分支名。
+
+    Returns:
+        分支列表或切换结果。
+    """
+    if action not in {"list", "create", "switch"}:
+        return "git_branch 仅支持 list、create、switch 操作，禁止破坏性分支删除或历史改写。"
+    if action == "list":
+        code, output = _run_git(["branch", "--list", "--no-color"])
+        if code is None or code != 0:
+            return output or f"git branch 失败（退出码 {code}）。"
+        return output or "（无本地分支）"
+    branch_name, err = _validate_git_branch_name(name)
+    if err or branch_name is None:
+        return err
+    cmd = ["checkout", "-b", branch_name] if action == "create" else ["checkout", branch_name]
+    code, output = _run_git(cmd)
+    if code is None or code != 0:
+        return output or f"git checkout 失败（退出码 {code}）。"
+    return output or f"已切换到分支 {branch_name}。"
+
+
+GIT_WRITE_TOOLS = [git_stage, git_commit, git_branch]

@@ -163,6 +163,24 @@
         </div>
       </section>
 
+      <section class="rail-card engineering-verify-card" id="engineeringVerifyCard" aria-labelledby="engineeringVerifyHeading">
+        <div class="rail-card-head">
+          <h2 id="engineeringVerifyHeading">工程验收</h2>
+          <span class="engineering-check-badge" id="engineeringCheckBadge" data-state="idle">未检查</span>
+        </div>
+        <div class="engineering-check-row" id="engineeringCheckRow" hidden>
+          <div class="engineering-check-info">
+            <code class="engineering-check-cmd" id="engineeringCheckCmd"></code>
+            <small class="engineering-check-meta" id="engineeringCheckMeta"></small>
+          </div>
+          <div class="engineering-row-actions">
+            <button type="button" class="engineering-btn" id="engineeringJumpCheckBtn">查看</button>
+          </div>
+        </div>
+        <p class="engineering-empty" id="engineeringEmpty">本轮尚未修改文件或运行开发检查。</p>
+        <ul class="engineering-file-list" id="engineeringFileList" aria-live="polite"></ul>
+      </section>
+
       <section class="rail-card recent-card" id="recentTasks">
         <div class="rail-card-head">
           <h2>最近任务</h2>

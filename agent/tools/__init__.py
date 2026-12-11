@@ -33,7 +33,7 @@ from .notify import NOTIFY_TOOLS
 from .memories import MEMORY_TOOLS
 from .capabilities import CAPABILITY_TOOLS
 from .charts import CHART_TOOLS
-from .code_nav import CODE_NAV_TOOLS
+from .code_nav import CODE_NAV_TOOLS, GIT_WRITE_TOOLS
 from .commands import COMMAND_TOOLS
 from .deepwiki import DEEPWIKI_TOOLS
 from .github_source import GITHUB_SOURCE_TOOLS
@@ -62,7 +62,7 @@ from .risk import (
 #
 # 用 *FILE_TOOLS, *NOTIFY_TOOLS 而不是直接拼接 +，
 # 是因为 + 只能连接两个列表，解包的方式可以继续加第三组。
-ALL_TOOLS = [*FILE_TOOLS, *EDIT_TOOLS, *MEMORY_TOOLS, *CHART_TOOLS, *OCR_TOOLS, *COMMAND_TOOLS, *NOTIFY_TOOLS, *DEEPWIKI_TOOLS, *GITHUB_SOURCE_TOOLS, *MCP_TOOLS, *WEB_TOOLS, *CAPABILITY_TOOLS, *CODE_NAV_TOOLS, *SUBAGENT_TOOLS]
+ALL_TOOLS = [*FILE_TOOLS, *EDIT_TOOLS, *MEMORY_TOOLS, *CHART_TOOLS, *OCR_TOOLS, *COMMAND_TOOLS, *NOTIFY_TOOLS, *DEEPWIKI_TOOLS, *GITHUB_SOURCE_TOOLS, *MCP_TOOLS, *WEB_TOOLS, *CAPABILITY_TOOLS, *CODE_NAV_TOOLS, *GIT_WRITE_TOOLS, *SUBAGENT_TOOLS]
 
 # 启动时校验工具清单和风险登记表完全一致。
 # 新增、移除或重命名工具却未同步风险表时，尽早失败，避免权限策略漏项。
@@ -99,6 +99,7 @@ __all__ = [
     "WEB_TOOLS",
     "CAPABILITY_TOOLS",
     "CODE_NAV_TOOLS",
+    "GIT_WRITE_TOOLS",
     "SUBAGENT_TOOLS",
     "TOOL_RISK_LEVELS",
     "ToolRiskLevel",
