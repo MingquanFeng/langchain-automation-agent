@@ -376,6 +376,7 @@ const riskLabels = {
   external_effect: "发送到外部",
   external_read: "联网查询公开仓库",
   persistent_state_write: "修改长期记忆",
+  capability_config: "高风险能力配置",
 };
 const toolDescriptions = {
   write_file: "将创建或覆盖数据目录中的文件。",
@@ -394,6 +395,8 @@ const toolDescriptions = {
   deepwiki_structure: "将仓库名发往 DeepWiki，读取公开仓库文档目录。",
   deepwiki_question: "将仓库名和完整问题发往 DeepWiki。请确认问题不含私有代码或凭据。",
   github_source: "将公开仓库、精确版本和文件路径发往 GitHub，读取指定源码行。",
+  install_skill: "将安装或写入纯文本 SKILL.md（仅声明文件，不执行任何脚本）；请核对作用域、来源 URL 或正文后仅批准本次。",
+  configure_mcp_server: "将新增或更新外部 MCP Server 配置（仅允许 ${ENV_VAR} 环境变量引用，不含明文凭据）；请核对服务地址、命令与沙箱说明后仅批准本次。",
 };
 
 function setConnection(state, label) {
@@ -1808,17 +1811,49 @@ function renderNextApproval() {
   const diff = typeof args.diff === "string" ? args.diff : "";
   const groupPaths = Array.isArray(args.files) ? args.files.map((file) => file.path).join("、") : "";
   const entries = Object.entries(args);
-  $("#approvalPreview").textContent = ["run_command", "install_python_dependency"].includes(event.name) && Array.isArray(args.argv)
-    ? `命令：${JSON.stringify(args.argv)} · 目录：${args.cwd || "."} · 超时：${args.timeout_seconds ?? "?"} 秒${args.project_script ? `\n项目脚本：${args.project_script}` : ""}`
-    : diff
-      ? `${groupPaths || args.path || "文件"} · ${args.summary || "内容将发生变化"}`
-      : entries.slice(0, 3).map(([key, value]) => {
+  let previewText = "";
+  let detailsSummary = diff ? "查看变更差异" : "查看完整参数";
+  let detailsBody = diff || JSON.stringify(args, null, 2);
+  let autoOpenDetails = Boolean(groupPaths) || event.risk_level === "external_read";
+
+  if (event.name === "install_skill") {
+    const scopeLabel = args.source === "user" ? "用户级 (skills/)" : "工作区级 (.axu/skills/)";
+    const enableLabel = args.enabled ? "安装后立即启用" : "安装后暂不启用";
+    const originLine = args.url
+      ? `来源 URL：${args.url}`
+      : `SKILL.md 正文（${(args.content || "").length} 字符，纯文本不执行脚本）`;
+    previewText = `Skill：${args.skill_id || "-"} · 作用域：${scopeLabel} · ${enableLabel}\n${originLine}`;
+    detailsSummary = args.url ? "查看 Skill 来源与完整参数" : "查看 SKILL.md 正文与完整参数";
+    detailsBody = args.url
+      ? `skill_id: ${args.skill_id || ""}\nsource: ${args.source || "workspace"}\nenabled: ${Boolean(args.enabled)}\nurl: ${args.url}`
+      : `skill_id: ${args.skill_id || ""}\nsource: ${args.source || "workspace"}\nenabled: ${Boolean(args.enabled)}\n\n--- SKILL.md 正文 ---\n${args.content || ""}`;
+    autoOpenDetails = true;
+  } else if (event.name === "configure_mcp_server") {
+    const envVars = Array.isArray(args.env_vars) && args.env_vars.length
+      ? args.env_vars.map((v) => `\${${v}}`).join("、")
+      : "无";
+    const targetLine = args.transport === "streamable_http"
+      ? `URL：${args.url || "-"}`
+      : `命令：${args.command || "-"} ${Array.isArray(args.args) ? args.args.join(" ") : ""} · 目录：${args.cwd || "."}`;
+    previewText = `MCP 服务：${args.name || "-"} · transport：${args.transport || "-"} · ${args.enabled ? "立即启用" : "保存为停用"}\n${targetLine}\n引用变量：${envVars} · 沙箱：${args.sandbox || "-"}`;
+    detailsSummary = "查看完整 MCP 配置与参数";
+    detailsBody = JSON.stringify(args, null, 2);
+    autoOpenDetails = true;
+  } else if (["run_command", "install_python_dependency"].includes(event.name) && Array.isArray(args.argv)) {
+    previewText = `命令：${JSON.stringify(args.argv)} · 目录：${args.cwd || "."} · 超时：${args.timeout_seconds ?? "?"} 秒${args.project_script ? `\n项目脚本：${args.project_script}` : ""}`;
+  } else if (diff) {
+    previewText = `${groupPaths || args.path || "文件"} · ${args.summary || "内容将发生变化"}`;
+  } else {
+    previewText = entries.slice(0, 3).map(([key, value]) => {
       const preview = typeof value === "string" ? value : JSON.stringify(value);
       return `${key}=${preview.length > 72 ? preview.slice(0, 72) + "…" : preview}`;
     }).join(" · ");
-  $("#approvalDetails").open = Boolean(groupPaths) || event.risk_level === "external_read";
-  $("#approvalSummary").textContent = diff ? "查看变更差异" : "查看完整参数";
-  $("#approvalArgs").textContent = diff || JSON.stringify(args, null, 2);
+  }
+
+  $("#approvalPreview").textContent = previewText;
+  $("#approvalDetails").open = autoOpenDetails;
+  $("#approvalSummary").textContent = detailsSummary;
+  $("#approvalArgs").textContent = detailsBody;
   $("#approvalArgs").classList.toggle("approval-diff", Boolean(diff));
   const sessionButton = $("#approvalSessionButton");
   if (sessionButton) sessionButton.hidden = !event.allow_session;

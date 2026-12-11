@@ -205,6 +205,27 @@ def test_tool_is_callable(tool, tmp_path, monkeypatch):
         result = tool.invoke({"query": ""})
     elif tool.name == "fetch_web_page":
         result = tool.invoke({"url": "http://127.0.0.1/blocked"})
+    elif tool.name == "install_skill":
+        import agent.skills as skills_mod
+
+        monkeypatch.setattr(skills_mod, "APP_HOME", tmp_path.resolve())
+        result = tool.invoke({
+            "skill_id": "probe_skill",
+            "source": "workspace",
+            "content": "# Probe Skill\nOnly for contract check.",
+            "enabled": False,
+        })
+    elif tool.name == "configure_mcp_server":
+        import agent.mcp as mcp_mod
+
+        monkeypatch.setattr(mcp_mod, "APP_HOME", tmp_path.resolve())
+        result = tool.invoke({
+            "name": "probe_mcp",
+            "transport": "streamable_http",
+            "url": "https://example.com/mcp",
+            "headers": {"Authorization": "${PROBE_MCP_TOKEN}"},
+            "enabled": False,
+        })
     elif tool.name in {"edit_file", "edit_files", "restore_file_backup"}:
         if tool.name == "edit_files":
             args["edits"] = [{"path": "probe.txt", "old_text": "hello", "new_text": "world"}]

@@ -65,6 +65,7 @@ from agent.workspace import workspace_scope
 
 # 复用文件工具的沙箱、敏感路径判断和原子写实现，确保安全规则一致。
 from agent.tools import files as files_mod
+from agent.tools.capabilities import prepare_mcp_preview, prepare_skill_preview
 from agent.tools.commands import prepare_command_preview, prepare_install_preview
 
 
@@ -507,6 +508,12 @@ def prepare_approval_preview(
         return ApprovalPreview(args=display, error=redact_sensitive_text(err) if err else None)
     elif tool_name == "install_python_dependency":
         display, err = prepare_install_preview(args)
+        return ApprovalPreview(args=display, error=redact_sensitive_text(err) if err else None)
+    elif tool_name == "install_skill":
+        display, err = prepare_skill_preview(args)
+        return ApprovalPreview(args=display, error=redact_sensitive_text(err) if err else None)
+    elif tool_name == "configure_mcp_server":
+        display, err = prepare_mcp_preview(args)
         return ApprovalPreview(args=display, error=redact_sensitive_text(err) if err else None)
     else:
         return ApprovalPreview(args=redact_value(dict(args)))

@@ -119,6 +119,32 @@
 
 ---
 
+## 3. 自主扩展能力需求：阿序自主添加 Skill 与 MCP
+
+### 3.1 业务目标
+支持阿序在对话中根据用户意图自主安装或更新受控 Skill，以及新增或更新受控外部 MCP Server 配置，并在人工逐次审批通过后于后续轮次中自动召回新 Skill 或调用新 MCP 工具。
+
+### 3.2 核心功能与安全约束
+1. **Skill 自主添加（`install_skill`）**：
+   - 复用 `agent/skills.py` 的 `install_external_skill()`、`save_custom_skill()` 与 `set_skill_enabled()`，注册至 `ALL_TOOLS` 与风险表。
+   - 仅允许写入纯文本 `SKILL.md`（支持工作区级 `.axu/skills/` 与用户级 `skills/`），禁止任何脚本执行。
+   - 外部 URL 仅支持 `https://`，禁止内嵌用户名/密码，并复用 SSRF 防护（拦截回环、内网、保留 IP 及解析至内网 IP 的域名）。
+2. **MCP 自主配置（`configure_mcp_server`）**：
+   - 复用 `agent/mcp.py` 的 `normalize_mcp_server()` 与 `upsert_mcp_server()`，注册至 `ALL_TOOLS` 与风险表。
+   - `headers` 与 `env` 的所有键值仅允许 `${ENV_VAR}` 占位符（正则 `^\$\{[A-Z0-9_]+\}$`），在参数校验与审批预览阶段硬拒绝疑似明文密钥或普通字面量。
+3. **逐次强审批与完整预览**：
+   - 两个工具在 `agent/tools/risk.py` 均登记为高风险等级 `capability_config`，**不得加入 `SESSION_APPROVABLE_RISK_LEVELS`**，禁止会话级放行或旧 `allow_write` 绕过；`readonly` 执行模式直接拒绝。
+   - 审批摘要与桌面端 `desktop/web/workbench.js` 审批卡片默认展开完整预览：
+     - Skill 展示：`skill_id`、作用域（`workspace` / `user`）、来源 URL 或 `SKILL.md` 正文、是否立即启用。
+     - MCP 展示：服务名、`transport`、`url` 或 `command + args + cwd`、引用的 `${ENV_VAR}` 变量名及沙箱说明。
+
+### 3.3 验收标准
+- 单元测试覆盖：未审批拒绝不落盘、明文密钥参数拦截、SSRF URL 拦截、`readonly` 模式拒绝、审批通过后下一轮对话可召回新 Skill / 调用新 MCP。
+- 全量回归测试通过（`pytest`、`npm run check`、`npm run test:markdown`）。
+- 重建 `阿序 · Axu.app` 并通过实机审批与下一轮调用验收。
+
+---
+
 ## 27. 项目最终目标
 
 阿序最终应成为一个具备持续扩展能力的个人桌面智能工作系统。
