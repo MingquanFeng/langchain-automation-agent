@@ -187,3 +187,37 @@ def test_plan_state_clears_equivalent_tool_failure_on_recovery():
     _, err = ps.apply_model_todos([{"id": "s1", "content": "修改源码", "status": "completed"}])
     assert err is None
 
+
+def test_general_write_verifier_accepts_edit_files_preview_args(tmp_path):
+    from runtime.events import ToolEnd, ToolStart
+    from runtime.report_verification import GeneralWriteVerifier
+
+    ws = tmp_path.resolve()
+    (ws / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "b.py").write_text("y = 2\n", encoding="utf-8")
+
+    verifier = GeneralWriteVerifier(str(ws))
+    verifier.observe(ToolStart(
+        run_id="r1",
+        sequence=1,
+        name="edit_files",
+        call_id="c1",
+        args={
+            "files": [{"path": "a.py", "summary": "1处"}, {"path": "b.py", "summary": "1处"}],
+            "summary": "修改 2 个文件",
+        },
+    ))
+    verifier.observe(ToolEnd(
+        run_id="r1",
+        sequence=2,
+        name="edit_files",
+        call_id="c1",
+        ok=True,
+        duration_ms=10,
+    ))
+    result = verifier.verify()
+    assert result is not None
+    assert result.status == "passed"
+    assert result.checks["targets_verified"] is True
+
+

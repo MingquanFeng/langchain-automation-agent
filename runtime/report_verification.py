@@ -373,7 +373,7 @@ class GeneralWriteVerifier:
             dst = self._resolve_in_workspace(args.get("destination"))
             return bool(dst and dst.is_dir()), None
         if name == "edit_files":
-            edits = args.get("edits")
+            edits = args.get("edits") if isinstance(args.get("edits"), list) else args.get("files")
             if not isinstance(edits, list) or not edits:
                 return False, None
             last_target = None
