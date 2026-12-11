@@ -96,6 +96,40 @@ def _nearest_python_project_root(cwd: Path, root: Path) -> Path | None:
     return None
 
 
+def _is_trusted_python_target(resolved: Path, project_root: Path, name: str) -> bool:
+    """确认软链接目标位于工作区之外的真实 Python 解释器目录，防止指向工作区内恶意脚本。"""
+    if resolved.is_relative_to(project_root) or resolved.is_relative_to(_workspace_root()):
+        return False
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        return False
+    if not resolved.name.startswith("python"):
+        return False
+    installed = shutil.which(name, path=_safe_environment()["PATH"])
+    if installed is not None:
+        try:
+            if resolved == Path(installed).resolve(strict=True):
+                return True
+        except OSError:
+            pass
+    home = Path.home()
+    trusted_roots = (
+        Path("/usr/bin"),
+        Path("/usr/local"),
+        Path("/opt/homebrew"),
+        Path("/opt/miniconda3"),
+        Path("/opt/anaconda3"),
+        Path("/Library/Frameworks/Python.framework"),
+        Path("/Applications/Xcode.app"),
+        home / ".pyenv" / "versions",
+        home / ".local" / "share" / "uv" / "python",
+        home / "miniconda3",
+        home / "anaconda3",
+        home / "miniforge3",
+        home / "mambaforge",
+    )
+    return any(resolved.is_relative_to(root) for root in trusted_roots)
+
+
 def _project_venv_python(project_root: Path | None, name: str) -> Path | None:
     """仅选用项目可信虚拟环境解释器（POSIX 校验符号链接，Windows 校验 Scripts/python.exe）。"""
     if project_root is None or not (project_root / ".venv" / "pyvenv.cfg").is_file():
@@ -114,14 +148,14 @@ def _project_venv_python(project_root: Path | None, name: str) -> Path | None:
     if venv_bin.is_symlink():
         return None
     candidate = venv_bin / name
-    installed = shutil.which(name, path=_safe_environment()["PATH"])
-    if not candidate.is_symlink() or installed is None:
+    if not candidate.is_symlink():
         return None
     try:
-        if candidate.resolve(strict=True) == Path(installed).resolve(strict=True):
-            return candidate
+        resolved = candidate.resolve(strict=True)
     except OSError:
         return None
+    if _is_trusted_python_target(resolved, project_root, name):
+        return candidate
     return None
 
 
@@ -151,7 +185,12 @@ def _validate_argv(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[lis
     venv_commands = {name: _project_venv_python(python_project, name) for name in ("python", "python3")}
     venv_paths = {str(path) for path in venv_commands.values() if path is not None}
     if command in {"pytest", sys.executable, "python", "python3"} | venv_paths:
-        if command in venv_commands and venv_commands[command] is not None:
+        if command == "pytest":
+            venv_py = venv_commands.get("python3") or venv_commands.get("python")
+            if venv_py is not None:
+                command = str(venv_py)
+                argv = [command, "-m", "pytest", *argv[1:]]
+        elif command in venv_commands and venv_commands[command] is not None:
             command = str(venv_commands[command])
             argv = [command, *argv[1:]]
         # 审计库保存的是补入 -I 的真实 argv；修复入口只能原样复跑它。

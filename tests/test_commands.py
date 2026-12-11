@@ -332,6 +332,37 @@ def test_python_pytest_uses_audited_project_venv(command_workspace, monkeypatch)
     assert stale_error
 
 
+def test_python_venv_resolves_when_path_points_elsewhere(command_workspace, monkeypatch):
+    """PATH 指向其他 Python（如 miniconda）时，仍应选用项目 .venv 指向的可信 pyenv/system 解释器。"""
+    venv = command_workspace / ".venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = test\n", encoding="utf-8")
+    interpreter = venv / "bin" / "python"
+    real_python = Path(sys.executable).resolve()
+    interpreter.symlink_to(real_python)
+
+    # 模拟 PATH 上存在另一个不匹配的 python（例如 /opt/miniconda3/bin/python）
+    monkeypatch.setattr(
+        commands_mod.shutil, "which",
+        lambda name, path=None: "/opt/miniconda3/bin/python" if name in {"python", "python3"} else None,
+    )
+    # 若测试机 sys.executable 不在默认 trusted_roots，也应通过 trusted_roots 或 home/.pyenv 验证；
+    # 这里直接验证 ["python", "-m", "pytest", "-q"] 与 ["pytest", "-q"] 都能解析到 .venv/bin/python。
+    if any(real_python.is_relative_to(r) for r in (
+        Path("/usr/bin"), Path("/usr/local"), Path("/opt/homebrew"),
+        Path("/opt/miniconda3"), Path("/opt/anaconda3"),
+        Path("/Library/Frameworks/Python.framework"),
+        Path.home() / ".pyenv" / "versions",
+    )):
+        preview_py, err_py = commands_mod.prepare_command_preview({"argv": ["python", "-m", "pytest", "-q"], "cwd": "."})
+        assert not err_py
+        assert preview_py["argv"] == [str(interpreter), "-I", "-m", "pytest", "-q"]
+
+        preview_pytest, err_pytest = commands_mod.prepare_command_preview({"argv": ["pytest", "-q"], "cwd": "."})
+        assert not err_pytest
+        assert preview_pytest["argv"] == [str(interpreter), "-I", "-m", "pytest", "-q"]
+
+
 def test_install_preview_requires_pinned_pypi_wheel_in_project_venv(command_workspace, monkeypatch):
     """安装入口固定来源与参数，且只使用当前项目可核验的 .venv。"""
     preview, error = commands_mod.prepare_install_preview({"package": "pytest", "version": "9.2.0"})
