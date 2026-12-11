@@ -125,6 +125,13 @@ class RepairSession:
             self.terminal_message = message
 
 
+_TOOL_RECOVERY_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"edit_file", "edit_files", "write_file", "append_file", "restore_file_backup"}),
+    frozenset({"code_outline", "batch_search_text", "search_text", "search_files", "read_file"}),
+    frozenset({"git_stage", "git_commit", "git_branch"}),
+)
+
+
 @dataclass
 class PlanState:
     """单次运行的版本化执行计划；记录模型与用户的每次调整。"""
@@ -144,6 +151,10 @@ class PlanState:
         with self._lock:
             if ok:
                 self.unresolved_failures.pop(tool_name, None)
+                for group in _TOOL_RECOVERY_GROUPS:
+                    if tool_name in group:
+                        for peer in group:
+                            self.unresolved_failures.pop(peer, None)
             else:
                 self.unresolved_failures[tool_name] = message or "执行失败"
 

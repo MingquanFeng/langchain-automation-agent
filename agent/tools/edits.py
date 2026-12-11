@@ -572,16 +572,20 @@ def _execute_prepared_group(
     context: AgentContext,
     call_id: str = "",
 ) -> str:
-    """写前持久化整组，逐文件复核并保存；失败时只撤回仍匹配写后摘要的内容。"""
-    session = context.repair_session
-    if session is None or not context.run_id:
-        return "整组编辑只能从已记录的失败检查进入。"
+    """写前复核全组基线，逐文件备份并原子写入；失败时撤回已写文件。
+
+    在受控修复会话中额外持久化 `repair_change_groups` 审计记录；
+    在普通编程会话中同样提供整组并发保护、逐文件备份与原子回滚。
+    """
     error = validate_prepared_edit_group(group)
     if error:
         return error
 
-    store = resolve_runtime_store(context)
-    group_id = uuid.uuid4().hex
+    session = getattr(context, "repair_session", None)
+    run_id = getattr(context, "run_id", "") or ""
+    tracking_repair = session is not None and bool(run_id)
+    store = resolve_runtime_store(context) if tracking_repair else None
+    group_id = uuid.uuid4().hex if tracking_repair else ""
     files = [{
         "path": change.path,
         "before_content": change.before_text,
@@ -590,25 +594,30 @@ def _execute_prepared_group(
     } for change in group.changes]
     write_started: list[_PreparedChange] = []
     try:
-        store.create_repair_change_group(
-            group_id, context.run_id, session.attempts + 1,
-            str(files_mod.workspace_root()), files,
-        )
-        store.update_repair_change_group(group_id, status="applying")
+        if tracking_repair and store is not None and session is not None:
+            store.create_repair_change_group(
+                group_id, run_id, session.attempts + 1,
+                str(files_mod.workspace_root()), files,
+            )
+            store.update_repair_change_group(group_id, status="applying")
         backups = []
+        backup_reason = "repair_group" if tracking_repair else "edit_files"
         for change in group.changes:
             # 等待审批期间和前一个文件写入期间，都可能发生外部改动。
             target, current, read_error = _read_editable(change.path)
             if target != change.target or current is None or _digest(current) != change.expected_sha256:
                 raise ValueError(read_error or f"{change.path} 在整组写入期间发生变化。")
-            backup_id = _save_backup(target, current, change.proposed_text, reason="repair_group")
-            store.update_repair_change_file(group_id, change.path, status="backed_up", backup_id=backup_id)
-            store.update_repair_session(context.run_id, backup_id=backup_id)
+            backup_id = _save_backup(target, current, change.proposed_text, reason=backup_reason)
+            if tracking_repair and store is not None:
+                store.update_repair_change_file(group_id, change.path, status="backed_up", backup_id=backup_id)
+                store.update_repair_session(run_id, backup_id=backup_id)
             write_started.append(change)
             files_mod._atomic_write(target, change.proposed_text)
-            store.update_repair_change_file(group_id, change.path, status="written")
+            if tracking_repair and store is not None:
+                store.update_repair_change_file(group_id, change.path, status="written")
             backups.append(backup_id)
-        store.update_repair_change_group(group_id, status="applied")
+        if tracking_repair and store is not None:
+            store.update_repair_change_group(group_id, status="applied")
         if call_id and hasattr(context, "edit_backup_ids"):
             context.edit_backup_ids[call_id] = backups
         return f"已编辑整组 {len(group.changes)} 个文件。备份：{'、'.join(backups)}。"
@@ -626,21 +635,24 @@ def _execute_prepared_group(
                     reports.append(f"{change.path}：未写入")
                 elif _digest(current) == _digest(change.proposed_text):
                     files_mod._atomic_write(target, change.before_text)
-                    store.update_repair_change_file(group_id, change.path, status="rolled_back")
+                    if tracking_repair and store is not None:
+                        store.update_repair_change_file(group_id, change.path, status="rolled_back")
                     reports.append(f"{change.path}：已撤回")
                 elif _digest(current) != change.expected_sha256:
                     conflict = True
-                    store.update_repair_change_file(group_id, change.path, status="conflict")
+                    if tracking_repair and store is not None:
+                        store.update_repair_change_file(group_id, change.path, status="conflict")
                     reports.append(f"{change.path}：外部内容已保留")
                 else:
                     reports.append(f"{change.path}：未写入")
             except Exception as rollback_error:
                 conflict = True
                 reports.append(f"{change.path}：撤回失败（{type(rollback_error).__name__}）")
-        try:
-            store.update_repair_change_group(group_id, status="conflict" if conflict else "rolled_back")
-        except Exception:
-            logger.exception("无法更新整组修复终态：%s", group_id)
+        if tracking_repair and store is not None:
+            try:
+                store.update_repair_change_group(group_id, status="conflict" if conflict else "rolled_back")
+            except Exception:
+                logger.exception("无法更新整组修复终态：%s", group_id)
         return f"整组写入失败：{type(exc).__name__}: {exc}。" + "；".join(reports)
 
 

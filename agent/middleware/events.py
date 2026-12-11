@@ -121,8 +121,6 @@ def _close_repair(session: object | None, status: str, message: str) -> None:
 def _repair_error(ctx: object, name: str, args: dict[str, Any]) -> str:
     session = getattr(ctx, "repair_session", None)
     if session is None:
-        if name == "edit_files":
-            return "整组编辑只能从已记录的失败检查进入。"
         return ""
     if session.terminal_status:
         # 修复已经结束时，模型仍可把运行内 Todo 标记完成；它没有文件副作用。

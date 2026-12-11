@@ -142,3 +142,48 @@ def test_consecutive_tool_failure_circuit_breaker(tmp_path):
     assert getattr(ok_res, "status", None) != "error"
     assert ctx.consecutive_tool_failures == 0
     assert ctx.same_tool_failures == 0
+
+
+def test_edit_files_works_in_normal_session_without_repair_session(tmp_path, monkeypatch):
+    from agent.middleware.events import _repair_error
+    from agent.tools import edits as edits_mod
+
+    ws = tmp_path.resolve()
+    monkeypatch.setattr(files_mod, "SANDBOX", ws)
+    (ws / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "b.py").write_text("y = 2\n", encoding="utf-8")
+
+    ctx = AgentContext(workspace=ws, run_id="normal-run")
+    assert _repair_error(ctx, "edit_files", {"edits": []}) == ""
+
+    edits = [
+        {"path": "a.py", "old_text": "x = 1", "new_text": "x = 10"},
+        {"path": "b.py", "old_text": "y = 2", "new_text": "y = 20"},
+    ]
+    preview = edits_mod.prepare_approval_preview("edit_files", "call-normal-group", {"edits": edits}, ctx)
+    assert preview.error is None
+    assert len(preview.args["files"]) == 2
+    assert "+x = 10" in preview.args["diff"] and "+y = 20" in preview.args["diff"]
+
+    runtime = SimpleNamespace(context=ctx, tool_call_id="call-normal-group")
+    out = edits_mod.edit_files.func(edits=edits, runtime=runtime)
+    assert "已编辑整组 2 个文件" in out
+    assert (ws / "a.py").read_text(encoding="utf-8") == "x = 10\n"
+    assert (ws / "b.py").read_text(encoding="utf-8") == "y = 20\n"
+    assert len(ctx.edit_backup_ids["call-normal-group"]) == 2
+
+
+def test_plan_state_clears_equivalent_tool_failure_on_recovery():
+    from agent.context import PlanState
+
+    ps = PlanState()
+    ps.record_tool_receipt("edit_files", ok=False, message="rejected")
+    assert "edit_files" in ps.unresolved_failures
+
+    # 改用同类工具 edit_file 成功后，应清除 edit_files 的未解决失败记录
+    ps.record_tool_receipt("edit_file", ok=True)
+    assert not ps.unresolved_failures
+
+    _, err = ps.apply_model_todos([{"id": "s1", "content": "修改源码", "status": "completed"}])
+    assert err is None
+
