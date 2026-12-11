@@ -514,6 +514,12 @@ class AgentContext:
     # 由运行时入口注入；工具和中间件优先使用它，未注入时由 resolve_runtime_store 兜底。
     runtime_store: Any = field(default=None, repr=False, compare=False)
     plan_state: PlanState = field(default_factory=PlanState, repr=False, compare=False)
+    # 改后验证闸门（Verify-after-Edit）：记录本轮修改过的源码文件，
+    # 在 run_command 验证通过前阻止模型直接宣布完成。
+    verify_after_edit: bool = field(default=False, repr=False, compare=False)
+    edited_code_files: list[str] = field(default_factory=list, repr=False, compare=False)
+    pending_verify_after_edit: bool = field(default=False, repr=False, compare=False)
+    verify_gate_reminded: bool = field(default=False, repr=False, compare=False)
     # 审批等待中的工具调用。取消可在图提交 ToolMessage 前中断流消费器；
     # 此字段让消费器在关闭流后补偿持久化对应结果，避免污染会话协议。
     pending_approval_tool_call: dict[str, str] | None = field(

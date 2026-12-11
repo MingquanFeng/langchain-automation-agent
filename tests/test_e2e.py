@@ -226,6 +226,16 @@ def test_tool_is_callable(tool, tmp_path, monkeypatch):
             "headers": {"Authorization": "${PROBE_MCP_TOKEN}"},
             "enabled": False,
         })
+    elif tool.name == "code_outline":
+        result = tool.invoke({"path": "missing.py"})
+    elif tool.name == "batch_search_text":
+        result = tool.invoke({"queries": ["probe"]})
+    elif tool.name == "git_status":
+        result = tool.invoke({})
+    elif tool.name == "git_diff":
+        result = tool.invoke({})
+    elif tool.name == "git_log":
+        result = tool.invoke({})
     elif tool.name in {"edit_file", "edit_files", "restore_file_backup"}:
         if tool.name == "edit_files":
             args["edits"] = [{"path": "probe.txt", "old_text": "hello", "new_text": "world"}]

@@ -83,6 +83,21 @@ from ..workspace import workspace_scope
 # 客户端要完整结果的话，让它自己去查文件。
 RESULT_PREVIEW_LIMIT = 500
 _REPAIR_EXTENSIONS = frozenset({".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".c", ".h", ".cc", ".cpp", ".rs", ".go", ".java", ".kt", ".swift", ".rb", ".php", ".cs", ".vue", ".svelte", ".html", ".css", ".scss", ".sass", ".less"})
+
+
+def _extract_edited_code_paths(name: str, args: dict[str, Any]) -> list[str]:
+    candidates: list[str] = []
+    if name in {"edit_file", "write_file"}:
+        p = args.get("path")
+        if isinstance(p, str) and p.strip():
+            candidates.append(p.strip())
+    elif name == "edit_files":
+        raw_edits = args.get("edits")
+        if isinstance(raw_edits, list):
+            for item in raw_edits:
+                if isinstance(item, dict) and isinstance(item.get("path"), str):
+                    candidates.append(item["path"].strip())
+    return [p for p in candidates if any(p.lower().endswith(ext) for ext in _REPAIR_EXTENSIONS)]
 _REPAIR_BLOCKED_PARTS = frozenset({".github", ".gitlab", "alembic", "deploy", "deployment", "infra", "migrations", "migration", "terraform"})
 # 明确标记为故意失败的 QA 夹具没有可修复缺陷；防止模型把夹具改绿或绕改其他文件。
 _INTENTIONAL_FAILURE_MARKERS = ("QA 固定失败：用于验证三轮上限", "intentional failure fixture for repair limit")
@@ -303,6 +318,18 @@ class EventBridgeMiddleware(AgentMiddleware):
             return result
 
         cmd_ok = command_result is None or command_result.get("status") == "succeeded"
+        if ctx is not None:
+            if name in {"edit_file", "edit_files", "write_file"}:
+                code_paths = _extract_edited_code_paths(name, args)
+                if code_paths:
+                    ctx.pending_verify_after_edit = True
+                    ctx.verify_gate_reminded = False
+                    for cp in code_paths:
+                        if cp not in ctx.edited_code_files:
+                            ctx.edited_code_files.append(cp)
+            elif name == "run_command" and command_result is not None and command_result.get("status") == "succeeded":
+                ctx.pending_verify_after_edit = False
+                ctx.verify_gate_reminded = False
         self._record_plan_receipt(ctx, name, ok=cmd_ok)
         self._emit({
             "type": "tool.end",

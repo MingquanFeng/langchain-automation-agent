@@ -278,6 +278,7 @@ async def _launch_ws_run(
         workspace=workspace,
         notify_channel=RUNTIME.notify_channel,
         repair_session=repair_session,
+        verify_after_edit=True,
         on_call_record=store.record_run_call,
         runtime_store=store,
     )

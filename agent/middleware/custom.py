@@ -30,7 +30,7 @@ import uuid
 
 # AgentMiddleware：所有自定义中间件的基类。
 # AgentState：钩子拿到的状态对象，state["messages"] 是消息列表。
-from langchain.agents.middleware import AgentMiddleware, AgentState
+from langchain.agents.middleware import AgentMiddleware, AgentState, hook_config
 
 # AIMessage：模型的输出消息。
 # SystemMessage：系统提示词消息。
@@ -100,18 +100,50 @@ class TaskGateMiddleware(AgentMiddleware):
        写工具本身不会执行（pending tool call 是空的）。
     """
 
+    @hook_config(can_jump_to=["model"])
     def after_model(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
         """
-        模型这一轮输出之后、工具执行之前，检查有没有写操作。
+        模型这一轮输出之后、工具执行之前，检查有没有写操作或未验证的源码修改。
 
         返回 None 表示放行，什么都不做。
-        返回字典表示往消息列表里追加内容。
+        返回字典表示往消息列表里追加内容（或跳回 model 要求先验证）。
         """
         ctx = _ctx(runtime)
         # 只看最后一条消息：本轮模型刚输出的 tool_calls 一定在最后一条 AIMessage 上。
         messages = state.get("messages", [])
         last = messages[-1] if messages else None
         tool_calls = (last.tool_calls or []) if isinstance(last, AIMessage) else []
+        if not tool_calls and isinstance(last, AIMessage):
+            exec_mode = getattr(ctx, "execution_mode", "standard")
+            can_run_check = ctx.approval_handler is not None or exec_mode == "allow_all"
+            repair = getattr(ctx, "repair_session", None)
+            if repair is not None:
+                should_gate = (
+                    getattr(repair, "edited_since_check", False)
+                    and not getattr(repair, "terminal_status", None)
+                    and not getattr(ctx, "verify_gate_reminded", False)
+                )
+            else:
+                should_gate = (
+                    getattr(ctx, "verify_after_edit", False)
+                    and getattr(ctx, "pending_verify_after_edit", False)
+                    and not getattr(ctx, "verify_gate_reminded", False)
+                )
+            if exec_mode != "readonly" and can_run_check and should_gate:
+                ctx.verify_gate_reminded = True
+                files_hint = "、".join(getattr(ctx, "edited_code_files", [])[-5:]) or "源码文件"
+                return {
+                    "messages": [
+                        HumanMessage(
+                            content=(
+                                f"[改后验证闸门] 你刚刚修改了 {files_hint}，但尚未运行并观察到检查通过结果。"
+                                "请先调用 `run_command` 运行对应的单元测试或静态检查，确认通过后再总结交付。"
+                            )
+                        )
+                    ],
+                    "jump_to": "model",
+                }
+            return None
         blocked = []
         for tc in tool_calls:
             decision = decide_tool_permission(

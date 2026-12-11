@@ -475,6 +475,37 @@ def _run_audited_command(
     return None, status, exit_code, output
 
 
+_LOG_SUMMARY_LINE_RE = re.compile(
+    r"(?i)(^FAILED\b|^ERROR\b|AssertionError|^E\s+|Traceback|error\[E|error TS\d+|"
+    r"\bFAIL\b|ERR!|test result:|short test summary|\d+\s+(passed|failed|error|errors))"
+)
+
+
+def _summarize_command_output(output: str) -> str:
+    """对长测试/构建日志提取失败用例、报错栈与汇总行，保留尾部原文。"""
+    if not output:
+        return "（无输出）"
+    lines = output.splitlines()
+    if len(output) <= 2000 and len(lines) <= 40:
+        return output
+    key_lines: list[str] = []
+    for lineno, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if _LOG_SUMMARY_LINE_RE.search(stripped):
+            key_lines.append(f"L{lineno}: {stripped[:240]}")
+        if len(key_lines) >= 60:
+            break
+    tail = "\n".join(lines[-30:])
+    if len(tail) > 2000:
+        tail = tail[-2000:]
+    summary_block = "\n".join(key_lines) if key_lines else "（未匹配到显式失败/汇总行，请查看下方尾部日志）"
+    if len(summary_block) > 4000:
+        summary_block = summary_block[:4000] + "\n…[摘要已截断]"
+    return f"[结构化日志摘要 · 共 {len(lines)} 行]\n{summary_block}\n\n[尾部日志]\n{tail}"
+
+
 @tool(parse_docstring=True)
 def run_command(
     argv: list[str],
@@ -524,10 +555,11 @@ def run_command(
         "工作目录中的 pytest.py 不参与本次模块查找。"
         if "-I" in normalized_argv else ""
     )
+    formatted_output = _summarize_command_output(output)
     return (
         f"命令{label}（退出码 {exit_code}）：\n"
         f"实际执行参数：{execution}\n工作目录：{preview['cwd']}{isolation}\n"
-        f"输出：\n{output or '（无输出）'}"
+        f"输出：\n{formatted_output}"
     )
 
 
