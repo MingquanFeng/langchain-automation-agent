@@ -240,6 +240,18 @@ class EventBridgeMiddleware(AgentMiddleware):
         ctx = getattr(runtime, "context", None)
         check_cancelled(ctx)
 
+        if ctx is not None:
+            max_total = getattr(ctx, "max_consecutive_tool_failures", 5)
+            max_same = getattr(ctx, "max_same_tool_failures", 3)
+            if max_total > 0 and getattr(ctx, "consecutive_tool_failures", 0) >= max_total:
+                msg = f"本轮工具已连续失败 {ctx.consecutive_tool_failures} 次，触发防死循环熔断；请停止调用工具并向用户说明当前阻塞点。"
+                self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": msg})
+                return ToolMessage(content=msg, name=name, tool_call_id=call_id, status="error")
+            if max_same > 0 and getattr(ctx, "last_failed_tool", "") == name and getattr(ctx, "same_tool_failures", 0) >= max_same:
+                msg = f"工具 `{name}` 已连续失败 {ctx.same_tool_failures} 次，触发防死循环熔断；请换用其他方案或向用户说明阻塞原因。"
+                self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": msg})
+                return ToolMessage(content=msg, name=name, tool_call_id=call_id, status="error")
+
         if blocked := self._check_single_attempt_quota(ctx, name, call_id):
             self._record_plan_receipt(ctx, name, ok=False, message=str(blocked.content))
             return blocked
@@ -286,6 +298,7 @@ class EventBridgeMiddleware(AgentMiddleware):
                 ):
                     _close_repair(session, "cancelled", "修复已停止：用户取消了任务。")
                 self._record_plan_receipt(ctx, name, ok=False, message=f"{type(exc).__name__}: {exc}")
+                self._record_tool_failure(ctx, name)
                 self._emit({
                     "type": "tool.error",
                     "name": name,
@@ -306,6 +319,7 @@ class EventBridgeMiddleware(AgentMiddleware):
         backup_ids = getattr(ctx, "edit_backup_ids", {}).pop(call_id, None)
         if getattr(result, "status", None) == "error":
             self._record_plan_receipt(ctx, name, ok=False, message=str(getattr(result, "content", "")))
+            self._record_tool_failure(ctx, name)
             self._emit({
                 "type": "tool.error",
                 "name": name,
@@ -318,6 +332,7 @@ class EventBridgeMiddleware(AgentMiddleware):
             return result
 
         cmd_ok = command_result is None or command_result.get("status") == "succeeded"
+        self._reset_tool_failures(ctx)
         if ctx is not None:
             if name in {"edit_file", "edit_files", "write_file"}:
                 code_paths = _extract_edited_code_paths(name, args)
@@ -343,6 +358,22 @@ class EventBridgeMiddleware(AgentMiddleware):
             **_repair_payload(session),
         })
         return result
+
+    @staticmethod
+    def _record_tool_failure(ctx: object | None, name: str) -> None:
+        if ctx is None or not hasattr(ctx, "consecutive_tool_failures"):
+            return
+        ctx.consecutive_tool_failures += 1
+        ctx.same_tool_failures = (ctx.same_tool_failures + 1) if getattr(ctx, "last_failed_tool", "") == name else 1
+        ctx.last_failed_tool = name
+
+    @staticmethod
+    def _reset_tool_failures(ctx: object | None) -> None:
+        if ctx is None or not hasattr(ctx, "consecutive_tool_failures"):
+            return
+        ctx.consecutive_tool_failures = 0
+        ctx.same_tool_failures = 0
+        ctx.last_failed_tool = ""
 
     def _check_single_attempt_quota(self, ctx: object | None, name: str, call_id: str) -> ToolMessage | None:
         """强制单次命令或单次依赖安装的原子调用上限。"""

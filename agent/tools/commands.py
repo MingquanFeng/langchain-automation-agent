@@ -33,6 +33,16 @@ MAX_TIMEOUT_SECONDS = 300
 MAX_OUTPUT_BYTES = 64 * 1024
 _ALLOWED_NPM_SCRIPTS = frozenset({"test", "lint", "build", "check", "format:check", "format-check"})
 _CARGO_SUBCOMMANDS = frozenset({"check", "test", "build", "clippy"})
+_RUFF_BLOCKED_FLAGS = frozenset({"--fix", "--fix-only", "--unsafe-fixes", "--add-noqa"})
+_MYPY_BLOCKED_FLAGS = frozenset({"--python-executable", "--install-types", "--non-interactive"})
+_TSC_BLOCKED_FLAGS = frozenset({"--watch", "-w", "--outDir", "--outFile", "--declarationDir"})
+_ESLINT_BLOCKED_FLAGS = frozenset({"--fix", "--fix-dry-run", "--fix-type", "--output-file", "-o"})
+_DECLARED_CHECK_BLOCKED_BINS = frozenset({
+    "sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "pwsh", "powershell", "cmd",
+    "python", "python3", "node", "deno", "bun", "ruby", "perl", "php",
+    "env", "sudo", "su", "xargs", "curl", "wget", "rm", "mv", "cp", "chmod", "chown",
+})
+_DECLARED_CHECK_BIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _NODE_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
 _PACKAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 _PACKAGE_VERSION = re.compile(r"[0-9][A-Za-z0-9.!+_-]{0,63}")
@@ -159,6 +169,61 @@ def _project_venv_python(project_root: Path | None, name: str) -> Path | None:
     return None
 
 
+def _validate_path_args(
+    args: list[str],
+    resolved_cwd: Path,
+    root: Path,
+    *,
+    label: str,
+    blocked_flags: frozenset[str] = frozenset(),
+) -> None:
+    """校验命令参数中的路径不越界，并拦截显式禁止的写/执行标志。"""
+    for arg in args:
+        if arg.startswith("-"):
+            flag_name = arg.split("=", 1)[0]
+            if flag_name in blocked_flags:
+                raise CommandValidationError(f"{label} 不允许使用参数 {flag_name}。")
+            continue
+        candidate = (resolved_cwd / arg).resolve()
+        if not candidate.is_relative_to(root):
+            raise CommandValidationError(f"{label} 路径必须位于当前工作目录内。")
+
+
+def _load_project_declared_checks(root: Path) -> list[list[str]]:
+    """读取项目 `.axu/checks.json` 中声明的扩展只读检查白名单。"""
+    config_path = root / ".axu" / "checks.json"
+    if not config_path.is_file() or config_path.is_symlink():
+        return []
+    try:
+        if config_path.stat().st_size > 32 * 1024:
+            return []
+        payload = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+
+    raw_items: list[object] = []
+    if isinstance(payload.get("checks"), list):
+        for entry in payload["checks"]:
+            if isinstance(entry, dict) and isinstance(entry.get("argv"), list):
+                raw_items.append(entry["argv"])
+    if isinstance(payload.get("allowed_commands"), list):
+        raw_items.extend(payload["allowed_commands"])
+
+    declared: list[list[str]] = []
+    for item in raw_items:
+        if not isinstance(item, list) or not (1 <= len(item) <= 16):
+            continue
+        if any(not isinstance(part, str) or not part or "\x00" in part or "\n" in part or "\r" in part for part in item):
+            continue
+        exe = item[0]
+        if not _DECLARED_CHECK_BIN_RE.fullmatch(exe) or exe in _DECLARED_CHECK_BLOCKED_BINS:
+            continue
+        declared.append(list(item))
+    return declared
+
+
 def _validate_argv(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[list[str], Path, str]:
     """校验结构化命令并返回规范化 argv、cwd 与命令类别。"""
     if not isinstance(argv, list) or not argv or any(not isinstance(item, str) or not item for item in argv):
@@ -198,22 +263,61 @@ def _validate_argv(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[lis
         isolated = command != "pytest" and len(argv) > 1 and argv[1] == "-I"
         suffix = argv[2:] if isolated else argv[1:]
         is_pytest = command == "pytest" or (len(suffix) >= 2 and suffix[:2] == ["-m", "pytest"])
-        if not is_pytest:
-            raise CommandValidationError("Python 仅允许 pytest 或 python -m pytest。")
+        is_ruff_mod = len(suffix) >= 2 and suffix[:2] == ["-m", "ruff"]
+        is_mypy_mod = len(suffix) >= 2 and suffix[:2] == ["-m", "mypy"]
+        if not (is_pytest or is_ruff_mod or is_mypy_mod):
+            raise CommandValidationError("Python 仅允许 pytest、ruff 或 mypy 只读检查。")
         if python_project is None:
-            raise CommandValidationError("当前工作目录未识别为 Python 项目，不能运行 pytest。")
+            raise CommandValidationError("当前工作目录未识别为 Python 项目，不能运行 Python 检查。")
+        if is_ruff_mod:
+            ruff_args = suffix[2:]
+            if not ruff_args or (ruff_args[0] != "check" and ruff_args[:2] != ["format", "--check"]):
+                raise CommandValidationError("ruff 仅允许 `ruff check` 或 `ruff format --check`。")
+            _validate_path_args(ruff_args[1:], resolved_cwd, root, label="ruff", blocked_flags=_RUFF_BLOCKED_FLAGS)
+            normalized = argv if isolated else [command, "-I", *argv[1:]]
+            return normalized, resolved_cwd, "python_lint"
+        if is_mypy_mod:
+            _validate_path_args(suffix[2:], resolved_cwd, root, label="mypy", blocked_flags=_MYPY_BLOCKED_FLAGS)
+            normalized = argv if isolated else [command, "-I", *argv[1:]]
+            return normalized, resolved_cwd, "python_typecheck"
         path_args = suffix if command == "pytest" else suffix[2:]
-        for arg in path_args:
-            if arg.startswith("-"):
-                continue
-            candidate = (resolved_cwd / arg).resolve()
-            if not candidate.is_relative_to(root):
-                raise CommandValidationError("pytest 路径必须位于当前工作目录内。")
+        _validate_path_args(path_args, resolved_cwd, root, label="pytest")
         # `python -m pytest` 默认把 cwd 放在 sys.path[0]。Agent 若先获批
         # 写入同名 pytest.py，就能借测试白名单执行任意代码。隔离模式忽略 cwd
         # 与 PYTHONPATH，仍保留已安装的 pytest 和项目测试路径。
         normalized = argv if command == "pytest" or isolated else [command, "-I", *argv[1:]]
         return normalized, resolved_cwd, "python_test"
+
+    if command == "ruff":
+        if python_project is None:
+            raise CommandValidationError("当前工作目录未识别为 Python 项目，不能运行 ruff。")
+        ruff_args = argv[1:]
+        if not ruff_args or (ruff_args[0] != "check" and ruff_args[:2] != ["format", "--check"]):
+            raise CommandValidationError("ruff 仅允许 `ruff check` 或 `ruff format --check`。")
+        _validate_path_args(ruff_args[1:], resolved_cwd, root, label="ruff", blocked_flags=_RUFF_BLOCKED_FLAGS)
+        return argv, resolved_cwd, "python_lint"
+
+    if command == "mypy":
+        if python_project is None:
+            raise CommandValidationError("当前工作目录未识别为 Python 项目，不能运行 mypy。")
+        _validate_path_args(argv[1:], resolved_cwd, root, label="mypy", blocked_flags=_MYPY_BLOCKED_FLAGS)
+        return argv, resolved_cwd, "python_typecheck"
+
+    if command == "tsc" or (command == "npx" and len(argv) >= 2 and argv[1] == "tsc"):
+        if _nearest_project_root(resolved_cwd, root, ("package.json", "tsconfig.json")) is None:
+            raise CommandValidationError("当前工作目录未识别为 TypeScript/Node 项目，不能运行 tsc。")
+        tsc_args = argv[2:] if command == "npx" else argv[1:]
+        if "--noEmit" not in tsc_args:
+            raise CommandValidationError("tsc 仅允许只读类型检查，必须包含 --noEmit。")
+        _validate_path_args(tsc_args, resolved_cwd, root, label="tsc", blocked_flags=_TSC_BLOCKED_FLAGS)
+        return argv, resolved_cwd, "node_typecheck"
+
+    if command == "eslint" or (command == "npx" and len(argv) >= 2 and argv[1] == "eslint"):
+        if _nearest_project_root(resolved_cwd, root, ("package.json",)) is None:
+            raise CommandValidationError("当前工作目录未识别为 Node 项目，不能运行 eslint。")
+        eslint_args = argv[2:] if command == "npx" else argv[1:]
+        _validate_path_args(eslint_args, resolved_cwd, root, label="eslint", blocked_flags=_ESLINT_BLOCKED_FLAGS)
+        return argv, resolved_cwd, "node_lint"
 
     if command == "npm" and len(argv) == 3 and argv[1] == "run":
         script = argv[2]
@@ -232,6 +336,15 @@ def _validate_argv(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[lis
             return argv, resolved_cwd, "rust_format_check"
         raise CommandValidationError("Cargo 只允许 check、test、build、clippy 或 fmt --check。")
 
+    for declared in _load_project_declared_checks(root):
+        if len(argv) >= len(declared) and argv[:len(declared)] == declared:
+            _validate_path_args(
+                argv[len(declared):], resolved_cwd, root,
+                label=declared[0],
+                blocked_flags=frozenset({"-c", "-e", "--eval", "--fix", "--fix-only"}),
+            )
+            return argv, resolved_cwd, "project_check"
+
     raise CommandValidationError("命令未在当前项目的开发白名单中。")
 
 
@@ -246,8 +359,13 @@ def prepare_command_preview(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
         return {"argv": []}, str(exc)
     required_executables = {
         "node_script": ("node", "npm"),
+        "node_typecheck": (normalized[0],),
+        "node_lint": (normalized[0],),
+        "python_lint": () if normalized[0] != "ruff" else ("ruff",),
+        "python_typecheck": () if normalized[0] != "mypy" else ("mypy",),
         "rust_check": ("cargo",),
         "rust_format_check": ("cargo",),
+        "project_check": (normalized[0],),
     }.get(category, ())
     environment_path = _safe_environment()["PATH"]
     for executable in required_executables:

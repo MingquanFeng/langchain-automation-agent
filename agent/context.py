@@ -520,6 +520,12 @@ class AgentContext:
     edited_code_files: list[str] = field(default_factory=list, repr=False, compare=False)
     pending_verify_after_edit: bool = field(default=False, repr=False, compare=False)
     verify_gate_reminded: bool = field(default=False, repr=False, compare=False)
+    # 连续工具失败熔断计数（P3 防死循环空转保护）。
+    consecutive_tool_failures: int = field(default=0, repr=False, compare=False)
+    last_failed_tool: str = field(default="", repr=False, compare=False)
+    same_tool_failures: int = field(default=0, repr=False, compare=False)
+    max_consecutive_tool_failures: int = field(default=5, repr=False, compare=False)
+    max_same_tool_failures: int = field(default=3, repr=False, compare=False)
     # 审批等待中的工具调用。取消可在图提交 ToolMessage 前中断流消费器；
     # 此字段让消费器在关闭流后补偿持久化对应结果，避免污染会话协议。
     pending_approval_tool_call: dict[str, str] | None = field(
