@@ -80,6 +80,67 @@ if let pdfPage = PDFPage(image: image) {{
     assert "超出允许范围" in outside_err
 
 
+def test_ocr_tesseract_fallback_on_non_macos(tmp_path, monkeypatch):
+    """非 macOS 平台检测 tesseract 与 pdftoppm 回退，缺失时给出清晰提示。"""
+    from agent.tools import ocr as ocr_mod
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    img = ws / "scan.png"
+    img.write_bytes(b"png-bytes")
+    pdf = ws / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    monkeypatch.setattr(files_mod, "SANDBOX", ws.resolve())
+    monkeypatch.setattr(ocr_mod.sys, "platform", "linux")
+
+    # 1. 无 tesseract 时明确提示安装
+    monkeypatch.setattr(ocr_mod.shutil, "which", lambda _name: None)
+    assert ocr_mod.ocr_backend() == "none"
+    assert ocr_mod.is_ocr_supported() is False
+    assert "Tesseract OCR" in ocr_document.invoke({"path": "scan.png"})
+
+    # 2. 有 tesseract 但无 pdftoppm：图片成功，PDF 提示需 poppler-utils
+    monkeypatch.setattr(
+        ocr_mod.shutil,
+        "which",
+        lambda name: "/usr/bin/tesseract" if name == "tesseract" else None,
+    )
+    assert ocr_mod.ocr_backend() == "tesseract"
+    assert ocr_mod.is_ocr_supported() is True
+
+    calls: list[list[str]] = []
+
+    def fake_run(argv, *, env):
+        calls.append(list(argv))
+        if "--list-langs" in argv:
+            return 0, "List of available languages in \"/usr/share/tessdata/\" (2):\nchi_sim\neng\n", "", False
+        if "pdftoppm" in argv[0]:
+            if "-upw" not in argv:
+                return 1, "", "Command Line Error: Incorrect password", False
+            prefix = ocr_mod.Path(argv[-1])
+            (prefix.parent / f"{prefix.name}-1.png").write_bytes(b"page1")
+            return 0, "", "", False
+        return 0, "识别结果 2026", "", False
+
+    monkeypatch.setattr(ocr_mod, "_run_interruptible", fake_run)
+    img_out = ocr_document.invoke({"path": "scan.png"})
+    assert "OCR 识别完成" in img_out
+    assert "识别结果 2026" in img_out
+    assert any("-l" in c and "chi_sim+eng" in c for c in calls)
+    assert "poppler-utils" in ocr_document.invoke({"path": "doc.pdf"})
+
+    # 3. 同时有 tesseract 与 pdftoppm：加密 PDF 密码校验与分页识别
+    monkeypatch.setattr(
+        ocr_mod.shutil,
+        "which",
+        lambda name: f"/usr/bin/{name}" if name in {"tesseract", "pdftoppm"} else None,
+    )
+    assert "已加密" in ocr_document.invoke({"path": "doc.pdf"})
+    pdf_out = ocr_document.invoke({"path": "doc.pdf", "password": "pw123"})
+    assert "OCR 识别完成" in pdf_out
+    assert "识别结果 2026" in pdf_out
+
+
 def test_install_external_skill_validation_and_default_disabled(tmp_path, monkeypatch):
     """外部 Skill 安装仅允许受控 URL，安装后默认停用，显式启用后生效。"""
     app_home = tmp_path / "app_home"

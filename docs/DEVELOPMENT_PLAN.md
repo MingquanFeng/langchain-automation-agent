@@ -113,3 +113,4 @@ P3-1 首个门槛样本：以公开仓库指定版本的源码核对为固定任
   - `agent/memory.py`、`agent/tools/memories.py`、`runtime/routes_memories.py` 及工作台新增 `experience` 任务经验类型与敏感凭据写入拦截；
   - `runtime/storage.py` 新增 `task_items` 与独立 `artifacts` 实体表及级联清理，`runtime/ws.py` 终态自动同步，`runtime/routes_history.py` 新增 `GET /runs/{run_id}/tasks` 并升级 `GET /artifacts`；
   - 新增 `tests/test_knowledge_and_experience.py`、`tests/test_storage_entities.py` 及 `tests/test_specialized_and_adversarial.py`（覆盖 Excel/Word/PDF/SVG 图表/网页研究 SSRF 与 Prompt Injection/外传/记忆投毒对抗）。
+- 2026-12-11 非 macOS 平台 OCR 回退补齐：`agent/tools/ocr.py` 新增 `ocr_backend()` 与基于系统 `tesseract`（图片）及 `pdftoppm`（扫描/加密 PDF）的跨平台 OCR 回退，Linux 下自动复用 `bwrap` 沙箱隔离并统一支持运行级硬中断；`tests/test_ocr_and_skill_install.py` 已补齐离线回退单测，非 macOS 真实主机实测仍待对应系统完成。

@@ -1,7 +1,9 @@
-"""受控本地 OCR 工具（基于 macOS 原生 Vision + PDFKit）。
+"""受控本地 OCR 工具（macOS 原生 Vision + PDFKit，非 macOS 回退 Tesseract）。
 
-支持读取扫描图片（PNG/JPG/TIFF/HEIC/WEBP/BMP）与扫描型/加密 PDF，
-在 sandbox-exec 隔离下调用系统 /usr/bin/swift 执行本地文字识别，零第三方 Python 依赖。
+支持读取扫描图片（PNG/JPG/TIFF/HEIC/WEBP/BMP）与扫描型/加密 PDF：
+- macOS：在 sandbox-exec 隔离下调用系统 /usr/bin/swift 执行 Vision/PDFKit 本地识别；
+- Linux / Windows：检测系统 tesseract（图片）与 pdftoppm（扫描/加密 PDF），
+  在 Linux 下自动复用 bwrap 沙箱，零新增 Python 第三方依赖。
 """
 
 from __future__ import annotations
@@ -9,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -16,7 +19,14 @@ import time
 from langchain_core.tools import tool
 
 from ..context import TaskCancelledError, check_cancelled, get_current_context
-from ..sandbox import SANDBOX_EXEC_BIN, build_macos_sandbox_profile, default_deny_read_paths, is_os_sandbox_supported, sandbox_temp_dir
+from ..sandbox import (
+    SANDBOX_EXEC_BIN,
+    build_linux_bwrap_args,
+    default_deny_read_paths,
+    is_os_sandbox_supported,
+    sandbox_backend,
+    sandbox_temp_dir,
+)
 from . import files as files_mod
 from .commands import _terminate_process_group
 
@@ -114,9 +124,222 @@ if ext == "pdf" {
 """
 
 
+def ocr_backend() -> str:
+    """返回当前平台可用的本地 OCR 后端：macos-vision / tesseract / none。"""
+    if sys.platform == "darwin" and Path(_SWIFT_BIN).is_file():
+        return "macos-vision"
+    if shutil.which("tesseract"):
+        return "tesseract"
+    return "none"
+
+
 def is_ocr_supported() -> bool:
-    """当前平台是否支持基于 macOS Vision 的本地 OCR。"""
-    return sys.platform == "darwin" and Path(_SWIFT_BIN).is_file()
+    """当前平台是否支持本地 OCR（macOS Vision 或系统 Tesseract）。"""
+    return ocr_backend() != "none"
+
+
+def _minimal_ocr_env(temp_dir: Path) -> dict[str, str]:
+    env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "HOME": os.environ.get("HOME", ""),
+        "TMPDIR": str(temp_dir),
+    }
+    if os.name == "nt":
+        for key in ("SYSTEMROOT", "TEMP", "TMP"):
+            val = os.environ.get(key)
+            if val:
+                env[key] = val
+    return env
+
+
+def _wrap_sandbox_argv(raw_argv: list[str], *, workspace: Path, temp_dir: Path) -> list[str]:
+    if not is_os_sandbox_supported():
+        return raw_argv
+    backend = sandbox_backend()
+    if backend == "macos-sandbox-exec":
+        # Vision/CoreML 需要系统级 Metal/XPC 缓存目录，保留系统写缓存同时禁网并禁读敏感目录。
+        deny_reads = "\n".join(
+            f'    (subpath "{str(p).replace(chr(92), chr(92)*2).replace(chr(34), chr(92)+chr(34))}")'
+            for p in default_deny_read_paths(workspace)
+        )
+        profile = "(version 1)\n(allow default)\n(deny network*)\n"
+        if deny_reads:
+            profile += f"(deny file-read*\n{deny_reads}\n)\n"
+        return [SANDBOX_EXEC_BIN, "-p", profile, *raw_argv]
+    if backend == "linux-bwrap":
+        return build_linux_bwrap_args(
+            raw_argv,
+            workspace=workspace,
+            temp_dir=temp_dir,
+            allow_network=False,
+        )
+    return raw_argv
+
+
+def _run_interruptible(argv: list[str], *, env: dict[str, str]) -> tuple[int, str, str, bool]:
+    """在支持运行级取消与超时的受控子进程中执行 OCR 相关命令。"""
+    ctx = get_current_context()
+    check_cancelled(ctx)
+    process = subprocess.Popen(
+        argv,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=os.name == "posix",
+    )
+    unregister_abort = (
+        ctx.register_abort(lambda: _terminate_process_group(process))
+        if ctx is not None
+        else (lambda: None)
+    )
+    deadline = time.monotonic() + _OCR_TIMEOUT_SECONDS
+    timed_out = False
+    try:
+        while process.poll() is None:
+            check_cancelled(ctx)
+            if time.monotonic() >= deadline:
+                timed_out = True
+                _terminate_process_group(process)
+                break
+            time.sleep(0.05)
+        check_cancelled(ctx)
+        stdout_bytes, stderr_bytes = process.communicate(timeout=2)
+    except TaskCancelledError:
+        _terminate_process_group(process)
+        raise
+    except subprocess.TimeoutExpired:
+        _terminate_process_group(process)
+        stdout_bytes, stderr_bytes = process.communicate(timeout=2)
+    finally:
+        unregister_abort()
+        if process.poll() is None:
+            _terminate_process_group(process)
+
+    return (
+        int(process.returncode if process.returncode is not None else -1),
+        stdout_bytes.decode("utf-8", errors="replace"),
+        stderr_bytes.decode("utf-8", errors="replace"),
+        timed_out,
+    )
+
+
+def _format_ocr_pages(pages: list[dict[str, object]], *, total_pages: int, offset: int) -> str:
+    if not pages:
+        return f"文档共 {total_pages} 页，当前页码范围无内容（offset={offset}）。"
+    chunks: list[str] = []
+    for item in pages:
+        page_no = item.get("page", "?")
+        text = str(item.get("text") or "").strip() or "（本页未识别到文字）"
+        chunks.append(f"--- 第 {page_no} 页 ---\n{text}")
+    body = "\n\n".join(chunks)
+    if len(body.encode("utf-8")) > files_mod.MAX_READ_BYTES:
+        body = body.encode("utf-8")[:files_mod.MAX_READ_BYTES].decode("utf-8", errors="ignore") + "\n[输出已截断]"
+    header = f"OCR 识别完成（共 {total_pages} 页，本次第 {offset + 1}-{min(total_pages, offset + len(pages))} 页）："
+    return f"{header}\n{body}"
+
+
+def _tesseract_lang_args(tesseract_bin: str, *, env: dict[str, str]) -> list[str]:
+    try:
+        rc, out, _err, timed_out = _run_interruptible([tesseract_bin, "--list-langs"], env=env)
+    except OSError:
+        return []
+    if timed_out or rc != 0:
+        return []
+    langs = {line.strip() for line in out.splitlines() if line.strip() and not line.startswith("List of available")}
+    if "chi_sim" in langs and "eng" in langs:
+        return ["-l", "chi_sim+eng"]
+    if "chi_sim" in langs:
+        return ["-l", "chi_sim"]
+    if "eng" in langs:
+        return ["-l", "eng"]
+    return []
+
+
+def _run_tesseract_ocr(
+    target: Path,
+    *,
+    offset: int,
+    limit: int,
+    password: str,
+) -> str:
+    tesseract_bin = shutil.which("tesseract")
+    if not tesseract_bin:
+        return "当前平台未检测到原生 OCR 或 tesseract；请安装 Tesseract OCR 后重试。"
+    bounded_limit = max(1, min(limit, _MAX_PDF_PAGES_PER_CALL))
+    workspace = files_mod.workspace_root()
+
+    with sandbox_temp_dir("axu-ocr-") as temp_dir:
+        env = _minimal_ocr_env(temp_dir)
+        lang_args = _tesseract_lang_args(tesseract_bin, env=env)
+
+        if target.suffix.lower() != ".pdf":
+            raw_argv = [tesseract_bin, str(target), "stdout", *lang_args]
+            try:
+                rc, stdout_text, stderr_text, timed_out = _run_interruptible(
+                    _wrap_sandbox_argv(raw_argv, workspace=workspace, temp_dir=temp_dir),
+                    env=env,
+                )
+            except OSError as exc:
+                return f"无法启动 OCR：{type(exc).__name__}: {exc}"
+            if timed_out:
+                return f"OCR 识别超时（超过 {_OCR_TIMEOUT_SECONDS} 秒），请减小 limit 分页重试。"
+            if rc != 0:
+                return (stderr_text or stdout_text or "").strip() or f"OCR 执行失败（退出码 {rc}）。"
+            return _format_ocr_pages([{"page": 1, "text": stdout_text}], total_pages=1, offset=0)
+
+        pdftoppm_bin = shutil.which("pdftoppm")
+        if not pdftoppm_bin:
+            return "非 macOS 平台识别扫描 PDF 需要安装 poppler-utils (pdftoppm) 与 tesseract。"
+
+        prefix = temp_dir / "page"
+        render_argv = [
+            pdftoppm_bin,
+            "-png",
+            "-r", "150",
+            "-f", str(offset + 1),
+            "-l", str(offset + bounded_limit),
+        ]
+        if password:
+            render_argv.extend(["-upw", password])
+        render_argv.extend([str(target), str(prefix)])
+
+        try:
+            rc, stdout_text, stderr_text, timed_out = _run_interruptible(
+                _wrap_sandbox_argv(render_argv, workspace=workspace, temp_dir=temp_dir),
+                env=env,
+            )
+        except OSError as exc:
+            return f"无法启动 PDF 渲染：{type(exc).__name__}: {exc}"
+        if timed_out:
+            return f"OCR 识别超时（超过 {_OCR_TIMEOUT_SECONDS} 秒），请减小 limit 分页重试。"
+        if rc != 0:
+            err = (stderr_text or stdout_text or "").strip()
+            if "password" in err.lower() or "incorrect" in err.lower():
+                return "PDF 已加密，请提供正确的 password 参数后再试。"
+            return err or f"PDF 渲染失败（退出码 {rc}）。"
+
+        rendered = sorted(temp_dir.glob("page-*.png"))
+        if not rendered:
+            return f"文档当前页码范围无内容（offset={offset}）。"
+
+        pages: list[dict[str, object]] = []
+        for idx, png_path in enumerate(rendered):
+            raw_argv = [tesseract_bin, str(png_path), "stdout", *lang_args]
+            try:
+                rc, stdout_text, stderr_text, timed_out = _run_interruptible(
+                    _wrap_sandbox_argv(raw_argv, workspace=workspace, temp_dir=temp_dir),
+                    env=env,
+                )
+            except OSError as exc:
+                return f"无法启动 OCR：{type(exc).__name__}: {exc}"
+            if timed_out:
+                return f"OCR 识别超时（超过 {_OCR_TIMEOUT_SECONDS} 秒），请减小 limit 分页重试。"
+            if rc != 0:
+                return (stderr_text or stdout_text or "").strip() or f"OCR 执行失败（退出码 {rc}）。"
+            pages.append({"page": offset + idx + 1, "text": stdout_text})
+
+        return _format_ocr_pages(pages, total_pages=offset + len(pages), offset=offset)
 
 
 def run_local_ocr(
@@ -126,13 +349,15 @@ def run_local_ocr(
     limit: int = 5,
     password: str = "",
 ) -> str:
-    """在 sandbox-exec 隔离下调用系统 Swift Vision/PDFKit 识别图片或 PDF。"""
+    """在受控沙箱隔离下调用本地 OCR 识别图片或 PDF。"""
     if not is_ocr_supported():
-        return "当前平台不支持原生 OCR（仅 macOS 可用）。"
+        return "当前平台未检测到原生 OCR 或 tesseract；请安装 Tesseract OCR 后重试。"
     if offset < 0:
         return "offset 不能为负数。"
-    bounded_limit = max(1, min(limit, _MAX_PDF_PAGES_PER_CALL))
+    if not (sys.platform == "darwin" and Path(_SWIFT_BIN).is_file()):
+        return _run_tesseract_ocr(target, offset=offset, limit=limit, password=password)
 
+    bounded_limit = max(1, min(limit, _MAX_PDF_PAGES_PER_CALL))
     with sandbox_temp_dir("axu-ocr-") as temp_dir:
         script_path = temp_dir / "ocr.swift"
         script_path.write_text(_SWIFT_OCR_SCRIPT, encoding="utf-8")
@@ -144,72 +369,24 @@ def run_local_ocr(
             str(bounded_limit),
             password,
         ]
-        if is_os_sandbox_supported():
-            # Vision/CoreML 需要系统级 Metal/XPC 缓存目录，保留系统写缓存同时禁网并禁读敏感目录。
-            deny_reads = "\n".join(
-                f'    (subpath "{str(p).replace(chr(92), chr(92)*2).replace(chr(34), chr(92)+chr(34))}")'
-                for p in default_deny_read_paths(files_mod.workspace_root())
-            )
-            profile = f"(version 1)\n(allow default)\n(deny network*)\n"
-            if deny_reads:
-                profile += f"(deny file-read*\n{deny_reads}\n)\n"
-            sandbox_argv = [SANDBOX_EXEC_BIN, "-p", profile, *raw_argv]
-        else:
-            sandbox_argv = raw_argv
-        env = {
-            "PATH": os.environ.get("PATH", os.defpath),
-            "HOME": os.environ.get("HOME", ""),
-            "TMPDIR": str(temp_dir),
-        }
-        ctx = get_current_context()
-        check_cancelled(ctx)
+        sandbox_argv = _wrap_sandbox_argv(
+            raw_argv,
+            workspace=files_mod.workspace_root(),
+            temp_dir=temp_dir,
+        )
         try:
-            process = subprocess.Popen(
+            rc, stdout_text, stderr_text, timed_out = _run_interruptible(
                 sandbox_argv,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=os.name == "posix",
+                env=_minimal_ocr_env(temp_dir),
             )
         except OSError as exc:
             return f"无法启动 OCR：{type(exc).__name__}: {exc}"
 
-        unregister_abort = (
-            ctx.register_abort(lambda: _terminate_process_group(process))
-            if ctx is not None
-            else (lambda: None)
-        )
-        deadline = time.monotonic() + _OCR_TIMEOUT_SECONDS
-        timed_out = False
-        try:
-            while process.poll() is None:
-                check_cancelled(ctx)
-                if time.monotonic() >= deadline:
-                    timed_out = True
-                    _terminate_process_group(process)
-                    break
-                time.sleep(0.05)
-            check_cancelled(ctx)
-            stdout_bytes, stderr_bytes = process.communicate(timeout=2)
-        except TaskCancelledError:
-            _terminate_process_group(process)
-            raise
-        except subprocess.TimeoutExpired:
-            _terminate_process_group(process)
-            stdout_bytes, stderr_bytes = process.communicate(timeout=2)
-        finally:
-            unregister_abort()
-            if process.poll() is None:
-                _terminate_process_group(process)
-
     if timed_out:
         return f"OCR 识别超时（超过 {_OCR_TIMEOUT_SECONDS} 秒），请减小 limit 分页重试。"
-    stdout_text = stdout_bytes.decode("utf-8", errors="replace")
-    stderr_text = stderr_bytes.decode("utf-8", errors="replace")
-    if process.returncode != 0:
+    if rc != 0:
         err = (stderr_text or stdout_text or "").strip()
-        return err or f"OCR 执行失败（退出码 {process.returncode}）。"
+        return err or f"OCR 执行失败（退出码 {rc}）。"
 
     try:
         payload = json.loads(stdout_text.strip() or "{}")
@@ -218,19 +395,7 @@ def run_local_ocr(
 
     total_pages = int(payload.get("total_pages") or 0)
     pages = payload.get("pages") or []
-    if not pages:
-        return f"文档共 {total_pages} 页，当前页码范围无内容（offset={offset}）。"
-
-    chunks: list[str] = []
-    for item in pages:
-        page_no = item.get("page", "?")
-        text = str(item.get("text") or "").strip() or "（本页未识别到文字）"
-        chunks.append(f"--- 第 {page_no} 页 ---\n{text}")
-    body = "\n\n".join(chunks)
-    if len(body.encode("utf-8")) > files_mod.MAX_READ_BYTES:
-        body = body.encode("utf-8")[:files_mod.MAX_READ_BYTES].decode("utf-8", errors="ignore") + "\n[输出已截断]"
-    header = f"OCR 识别完成（共 {total_pages} 页，本次第 {offset + 1}-{min(total_pages, offset + len(pages))} 页）："
-    return f"{header}\n{body}"
+    return _format_ocr_pages(pages, total_pages=total_pages, offset=offset)
 
 
 @tool(parse_docstring=True)
