@@ -71,6 +71,7 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     "git_status": "read_only",
     "git_diff": "read_only",
     "git_log": "read_only",
+    "explore_codebase": "read_only",
 
     # 长期记忆写入：不修改项目文件，但会改变跨会话持久状态。
     "save_memory": "persistent_state_write",

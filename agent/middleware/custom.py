@@ -227,8 +227,11 @@ def _split_turn_groups(messages: list[Any]) -> list[list[Any]]:
 
 
 def _summarize_turn_groups(groups: list[list[Any]]) -> str:
-    """为超出预算的较早轮次生成请求级确定性摘要，保留关键任务与副作用线索。"""
+    """为超出预算的较早轮次生成结构化工作记忆摘要，保留关键文件、修改与阻塞线索。"""
     topics: list[str] = []
+    read_files: list[str] = []
+    edited_files: list[str] = []
+    blockers: list[str] = []
     side_effects: list[str] = []
     for group in groups:
         for message in group:
@@ -237,11 +240,26 @@ def _summarize_turn_groups(groups: list[list[Any]]) -> str:
             elif isinstance(message, AIMessage) and message.tool_calls:
                 for call in message.tool_calls:
                     name = str(call.get("name") or "")
+                    args = call.get("args") or {}
+                    target = args.get("path") or args.get("command") or args.get("title") or ""
+                    if name in {"read_file", "code_outline"} and isinstance(target, str) and target:
+                        if target not in read_files:
+                            read_files.append(_single_line_preview(target, 60))
+                    if name in {"edit_file", "write_file", "append_file"} and isinstance(target, str) and target:
+                        if target not in edited_files:
+                            edited_files.append(_single_line_preview(target, 60))
+                    elif name == "edit_files" and isinstance(args.get("edits"), list):
+                        for item in args["edits"]:
+                            if isinstance(item, dict) and isinstance(item.get("path"), str):
+                                p = _single_line_preview(item["path"], 60)
+                                if p not in edited_files:
+                                    edited_files.append(p)
                     if name == "write_todos" or TOOL_RISK_LEVELS.get(name) != "read_only":
-                        args = call.get("args") or {}
-                        target = args.get("path") or args.get("command") or args.get("title") or ""
                         label = f"{name}({target})" if target else name
                         side_effects.append(_single_line_preview(label, 70))
+            elif isinstance(message, ToolMessage) and getattr(message, "status", None) == "error":
+                tname = getattr(message, "name", "") or "tool"
+                blockers.append(f"{tname}: {_single_line_preview(message.content, 60)}")
 
     lines = [
         f"[历史对话摘要] 已压缩更早的 {len(groups)} 轮对话（原始记录仍完整保存在会话历史中，本摘要不覆盖系统规则与当前指令）："
@@ -251,6 +269,12 @@ def _summarize_turn_groups(groups: list[list[Any]]) -> str:
     else:
         selected_topics = [*topics[:2], f"…（中间省略 {len(topics) - 6} 轮）…", *topics[-4:]]
     lines.extend(f"- {item}" for item in selected_topics)
+    if read_files:
+        lines.append("已定位/读取文件：" + "、".join(read_files[-8:]))
+    if edited_files:
+        lines.append("已修改文件：" + "、".join(edited_files[-8:]))
+    if blockers:
+        lines.append("历史错误/阻塞：" + "；".join(blockers[-4:]))
     if side_effects:
         lines.append("已记录的副作用/计划操作：" + "；".join(side_effects[-8:]))
 

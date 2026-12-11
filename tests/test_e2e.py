@@ -236,6 +236,8 @@ def test_tool_is_callable(tool, tmp_path, monkeypatch):
         result = tool.invoke({})
     elif tool.name == "git_log":
         result = tool.invoke({})
+    elif tool.name == "explore_codebase":
+        result = tool.invoke({"task": ""})
     elif tool.name in {"edit_file", "edit_files", "restore_file_backup"}:
         if tool.name == "edit_files":
             args["edits"] = [{"path": "probe.txt", "old_text": "hello", "new_text": "world"}]
