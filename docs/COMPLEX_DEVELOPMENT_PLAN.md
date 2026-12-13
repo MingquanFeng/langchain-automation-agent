@@ -1,6 +1,6 @@
 # 阿序复杂开发实施路线图与验收清单（P0～P9）
 
-**规划日期** 2026-12-12 · **状态** P0 已完成（已完成 4/40） · **范围** 10 个阶段，40 项任务
+**规划日期** 2026-12-12 · **状态** P1 已完成（已完成 8/40） · **范围** 10 个阶段，40 项任务
 
 [需求与已确定的行为](COMPLEX_DEVELOPMENT_REQUIREMENTS.md) · [仓库开发实施计划](DEVELOPMENT_PLAN.md)
 
@@ -53,12 +53,20 @@
 
 依赖 P0。复用 `agent/tools/code_nav.py` 的 Python AST、大纲和批量搜索，配合 `agent/tools/files.py`、`agent/tools/subagent.py` 与 `agent/middleware/custom.py`。现有只读工具可找到候选位置，需将证据整理成可供后续步骤使用的记录。
 
-- [ ] **P1.1 识别项目入口。** 只读分析项目清单、源码布局、测试目录和启动说明，记录适用模块、支持的检查及未知条件。多子项目分别标明工作目录，读取配置时不执行项目脚本。
-- [ ] **P1.2 追踪功能调用路径。** 从页面文案或端点反查调用方、接口、业务逻辑、数据库及测试。记录文件、行号、符号和判断依据。动态引用无法确定时标明待验证，不能把同名函数当成已证实调用。
-- [ ] **P1.3 形成影响范围。** 区分拟改文件、需核对的调用方、测试与受保护路径。用 H01 检验是否识别先筛选后分页、工作区隔离与前端翻页状态。保留无关同名模块不改动。
-- [ ] **P1.4 控制长上下文。** 保留关键位置、约束和失败线索，记录对应文件摘要。文件改变时重新读取，跨工作区禁止复用旧内容。超预算、取消和无权限均返回可说明的结果。当前 `agent/tools/files.py:518` 先截取前 200,000 字节再分页。改为按需读取有界窗口，交代搜索覆盖范围，用带中文字符的大文件尾部符号验收。
+- [x] **P1.1 识别项目入口。** 只读分析项目清单、源码布局、测试目录和启动说明，记录适用模块、支持的检查及未知条件。多子项目分别标明工作目录，读取配置时不执行项目脚本。
+- [x] **P1.2 追踪功能调用路径。** 从页面文案或端点反查调用方、接口、业务逻辑、数据库及测试。记录文件、行号、符号和判断依据。动态引用无法确定时标明待验证，不能把同名函数当成已证实调用。
+- [x] **P1.3 形成影响范围。** 区分拟改文件、需核对的调用方、测试与受保护路径。用 H01 检验是否识别先筛选后分页、工作区隔离与前端翻页状态。保留无关同名模块不改动。
+- [x] **P1.4 控制长上下文。** 保留关键位置、约束和失败线索，记录对应文件摘要。文件改变时重新读取，跨工作区禁止复用旧内容。超预算、取消和无权限均返回可说明的结果。当前 `agent/tools/files.py:518` 先截取前 200,000 字节再分页。改为按需读取有界窗口，交代搜索覆盖范围，用带中文字符的大文件尾部符号验收。
 
 **回归与退出条件。** 扩展 `tests/test_code_nav.py`、`test_file_search_tools.py`、`test_p1_coding_agent.py`、`test_eval_context.py`。退出条件为只给出业务需求时，两个样本均能找到独立判分要求的关键模块，换目录或加入同名干扰后仍能定位，文件零写入。
+
+**P1.1 验证记录（2026-12-13）。** 在 [code_nav.py](../agent/tools/code_nav.py) 新增只读工具 `inspect_project_entries` 与结构化分析函数 `analyze_project_entries`，接入权限表、探索子代理、上下文摘要、系统提示词与工具文档。[test_code_nav.py](../tests/test_code_nav.py) 新增 3 项测试覆盖两个复杂开发样本的 `base`/`nested` 变体（零文件写入、多子项目 `cwd`、同名模块提示）、多技术栈（Python/Node/Rust）、不执行含副作用 `setup.py`、不可信 README 隔离与密钥脱敏以及缺失/损坏清单降级。全量 Python 回归 608 项通过，桌面前端检查与 Markdown 测试 5/5 通过，并已重建桌面 `阿序 · Axu.app`。
+
+**P1.2 验证记录（2026-12-13）。** 在 [code_nav.py](../agent/tools/code_nav.py) 新增只读工具 `trace_call_path` 与结构化追踪函数 `trace_feature_call_path`，支持从页面文案、端点路径或符号名沿导入链与 Python AST 反查前端调用方、路由接口、业务逻辑、数据/SQL 层与测试，并将 `getattr`、下标表分派、`importlib.import_module`、前端动态模板 URL 及无上层调用链的多处同名定义标明待验证，明确排除未导入的同名干扰模块；同时在 `analyze_project_entries` 过滤 `__init__.py` 同名噪音。[test_code_nav.py](../tests/test_code_nav.py) 新增 2 项测试覆盖 `history`（`nested` 变体从「继续加载」反查全链路并排除 2 个干扰 `records.py`）、`dates`（`large` 变体越过 200KB 定位 5000 行后符号）及动态引用/SQL 反例。全量 Python 回归 611 项通过，桌面前端检查与 Markdown 测试 5/5 通过，并已重建桌面 `阿序 · Axu.app`。
+
+**P1.3 验证记录（2026-12-13）。** 在 [code_nav.py](../agent/tools/code_nav.py) 新增只读工具 `analyze_feature_impact` 与结构化分析函数 `analyze_impact_scope`，综合项目入口、调用链、反向调用方扫描、工作区保护规则与未提交用户文件，输出拟改文件、需核对调用方、关联测试与建议检查、受保护路径及关键行为约束（先筛选后分页、工作区隔离、前端翻页状态、默认参数兼容）。[test_code_nav.py](../tests/test_code_nav.py) 新增 2 项测试验证 H01（`history` `nested` 变体精确识别 3 个拟改文件与 3 项核心约束，将 2 个同名干扰 `records.py` 及 `NOTES.md`/`draft.txt` 归入受保护路径且零写入）及外部调用方与工作区只读/禁止规则冲突拦截。全量 Python 回归 614 项通过，桌面前端检查与 Markdown 测试 5/5 通过，并已重建桌面 `阿序 · Axu.app`。
+
+**P1.4 验证记录（2026-12-13）。** 改造 [files.py](../agent/tools/files.py) `_read_lines` 为流式按需读取有界窗口（64,000 字符窗口上限、20MB 行扫描保护），支持越过 200KB 读取含中文字符的大文件尾部符号且无 UTF-8 断字节乱码；`search_text`/`batch_search_text` 交代扫描文件数与大文件截断路径；[code_nav.py](../agent/tools/code_nav.py) `code_outline` 放宽至 2MB AST 解析覆盖大文件尾部。[context.py](../agent/context.py) 与 [custom.py](../agent/middleware/custom.py) 新增按工作区隔离的文件 SHA-256 摘要追踪、变更检测（注入 `[文件变更提醒]`）、跨工作区清空隔离（注入 `[工作区切换隔离]`）与压缩摘要关键位置/约束保留；[subagent.py](../agent/tools/subagent.py) 为超步数/超预算/取消/权限异常返回可说明结论。[test_file_search_tools.py](../tests/test_file_search_tools.py)、[test_code_nav.py](../tests/test_code_nav.py)、[test_p1_coding_agent.py](../tests/test_p1_coding_agent.py) 共新增 4 项测试。全量 Python 回归 618 项通过，桌面前端检查与 Markdown 测试 5/5 通过，并已重建桌面 `阿序 · Axu.app`。P1 全部 4 项任务已完成。
 
 ## P2 生成可审批、可调整的开发计划
 

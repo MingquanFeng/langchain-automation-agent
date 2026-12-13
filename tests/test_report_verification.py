@@ -257,3 +257,5 @@ def test_is_file_write_request_ignores_negated_write_clauses() -> None:
     assert is_file_write_request("你现在写入文件需要审批吗/") is False
     assert is_file_write_request("写入文件需要授权吗？") is False
     assert is_file_write_request("读取 note_a.md 并生成报告 summary.md，不要修改原文件。") is True
+    assert is_file_write_request("只读定位 main.py，不修改文件。") is False
+    assert is_file_write_request("只读定位 main.py，不修改文件，然后生成报告 summary.md。") is True

@@ -45,7 +45,7 @@ def is_csv_report_request(instruction: str) -> bool:
 
 
 _NEGATED_WRITE_RE = re.compile(
-    r"(?:不要|不用|无需|不必|切勿|禁止|不能|不可|别|勿|do\s+not|don't|without)\s*"
+    r"(?:不要|不用|无需|不必|切勿|禁止|不能|不可|别|勿|不|do\s+not|don't|without)\s*"
     r"(?:再)?\s*(?:写入|保存|生成|创建|新建|修改|编辑|追加|删除|移动|复制|导出|write|save|create|edit|append|delete|move|copy)"
     r"[^，。；,.!?\n]*",
     re.I,

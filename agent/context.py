@@ -21,6 +21,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+import hashlib
+from pathlib import Path
 import threading
 
 # Literal：类型字面量。
@@ -127,7 +129,7 @@ class RepairSession:
 
 _TOOL_RECOVERY_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"edit_file", "edit_files", "write_file", "append_file", "restore_file_backup"}),
-    frozenset({"code_outline", "batch_search_text", "search_text", "search_files", "read_file"}),
+    frozenset({"inspect_project_entries", "trace_call_path", "analyze_feature_impact", "code_outline", "batch_search_text", "search_text", "search_files", "read_file"}),
     frozenset({"git_stage", "git_commit", "git_branch"}),
 )
 
@@ -550,10 +552,84 @@ class AgentContext:
     max_run_duration_seconds: int | None = field(default=None, repr=False, compare=False)
     abort_reason: str = field(default="", repr=False, compare=False)
     context_debug: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+    # 长上下文工作记忆：按工作区隔离的文件摘要、关键约束，文件变更时自动标脏要求重读。
+    observed_workspace: str = field(default="", repr=False, compare=False)
+    file_digests: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False, compare=False)
+    key_constraints: list[str] = field(default_factory=list, repr=False, compare=False)
     _abort_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     _abort_callbacks: dict[int, Callable[[], None]] = field(default_factory=dict, init=False, repr=False, compare=False)
     _abort_seq: int = field(default=0, init=False, repr=False, compare=False)
     _cleanup_callbacks: list[Callable[[], None]] = field(default_factory=list, init=False, repr=False, compare=False)
+
+    def sync_observation_workspace(self, workspace: Path | str | None) -> bool:
+        """校验当前工作区是否切换；跨工作区时清空旧文件摘要与约束，禁止复用旧内容。"""
+        ws_key = str(Path(workspace).expanduser().resolve()) if workspace else ""
+        if self.observed_workspace and ws_key and self.observed_workspace != ws_key:
+            self.file_digests.clear()
+            self.key_constraints.clear()
+            self.observed_workspace = ws_key
+            return True
+        if ws_key and not self.observed_workspace:
+            self.observed_workspace = ws_key
+        return False
+
+    @staticmethod
+    def _compute_file_digest(target: Path) -> str | None:
+        try:
+            if not target.is_file():
+                return None
+            h = hashlib.sha256()
+            with target.open("rb") as handle:
+                while chunk := handle.read(65_536):
+                    h.update(chunk)
+            return h.hexdigest()[:16]
+        except OSError:
+            return None
+
+    def record_file_digest(self, workspace: Path | str | None, rel_path: str) -> str | None:
+        """记录工作区内已读文件的 SHA-256 摘要，用于后续变更检测与长上下文压缩保留。"""
+        if not workspace or not rel_path:
+            return None
+        ws = Path(workspace).expanduser().resolve()
+        self.sync_observation_workspace(ws)
+        try:
+            target = (ws / rel_path).resolve()
+            if not target.is_relative_to(ws) or not target.is_file():
+                return None
+            rel = str(target.relative_to(ws))
+        except OSError:
+            return None
+        digest = self._compute_file_digest(target)
+        if digest is None:
+            return None
+        self.file_digests[rel] = {"sha256": digest, "workspace": str(ws)}
+        return digest
+
+    def detect_stale_files(self, workspace: Path | str | None) -> list[str]:
+        """比对已记录文件摘要与当前磁盘内容，返回已变化或被删除的文件路径列表。"""
+        if not workspace or not self.file_digests:
+            return []
+        ws = Path(workspace).expanduser().resolve()
+        if self.sync_observation_workspace(ws):
+            return []
+        stale: list[str] = []
+        for rel, meta in list(self.file_digests.items()):
+            if meta.get("workspace") != str(ws):
+                self.file_digests.pop(rel, None)
+                continue
+            current = self._compute_file_digest((ws / rel).resolve())
+            if current is None or current != meta.get("sha256"):
+                stale.append(rel)
+        return sorted(stale)
+
+    def record_constraint(self, note: str) -> None:
+        cleaned = " ".join((note or "").split()).strip()
+        if not cleaned:
+            return
+        if cleaned not in self.key_constraints:
+            self.key_constraints.append(cleaned[:160])
+            if len(self.key_constraints) > 10:
+                self.key_constraints = self.key_constraints[-10:]
 
     def register_abort(self, callback: Callable[[], None]) -> Callable[[], None]:
         """登记活跃同步调用的中止回调；若已取消则立即触发。"""

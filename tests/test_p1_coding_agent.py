@@ -23,6 +23,9 @@ def test_explore_codebase_registered_and_sandboxed(tmp_path, monkeypatch):
     ws = tmp_path.resolve()
     monkeypatch.setattr(files_mod, "SANDBOX", ws)
     assert "explore_codebase" in {t.name for t in ALL_TOOLS}
+    assert "inspect_project_entries" in {t.name for t in subagent_mod._READONLY_EXPLORE_TOOLS}
+    assert "trace_call_path" in {t.name for t in subagent_mod._READONLY_EXPLORE_TOOLS}
+    assert "analyze_feature_impact" in {t.name for t in subagent_mod._READONLY_EXPLORE_TOOLS}
     assert TOOL_RISK_LEVELS["explore_codebase"] == "read_only"
     assert decide_tool_permission("explore_codebase", allow_write=False, execution_mode="readonly") == "allow"
 
@@ -81,3 +84,92 @@ def test_session_approval_preserves_workspace_write_and_strict_command():
     assert supports_session_approval("install_skill") is False
     assert supports_session_approval("configure_mcp_server") is False
     assert supports_session_approval("call_mcp_tool") is False
+
+
+def test_file_digest_stale_detection_and_cross_workspace_isolation(tmp_path):
+    from langchain_core.messages import SystemMessage
+    from agent.context import AgentContext
+    from agent.middleware.custom import ContextInjectionMiddleware
+
+    ws_a = (tmp_path / "ws_a").resolve()
+    ws_b = (tmp_path / "ws_b").resolve()
+    ws_a.mkdir()
+    ws_b.mkdir()
+    target_a = ws_a / "records.py"
+    target_a.write_text("def list_records():\n    return []\n", encoding="utf-8")
+
+    ctx = AgentContext(workspace=ws_a)
+    digest1 = ctx.record_file_digest(ws_a, "records.py")
+    assert digest1 is not None
+    ctx.record_constraint("先筛选后分页")
+    assert ctx.detect_stale_files(ws_a) == []
+
+    # 1. 文件内容改变后，detect_stale_files 立即识别并注入 [文件变更提醒]
+    target_a.write_text("def list_records():\n    return [1]\n", encoding="utf-8")
+    stale = ctx.detect_stale_files(ws_a)
+    assert stale == ["records.py"]
+
+    summary = _summarize_turn_groups(
+        [[
+            HumanMessage(content="定位分页逻辑"),
+            AIMessage(content="", tool_calls=[{"name": "read_file", "id": "t1", "args": {"path": "records.py"}}]),
+            ToolMessage(content="records.py:5014: def list_records()", name="read_file", tool_call_id="t1"),
+        ]],
+        file_digests=ctx.file_digests,
+        stale_files=stale,
+        constraints=ctx.key_constraints,
+    )
+    assert "关键代码位置：records.py:5014" in summary
+    assert "records.py[已变更，需重读]" in summary
+    assert "关键约束：先筛选后分页" in summary
+
+    captured_system: list[str] = []
+
+    class _FakeReq:
+        def __init__(self, context):
+            self.runtime = SimpleNamespace(context=context, store=None)
+            self.messages = [HumanMessage(content="继续分析")]
+            self.system_message = SystemMessage(content="base")
+            self.tools = []
+
+        def override(self, **kwargs):
+            captured_system.append(kwargs["system_message"].content)
+            return SimpleNamespace(**kwargs)
+
+    mw = ContextInjectionMiddleware()
+    mw.wrap_model_call(_FakeReq(ctx), lambda r: r)
+    assert "[文件变更提醒]" in captured_system[-1]
+    assert "records.py" in captured_system[-1]
+
+    # 2. 切换工作区后清空旧文件摘要与约束，禁止跨工作区复用旧内容
+    ctx.workspace = ws_b
+    mw.wrap_model_call(_FakeReq(ctx), lambda r: r)
+    assert "[工作区切换隔离]" in captured_system[-1]
+    assert ctx.file_digests == {}
+    assert ctx.key_constraints == []
+
+
+def test_explore_codebase_returns_explainable_results_on_budget_cancel_and_permission(tmp_path, monkeypatch):
+    from langgraph.errors import GraphRecursionError
+    from agent.context import RunBudgetExceededError, TaskCancelledError
+
+    ws = tmp_path.resolve()
+    monkeypatch.setattr(files_mod, "SANDBOX", ws)
+
+    def _raise_explorer(exc):
+        class _Raising:
+            def invoke(self, *_args, **_kwargs):
+                raise exc
+        return _Raising()
+
+    monkeypatch.setattr(subagent_mod, "_build_explorer_agent", lambda: _raise_explorer(GraphRecursionError("limit")))
+    assert "步数预算上限" in explore_codebase.invoke({"task": "全库扫描"})
+
+    monkeypatch.setattr(subagent_mod, "_build_explorer_agent", lambda: _raise_explorer(RunBudgetExceededError("token超限")))
+    assert "超出运行预算" in explore_codebase.invoke({"task": "全库扫描"})
+
+    monkeypatch.setattr(subagent_mod, "_build_explorer_agent", lambda: _raise_explorer(TaskCancelledError("cancelled")))
+    assert "已取消" in explore_codebase.invoke({"task": "全库扫描"})
+
+    monkeypatch.setattr(subagent_mod, "_build_explorer_agent", lambda: _raise_explorer(PermissionError("access denied")))
+    assert "权限受限" in explore_codebase.invoke({"task": "全库扫描"})

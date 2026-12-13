@@ -282,3 +282,35 @@ def test_read_csv_caps_output_and_reports_truncated_cells(workspace):
     assert data["truncated_cells"] == len(data["rows"]) * files_mod.MAX_CSV_COLUMNS
     assert data["has_more"] is True
     assert data["output_truncated"] is True
+
+
+def test_read_file_streams_past_200kb_chinese_utf8_tail_and_reports_search_coverage(tmp_path, monkeypatch):
+    """P1.4：按需有界窗口可越过 200KB 读取含中文的大文件尾部符号，且搜索交代覆盖范围。"""
+    from evals.complex_fixtures import prepare_project
+
+    dates_large = tmp_path / "dates_large"
+    prepare_project(dates_large, "dates", "large")
+    monkeypatch.setattr(files_mod, "SANDBOX", dates_large.resolve())
+
+    records_path = dates_large / "records.py"
+    assert records_path.stat().st_size > files_mod.MAX_READ_BYTES
+
+    # 1. read_file 按需流式读取第 5000 行之后的尾部符号，无中文乱码
+    tail = files_mod.read_file.invoke({"path": "records.py", "offset": 5000, "limit": 30})
+    assert "def list_records" in tail
+    assert "ROWS = [" in tail
+    assert "\ufffd" not in tail
+    assert "第 5001-" in tail
+
+    # 2. 超长单行受 MAX_READ_WINDOW_CHARS 有界窗口限制
+    huge_line = dates_large / "oneline.txt"
+    huge_line.write_text("中" * (files_mod.MAX_READ_WINDOW_CHARS + 5000) + "\nsecond\n", encoding="utf-8")
+    bounded = files_mod.read_file.invoke({"path": "oneline.txt", "offset": 0, "limit": 10})
+    assert "已截断（达到有界窗口上限" in bounded
+    assert len(bounded) <= files_mod.MAX_READ_WINDOW_CHARS + 300
+
+    # 3. search_text 交代扫描文件数与大文件截断路径
+    search_out = files_mod.search_text.invoke({"query": "list_records"})
+    assert "共扫描" in search_out
+    assert "records.py" in search_out
+    assert "只搜索了前" in search_out

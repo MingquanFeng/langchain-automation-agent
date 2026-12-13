@@ -296,11 +296,13 @@ def _is_sensitive_path(path: str, resolved: Path) -> bool:
 
 @dataclass
 class _ScanStats:
-    """一次扫描的过滤统计，供多个只读工具统一生成结果说明。"""
+    """一次扫描的过滤与覆盖统计，供多个只读工具统一生成结果说明。"""
 
     skipped_dirs: set[str] = field(default_factory=set)
     skipped_sensitive: bool = False
+    scanned_files: int = 0
     truncated_files: int = 0
+    truncated_paths: list[str] = field(default_factory=list)
     binary_files: int = 0
 
 
@@ -433,12 +435,16 @@ def _list_filter_note(skipped_dirs: set[str], skipped_sensitive: bool) -> str:
 
 
 def _scan_filter_note(stats: _ScanStats) -> str:
-    """为新扫描工具复用既有过滤说明，并补充大文件截断数量。"""
+    """为扫描工具复用既有过滤说明，并交代扫描覆盖范围与大文件截断路径。"""
     note = _list_filter_note(stats.skipped_dirs, stats.skipped_sensitive)
     extras = []
+    if stats.scanned_files:
+        extras.append(f"共扫描 {stats.scanned_files} 个文本文件")
     if stats.truncated_files:
+        preview_paths = "、".join(stats.truncated_paths[:5])
+        suffix = f"（{preview_paths}{' 等' if len(stats.truncated_paths) > 5 else ''}）" if preview_paths else ""
         extras.append(
-            f"有 {stats.truncated_files} 个大文件只搜索了前 {MAX_READ_BYTES} 字节"
+            f"有 {stats.truncated_files} 个大文件只搜索了前 {MAX_READ_BYTES} 字节{suffix}，尾部请用 code_outline 或 read_file(offset=...) 按需读取"
         )
     if stats.binary_files:
         extras.append(f"已跳过 {stats.binary_files} 个二进制文件")
@@ -503,58 +509,80 @@ def _read_text(target: Path) -> str:
     return text
 
 
+MAX_READ_WINDOW_CHARS = 64_000
+MAX_LINE_SCAN_BYTES = 20 * 1024 * 1024
+
+
 def _read_lines(target: Path, offset: int, limit: int) -> str:
-    """
-    按行读取一段内容，供 read_file 的分段读取用。
+    """按需流式读取文件的有界行窗口，支持越过 200KB 读取大文件尾部且安全解码 UTF-8 中文。
 
     参数：
         target：已确认在沙箱内的文件路径。
         offset：起始行号，从 0 开始。
-        limit：最多返回多少行；<= 0 表示不按行数限制。
+        limit：最多返回多少行；<= 0 表示使用默认行数上限。
 
     返回：
-        选中的行 + 一句行号说明，让模型知道读到哪儿了、还剩多少。
+        选中的有界窗口内容 + 覆盖范围与续读提示。
     """
     size = target.stat().st_size
-    with target.open("rb") as handle:
-        raw = handle.read(MAX_READ_BYTES)
-
-    if b"\x00" in raw[:8192]:
+    with target.open("rb") as head_handle:
+        head = head_handle.read(8192)
+    if b"\x00" in head:
         return f"{target.name} 是二进制文件（{size} 字节），无法作为文本读取。"
 
-    text = raw.decode("utf-8", errors="replace")
-    lines = text.splitlines()
-    total = len(lines)
-
     start = max(0, offset)
+    want = DEFAULT_READ_LINES if limit <= 0 else limit
+    selected: list[str] = []
+    window_chars = 0
+    window_char_capped = False
+    line_count_capped = False
+    total = 0
+    scanned_bytes = 0
+
+    with target.open("r", encoding="utf-8", errors="replace") as handle:
+        for idx, raw_line in enumerate(handle):
+            if idx % 1000 == 0:
+                check_current_cancelled()
+            line = raw_line.rstrip("\r\n")
+            total = idx + 1
+            scanned_bytes += len(raw_line.encode("utf-8", errors="replace"))
+
+            if idx >= start and not window_char_capped and len(selected) < want:
+                # 单行超长（例如压缩单行大文件）时按字符窗口截断，防止撑爆上下文。
+                remaining_budget = MAX_READ_WINDOW_CHARS - window_chars
+                if remaining_budget <= 0:
+                    window_char_capped = True
+                elif len(line) > remaining_budget:
+                    selected.append(line[:remaining_budget] + "…[单行已按窗口上限截断]")
+                    window_chars = MAX_READ_WINDOW_CHARS
+                    window_char_capped = True
+                else:
+                    selected.append(line)
+                    window_chars += len(line) + 1
+
+            # 超过安全扫描字节上限且已经拿到窗口时停止继续统计剩余总行数。
+            if scanned_bytes >= MAX_LINE_SCAN_BYTES and (len(selected) >= want or window_char_capped or idx >= start):
+                line_count_capped = True
+                break
+
     if start >= total:
         return (
             f"（offset={offset} 超出文件范围：文件共 {total} 行，"
             f"没有更多内容可读。）"
         )
 
-    # limit <= 0 时用默认行数上限，不是无限 ——
-    # 行数不设防的话，几千行的小文件也能一次灌满上下文。
-    want = DEFAULT_READ_LINES if limit <= 0 else limit
-    end = min(total, start + want)
-    selected = lines[start:end]
-
+    end = start + len(selected)
     body = "\n".join(selected)
-
-    # 末尾的说明：把「这次读到哪儿」「还剩多少」「下一步怎么传」讲清楚。
-    # 模型靠这段决定下一次 read_file 的 offset 传多少。
-    notes = []
-
-    # 字节超限也要说 —— 这是「文件本身被截断」，
-    # 和「只返回了一段」是两回事，模型需要区分。
-    if size > MAX_READ_BYTES:
-        notes.append(
-            f"文件共 {size} 字节，已截断到前 {MAX_READ_BYTES} 字节，后面的内容读不到"
-        )
-
-    notes.append(f"第 {start + 1}-{end} 行，共 {total} 行")
-    if end < total:
-        notes.append(f"还有 {total - end} 行，用 read_file 传 offset={end} 继续读")
+    notes: list[str] = []
+    if window_char_capped:
+        notes.append(f"单次读取已截断（达到有界窗口上限 {MAX_READ_WINDOW_CHARS} 字符）")
+    if line_count_capped:
+        notes.append(f"第 {start + 1}-{end} 行（文件共 {size} 字节，已超过 {MAX_LINE_SCAN_BYTES} 字节行计数上限）")
+        notes.append(f"用 read_file 传 offset={end} 继续读")
+    else:
+        notes.append(f"第 {start + 1}-{end} 行，共 {total} 行")
+        if end < total:
+            notes.append(f"还有 {total - end} 行，用 read_file 传 offset={end} 继续读")
 
     return f"{body}\n\n（" + "；".join(notes) + "）"
 
@@ -748,8 +776,11 @@ def search_text(
         if b"\x00" in raw[:8192]:
             stats.binary_files += 1
             continue
+        stats.scanned_files += 1
+        relative = candidate.relative_to(workspace_root())
         if size > MAX_READ_BYTES:
             stats.truncated_files += 1
+            stats.truncated_paths.append(str(relative))
 
         text = raw.decode("utf-8", errors="replace")
         for line_number, line in enumerate(text.splitlines(), start=1):
@@ -762,7 +793,6 @@ def search_text(
             preview = line.strip().replace("\t", "    ")
             if len(preview) > MAX_SEARCH_LINE_CHARS:
                 preview = preview[:MAX_SEARCH_LINE_CHARS] + "…"
-            relative = candidate.relative_to(workspace_root())
             results.append(f"{relative}:{line_number}: {preview}")
         if has_more:
             break

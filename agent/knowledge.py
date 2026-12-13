@@ -51,7 +51,10 @@ def _normalize_workspace(workspace: str | Path) -> Path:
 def _knowledge_db_path(workspace: str | Path) -> Path:
     canonical = str(_normalize_workspace(workspace))
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:20]
-    index_dir = config.DATA_DIR / "knowledge_index"
+    # 桌面端的 DATA_DIR 指向当前工作区。索引属于应用状态，切换工作区后
+    # 仍须写在同一个应用支持目录，并通过工作区路径摘要隔离各项目。
+    index_home = config.APP_HOME / "data" if config.APP_HOME is not None else config.DATA_DIR
+    index_dir = index_home / "knowledge_index"
     index_dir.mkdir(parents=True, exist_ok=True)
     return index_dir / f"project_{digest}.sqlite"
 

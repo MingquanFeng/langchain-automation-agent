@@ -226,6 +226,12 @@ def test_tool_is_callable(tool, tmp_path, monkeypatch):
             "headers": {"Authorization": "${PROBE_MCP_TOKEN}"},
             "enabled": False,
         })
+    elif tool.name == "inspect_project_entries":
+        result = tool.invoke({})
+    elif tool.name == "trace_call_path":
+        result = tool.invoke({"query": "/probe"})
+    elif tool.name == "analyze_feature_impact":
+        result = tool.invoke({"queries": ["/probe"]})
     elif tool.name == "code_outline":
         result = tool.invoke({"path": "missing.py"})
     elif tool.name == "batch_search_text":

@@ -7,6 +7,7 @@ from langgraph.store.memory import InMemoryStore
 
 from agent import config
 from agent.knowledge import (
+    _knowledge_db_path,
     ensure_knowledge_index,
     relevant_knowledge_context,
     search_knowledge_index,
@@ -21,6 +22,24 @@ from agent.tools.files import search_knowledge
 from agent.tools.risk import TOOL_RISK_LEVELS
 from agent.workspace import WorkspaceRules, save_workspace_rules, workspace_scope
 from runtime.server import app
+
+
+def test_desktop_knowledge_index_stays_in_app_home_after_workspace_switch(tmp_path: Path, monkeypatch) -> None:
+    """桌面工作区会变化，索引路径始终归应用支持目录所有。"""
+    home = tmp_path / "app_home"
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    monkeypatch.setattr(config, "APP_HOME", home)
+    monkeypatch.setattr(config, "DATA_DIR", first)
+    first_index = _knowledge_db_path(first)
+    monkeypatch.setattr(config, "DATA_DIR", second)
+    second_index = _knowledge_db_path(second)
+    assert first_index.parent == second_index.parent == home / "data" / "knowledge_index"
+    assert first_index != second_index
+    assert not (first / "knowledge_index").exists()
+    assert not (second / "knowledge_index").exists()
 
 
 def test_knowledge_index_incremental_search_and_security(tmp_path: Path, monkeypatch) -> None:

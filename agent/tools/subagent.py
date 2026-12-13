@@ -9,9 +9,10 @@ from __future__ import annotations
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
+from langgraph.errors import GraphRecursionError
 
 from ..config import MODEL
-from ..context import AgentContext, check_current_cancelled
+from ..context import AgentContext, RunBudgetExceededError, TaskCancelledError, check_current_cancelled
 from ..redaction import redact_sensitive_text
 from . import files as files_mod
 from .code_nav import CODE_NAV_TOOLS
@@ -41,7 +42,7 @@ _EXPLORE_SYSTEM_PROMPT = """你是一个只读代码库探索子代理。你的�
 
 严格遵守以下规则：
 1. 你只有只读工具，禁止尝试修改任何文件或执行写操作。
-2. 优先使用 `code_outline`、`batch_search_text`、`list_files` 定位，再按行号范围精准调用 `read_file`。
+2. 优先使用 `inspect_project_entries` 识别项目入口、多子项目工作目录与测试方式，用 `trace_call_path` 从页面文案或端点反查调用链（区分已证实调用与待验证动态引用），用 `analyze_feature_impact` 形成拟改文件、需核对调用方、测试、受保护路径与关键行为约束，再结合 `code_outline`、`batch_search_text`、`list_files` 按行号精准调用 `read_file`。
 3. 最终回复必须简洁结构化：列出关键 `文件路径:行号`、符号名与核心结论，不要粘贴大段源码。"""
 
 
@@ -106,11 +107,23 @@ def explore_codebase(task: str, path: str = ".") -> str:
         workspace=ws,
     )
     prompt = f"探索目录：{rel_root}\n探索任务：{cleaned_task}"
-    result = explorer.invoke(
-        {"messages": [HumanMessage(content=prompt)]},
-        config={"recursion_limit": MAX_SUBAGENT_RECURSION},
-        context=ctx,
-    )
+    try:
+        result = explorer.invoke(
+            {"messages": [HumanMessage(content=prompt)]},
+            config={"recursion_limit": MAX_SUBAGENT_RECURSION},
+            context=ctx,
+        )
+    except GraphRecursionError:
+        return (
+            f"只读探索达到步数预算上限（{MAX_SUBAGENT_RECURSION} 步），未能完整遍历 `{rel_root}`。"
+            "请缩小 path 目录范围或将探索任务拆分为更具体的问题。"
+        )
+    except RunBudgetExceededError as exc:
+        return f"只读探索超出运行预算，已停止：{exc}"
+    except TaskCancelledError:
+        return "只读探索已取消，未继续扫描工作区。"
+    except PermissionError as exc:
+        return f"只读探索因权限受限未完成：{exc}"
     text = redact_sensitive_text(_extract_final_text(result))
     if len(text) > MAX_SUBAGENT_RESULT_CHARS:
         return text[:MAX_SUBAGENT_RESULT_CHARS] + "\n…[子代理摘要已截断]"

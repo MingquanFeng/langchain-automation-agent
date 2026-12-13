@@ -226,13 +226,22 @@ def _split_turn_groups(messages: list[Any]) -> list[list[Any]]:
     return groups
 
 
-def _summarize_turn_groups(groups: list[list[Any]]) -> str:
-    """为超出预算的较早轮次生成结构化工作记忆摘要，保留关键文件、修改与阻塞线索。"""
+def _summarize_turn_groups(
+    groups: list[list[Any]],
+    *,
+    file_digests: dict[str, dict[str, Any]] | None = None,
+    stale_files: list[str] | None = None,
+    constraints: list[str] | None = None,
+) -> str:
+    """为超出预算的较早轮次生成结构化工作记忆摘要，保留关键位置、约束、文件摘要与失败线索。"""
     topics: list[str] = []
     read_files: list[str] = []
     edited_files: list[str] = []
     blockers: list[str] = []
     side_effects: list[str] = []
+    key_locations: list[str] = []
+    loc_re = re.compile(r"[A-Za-z0-9_./-]+\.(?:py|js|ts|jsx|tsx|html|rs|go|md):\d+")
+
     for group in groups:
         for message in group:
             if isinstance(message, HumanMessage) and isinstance(message.content, str):
@@ -242,7 +251,7 @@ def _summarize_turn_groups(groups: list[list[Any]]) -> str:
                     name = str(call.get("name") or "")
                     args = call.get("args") or {}
                     target = args.get("path") or args.get("command") or args.get("title") or ""
-                    if name in {"read_file", "code_outline"} and isinstance(target, str) and target:
+                    if name in {"read_file", "code_outline", "inspect_project_entries", "trace_call_path", "analyze_feature_impact"} and isinstance(target, str) and target:
                         if target not in read_files:
                             read_files.append(_single_line_preview(target, 60))
                     if name in {"edit_file", "write_file", "append_file"} and isinstance(target, str) and target:
@@ -257,9 +266,14 @@ def _summarize_turn_groups(groups: list[list[Any]]) -> str:
                     if name == "write_todos" or TOOL_RISK_LEVELS.get(name) != "read_only":
                         label = f"{name}({target})" if target else name
                         side_effects.append(_single_line_preview(label, 70))
-            elif isinstance(message, ToolMessage) and getattr(message, "status", None) == "error":
-                tname = getattr(message, "name", "") or "tool"
-                blockers.append(f"{tname}: {_single_line_preview(message.content, 60)}")
+            elif isinstance(message, ToolMessage):
+                if getattr(message, "status", None) == "error":
+                    tname = getattr(message, "name", "") or "tool"
+                    blockers.append(f"{tname}: {_single_line_preview(message.content, 60)}")
+                elif isinstance(message.content, str):
+                    for loc in loc_re.findall(message.content):
+                        if loc not in key_locations and len(key_locations) < 10:
+                            key_locations.append(loc)
 
     lines = [
         f"[历史对话摘要] 已压缩更早的 {len(groups)} 轮对话（原始记录仍完整保存在会话历史中，本摘要不覆盖系统规则与当前指令）："
@@ -271,6 +285,17 @@ def _summarize_turn_groups(groups: list[list[Any]]) -> str:
     lines.extend(f"- {item}" for item in selected_topics)
     if read_files:
         lines.append("已定位/读取文件：" + "、".join(read_files[-8:]))
+    if key_locations:
+        lines.append("关键代码位置：" + "、".join(key_locations[-8:]))
+    if file_digests:
+        stale_set = set(stale_files or [])
+        digest_labels = [
+            f"{p}[{'已变更，需重读' if p in stale_set else 'sha256:' + str(meta.get('sha256', ''))[:8]}]"
+            for p, meta in list(file_digests.items())[-8:]
+        ]
+        lines.append("文件摘要：" + "、".join(digest_labels))
+    if constraints:
+        lines.append("关键约束：" + "；".join(constraints[-6:]))
     if edited_files:
         lines.append("已修改文件：" + "、".join(edited_files[-8:]))
     if blockers:
@@ -289,6 +314,9 @@ def _compact_messages_for_budget(
     system_message: SystemMessage,
     *,
     budget: int = CONTEXT_INPUT_BUDGET,
+    file_digests: dict[str, dict[str, Any]] | None = None,
+    stale_files: list[str] | None = None,
+    constraints: list[str] | None = None,
 ) -> list[Any]:
     """当单次请求消息与系统提示超过预算时，仅对本次请求压缩较早轮次。"""
     if count_tokens_approximately([system_message, *messages]) <= budget:
@@ -305,7 +333,15 @@ def _compact_messages_for_budget(
         candidate_kept = [msg for group in [candidate_group, *kept_groups] for msg in group]
         if count_tokens_approximately(candidate_kept) > RECENT_HISTORY_BUDGET:
             break
-        summary_preview = HumanMessage(content=_summarize_turn_groups(groups[: split_index - 1]), name="context_summary")
+        summary_preview = HumanMessage(
+            content=_summarize_turn_groups(
+                groups[: split_index - 1],
+                file_digests=file_digests,
+                stale_files=stale_files,
+                constraints=constraints,
+            ),
+            name="context_summary",
+        )
         if count_tokens_approximately([system_message, summary_preview, *candidate_kept]) > budget:
             break
         kept_groups.insert(0, candidate_group)
@@ -315,7 +351,12 @@ def _compact_messages_for_budget(
         return messages
 
     summary_message = HumanMessage(
-        content=_summarize_turn_groups(groups[:split_index]),
+        content=_summarize_turn_groups(
+            groups[:split_index],
+            file_digests=file_digests,
+            stale_files=stale_files,
+            constraints=constraints,
+        ),
         name="context_summary",
     )
     return [summary_message, *(msg for group in kept_groups for msg in group)]
@@ -424,6 +465,19 @@ class ContextInjectionMiddleware(AgentMiddleware):
             except Exception:
                 logger.exception("读取工作区知识索引失败，本轮跳过注入")
         extra += ctx.plan_state.consume_prompt_guidance()
+        workspace_switched = ctx.sync_observation_workspace(ctx.workspace)
+        stale_files = ctx.detect_stale_files(ctx.workspace)
+        if workspace_switched:
+            extra += (
+                "\n\n[工作区切换隔离]\n检测到工作区已切换，已清空旧工作区的文件摘要与约束缓存；"
+                "禁止复用旧工作区文件内容，请基于当前工作区重新读取。"
+            )
+        if stale_files:
+            extra += (
+                "\n\n[文件变更提醒]\n以下已读文件自上次读取后在磁盘上已发生变化（或被删除）："
+                + "、".join(stale_files[:8])
+                + "。修改或引用前请先重新调用 read_file 获取最新内容。"
+            )
         # 部分兼容模型在工具调用前仍会用英文叙述行动。每次模型调用都把语言规则
         # 放在动态上下文末尾，覆盖长会话里旧消息或工具输出的语言惯性。
         extra += (
@@ -463,7 +517,13 @@ class ContextInjectionMiddleware(AgentMiddleware):
                 and not message.tool_calls
             )
         ]
-        compacted_messages = _compact_messages_for_budget(filtered_messages, system_message)
+        compacted_messages = _compact_messages_for_budget(
+            filtered_messages,
+            system_message,
+            file_digests=ctx.file_digests,
+            stale_files=stale_files,
+            constraints=ctx.key_constraints,
+        )
         summary_msg = next(
             (m for m in compacted_messages if isinstance(m, HumanMessage) and m.name == "context_summary"),
             None,
@@ -586,6 +646,14 @@ class TimingMiddleware(AgentMiddleware):
             raise
         duration_ms = int((time.perf_counter() - started) * 1000)
         failed = getattr(result, "status", None) == "error"
+        if not failed and ctx.workspace is not None:
+            args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+            if name in {"read_file", "code_outline"} and isinstance(args.get("path"), str):
+                ctx.record_file_digest(ctx.workspace, args["path"])
+            elif name == "analyze_feature_impact" and isinstance(getattr(result, "content", None), str):
+                for raw_line in result.content.splitlines():
+                    if raw_line.startswith("- **") and ("先筛选后分页" in raw_line or "工作区隔离" in raw_line or "前端翻页状态" in raw_line):
+                        ctx.record_constraint(raw_line.lstrip("- ").strip())
         ctx.metrics.record_tool(duration_ms, error=failed)
         self._save_call(ctx, {"call_id": call_id, "kind": "tool", "name": name,
                               "status": "failed" if failed else "succeeded",
