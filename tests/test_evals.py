@@ -230,3 +230,35 @@ def test_protocol_baseline_probes_pass() -> None:
 
     report = run_all_protocol_probes()
     assert report["summary"]["passed"] == report["summary"]["total"] == 5
+
+
+def test_complex_counts_only_observed_interventions():
+    from evals.run_complex_baseline import counts
+
+    assert counts(["approved", "rejected", "failed", "paused"]) == {
+        "approved": 1, "rejected": 1, "restart_confirmed": 0, "takeover": 0,
+    }
+    assert counts(["restart_confirmed", "takeover", "takeover"]) == {
+        "approved": 0, "rejected": 0, "restart_confirmed": 1, "takeover": 2,
+    }
+
+
+def test_complex_baseline_preserves_failed_run_and_rejects_drift(tmp_path, monkeypatch):
+    import pytest
+    from evals import run_complex_baseline as runner
+
+    def simulate(home, case):
+        (home / "project").mkdir(parents=True)
+        return dict(sample=home.name, case=case, status="failed" if case == "history" else "succeeded",
+                    output_hash=runner.digest({}))
+
+    monkeypatch.setattr(runner, "trial", simulate)
+    monkeypatch.setattr(runner, "grade", lambda *args: {"passed": True})
+    monkeypatch.setattr(runner, "run_all", lambda: {"cases": []})
+    runner.collect(tmp_path)
+    report = runner.assess(tmp_path)
+    assert [r["delivered"] for r in report["live"]] == [False, True] * 3
+    assert report["desktop"]["status"] == "unmeasured"
+    (tmp_path / "history-1/project/main.py").write_text("# 采样后被修改")
+    with pytest.raises(ValueError, match="候选项目已变化"):
+        runner.assess(tmp_path)

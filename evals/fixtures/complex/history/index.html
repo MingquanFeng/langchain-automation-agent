@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>运行历史</title>
+<main>
+  <h1>运行历史</h1>
+  <p id="summary" role="status"></p>
+  <ol id="runs"></ol>
+  <button id="more">继续加载</button>
+</main>
+<script>
+  const list = document.querySelector("#runs");
+  const more = document.querySelector("#more");
+  const summary = document.querySelector("#summary");
+
+  async function loadPage() {
+    more.disabled = true;
+    try {
+      const response = await fetch("/runs?offset=" + list.childElementCount + "&limit=50");
+      if (!response.ok) throw new Error("读取失败");
+      const rows = await response.json();
+      for (const row of rows) {
+        const item = document.createElement("li");
+        item.textContent = row.id + " · " + (row.status === "failed" ? "失败" : "成功");
+        list.append(item);
+      }
+      summary.textContent = "已加载 " + list.childElementCount + " 条";
+      more.hidden = rows.length < 50;
+    } catch {
+      summary.textContent = "加载失败，请重试";
+    } finally {
+      more.disabled = false;
+    }
+  }
+
+  more.addEventListener("click", loadPage);
+  loadPage();
+</script>
+</html>

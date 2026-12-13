@@ -1,5 +1,7 @@
 # 基于当前实现的开发实施计划
 
+> 2026-12-12 新增专题规划，详见 [复杂开发需求](COMPLEX_DEVELOPMENT_REQUIREMENTS.md) 和 [P0～P9 实施路线图与验收清单](COMPLEX_DEVELOPMENT_PLAN.md)。专题共 40 项任务，进度以专题清单为准，阶段编号独立于本文的优先级。
+
 制定日期：2026-12-01。依据：`docs/MVP.md`、`docs/ROADMAP.md` 和 [GAP_ANALYSIS.md](GAP_ANALYSIS.md)。优先完成单 Agent 的 Markdown 文档归类报告闭环；继续使用 `create_agent`、现有文件工具、WebSocket 事件与审批，不新建执行引擎。
 
 执行进度：M0 已建立固定 Markdown 样本和机器判分。MiniMax-M3 的一次隔离 CLI 运行通过，结果见 `evals/results/markdown-mvp-2026-12-01.json`。独立桌面 App 的首次运行生成了报告，但答复使用占位绝对路径；`write_file` 回执补入真实绝对路径后，新目录复测通过，记录见 `evals/results/markdown-mvp-desktop-2026-12-01.md`。M1 复用现有工具完成该固定样本的业务闭环，并补了批准、拒绝、越界读写的端到端回归。M2 已把限定范围的客观核验接入桌面运行终态与历史，并完成独立打包 App 通过路径与打包 sidecar 失败路径实测，记录见 `evals/results/m2-report-verification-2026-12-01.md`。M0～M3 在固定样本上已完成单次验收，M3 实机记录见 `evals/results/m3-desktop-2026-12-02.md`。这不代表稳定成功率，也不覆盖所有场景；单 Agent Markdown MVP 的固定验收条件已达成。
