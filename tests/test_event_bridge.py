@@ -568,6 +568,7 @@ def test_permission_preview_scope_version_changes_only_with_authorization_scope(
     assert preview["acceptance_ids"] == ["A1"]
     assert preview["budget"]["max_run_tokens"] == 1000
     assert preview["approved"] is False and preview["additional_approvals"]
+    assert any("批准本范围前仍须逐次审批" in item and "自动放行" in item for item in preview["additional_approvals"])
 
     assert state.apply_model_todos([{**step, "status": "in_progress"}])[1] is None
     assert state.snapshot()["plan_version"] == 2

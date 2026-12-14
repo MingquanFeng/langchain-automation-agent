@@ -600,16 +600,14 @@ class PlanState:
             criteria = sorted({criterion["id"] for item in self.todos
                                for criterion in item.get("acceptance_items", [])})
             extra = []
-            if paths:
-                extra.append("写入候选文件前须审批具体修改")
-            if scripts:
-                extra.append("执行命令前须审批完整参数、执行目录及脚本内容")
+            if paths or scripts:
+                extra.append("批准本范围前仍须逐次审批；批准后，隔离副本内候选非关键文件写入与已锁定命令将自动放行并记录批准依据")
             if targets:
-                extra.append("启动验收实例前须审批目标与启动方式")
+                extra.append("启动验收实例前须核对目标与启动方式")
             if self.delivery_blocked:
                 extra.append("已跳过必验步骤：交付已阻止，须用户明确修改需求并重新确认")
             extra.append("安装依赖、删除文件、关键配置变更及 Git 写入始终须单独逐次审批")
-            extra.append("超出预览范围的文件、命令或外部操作须另行审批")
+            extra.append("超出预览范围、脚本摘要变化或未列明的操作仍须另行逐次审批")
             return {
                 "plan_version": self.version,
                 "scope_version": self.scope_version,
@@ -1214,6 +1212,11 @@ class AgentContext:
             preview["revoked"] = True
             preview["authorization_id"] = auth.authorization_id
             preview["revoke_reason"] = auth.revoked_reason
+            preview["additional_approvals"] = [
+                item for item in preview.get("additional_approvals", [])
+                if not item.startswith("批准本范围前仍须逐次审批")
+            ]
+            preview["additional_approvals"].insert(0, "当前开发计划授权已撤销或失效：所有写入与命令已禁止或须重新审批")
         elif (
             auth is not None
             and not auth.revoked
@@ -1225,6 +1228,14 @@ class AgentContext:
             preview["revoked"] = False
             preview["authorization_id"] = auth.authorization_id
             preview["authorized_scope_version"] = auth.scope_version
+            preview["additional_approvals"] = [
+                item for item in preview.get("additional_approvals", [])
+                if not item.startswith("批准本范围前仍须逐次审批")
+            ]
+            preview["additional_approvals"].insert(
+                0,
+                "已授权：隔离副本内候选非关键文件写入与已锁定命令自动放行（逐次核对摘要并记账）",
+            )
             if self.isolated_copy is not None:
                 preview["isolated_copy_root"] = str(getattr(self.isolated_copy, "copy_root", ""))
                 runtime_env = getattr(self.isolated_copy, "runtime_env", None)
