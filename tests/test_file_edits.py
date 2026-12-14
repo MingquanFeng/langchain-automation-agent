@@ -94,6 +94,37 @@ def test_group_preview_rejects_invalid_member_without_storing_approval(edit_work
     assert edits_mod.take_prepared_edit_group(context, "rejected-group") is None
 
 
+def test_plan_approval_invalidates_prepared_source_edit(edit_workspace):
+    """编辑等待逐次审批时才批准计划，旧预览不能写入原目录。"""
+    source, _ = edit_workspace
+    original = source / "calculator.py"
+    original.write_text("return a + b\n", encoding="utf-8")
+    copy = source.parent / "isolated-copy"
+    copy.mkdir()
+    copied = copy / "calculator.py"
+    copied.write_text(original.read_text(encoding="utf-8"), encoding="utf-8")
+    context = AgentContext()
+    args = {"path": "calculator.py", "old_text": "a + b", "new_text": "a * b"}
+
+    preview = edits_mod.prepare_approval_preview("edit_file", "pending", args, context)
+    assert preview.error is None
+    context.isolated_copy = SimpleNamespace(copy_root=str(copy))
+    with workspace_scope(copy):
+        result = edits_mod._execute_prepared(edits_mod._take_prepared(context, "pending"), context)
+
+    assert "旧预览已失效" in result
+    assert original.read_text(encoding="utf-8") == "return a + b\n"
+    assert copied.read_text(encoding="utf-8") == "return a + b\n"
+
+    with workspace_scope(copy):
+        fresh = edits_mod.prepare_approval_preview("edit_file", "fresh", args, context)
+        assert fresh.error is None
+        result = edits_mod._execute_prepared(edits_mod._take_prepared(context, "fresh"), context)
+    assert result.startswith("已编辑 ")
+    assert original.read_text(encoding="utf-8") == "return a + b\n"
+    assert copied.read_text(encoding="utf-8") == "return a * b\n"
+
+
 def _runtime(context, call_id):
     """构造工具函数只使用的 ToolRuntime 字段替身。"""
     return SimpleNamespace(context=context, tool_call_id=call_id)

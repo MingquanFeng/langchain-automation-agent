@@ -465,6 +465,14 @@ async def _handle_run_start(
         ))
         return
 
+    # 同一会话的新消息延续当前开发任务；只恢复计划与授权边界，不继承上轮的执行授权。
+    latest_plan = None
+    dev_task = None
+    if command.thread_id and repair_session is None:
+        latest_plan = store.get_latest_plan_version(thread_id=command.thread_id, workspace=workspace)
+        if latest_plan:
+            dev_task = store.get_dev_task(latest_plan["task_id"], workspace=workspace)
+
     await _launch_ws_run(
         manager=manager,
         queue=queue,
@@ -478,6 +486,15 @@ async def _handle_run_start(
         allow_write=command.allow_write,
         execution_mode=command.execution_mode,
         repair_session=repair_session,
+        dev_task_id=dev_task["task_id"] if dev_task else None,
+        plan_todos=latest_plan["todos"] if latest_plan else None,
+        plan_version=latest_plan["plan_version"] if latest_plan else None,
+        scope_version=latest_plan["scope_version"] if latest_plan else None,
+        skipped_required_steps=dev_task["skipped_required_steps"] if dev_task else None,
+        delivery_blocked=bool(dev_task["delivery_blocked"]) if dev_task else False,
+        delivery_block_reason=dev_task["delivery_block_reason"] if dev_task else "",
+        authorized_scope=dev_task["authorized_scope"] if dev_task else None,
+        authorized_scope_version=dev_task["authorized_scope_version"] if dev_task else 0,
     )
 
 

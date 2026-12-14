@@ -311,7 +311,14 @@ class EventBridgeMiddleware(AgentMiddleware):
             self._emit({"type": "tool.start", "name": name, "call_id": call_id, "args": event_args})
             started = time.perf_counter()
             try:
-                result = handler(request)
+                # 计划授权可在本次工具审批等待期间创建隔离副本。外层工作区作用域
+                # 是进入工具时的快照；执行前必须按最新上下文重新绑定，避免旧预览写回原目录。
+                isolated_now = getattr(ctx, "isolated_copy", None)
+                if isolated_now is not None and getattr(isolated_now, "copy_root", None):
+                    with workspace_scope(isolated_now.copy_root, rules=getattr(isolated_now, "inherited_rules", None)):
+                        result = handler(request)
+                else:
+                    result = handler(request)
             except Exception as exc:
                 if (
                     session is not None

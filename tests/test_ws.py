@@ -1568,3 +1568,49 @@ def test_ws_plan_revoke_stops_subsequent_writes_and_persists_revocation(client, 
             cleanup_isolated_workspace_copy(saved_copy_root)
         in_scope_file.unlink(missing_ok=True)
         (files_mod.SANDBOX / "out/p34_wait.txt").unlink(missing_ok=True)
+
+
+def test_new_message_restores_plan_without_reusing_execution_authorization(tmp_path, monkeypatch):
+    """同一会话的新 run 保留计划和范围边界，但必须重新批准执行授权。"""
+    import asyncio
+
+    from runtime import ws as ws_mod
+    from runtime.storage import RuntimeStore
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    store.start_run(
+        run_id="run-before", thread_id="thread-p3-continue", task_name="开发任务",
+        trigger="api", instruction="制定计划", workspace=str(workspace),
+    )
+    task_id = store.record_plan_version(
+        run_id="run-before", thread_id="thread-p3-continue", workspace=str(workspace),
+        plan_version=2, scope_version=1, actor="model", action="write_todos",
+        todos=[{"id": "fix", "content": "修复源码", "status": "pending", "candidate_files": ["app.py"]}],
+        authorized_scope_version=1,
+        authorized_scope={"write_paths": ["app.py"], "required_commands": [], "acceptance_targets": []},
+    )
+    captured = {}
+
+    async def capture_launch(**kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(server_mod.app.state, "runtime_store", store, raising=False)
+    monkeypatch.setattr(server_mod, "get_agent", lambda: object())
+    monkeypatch.setattr(ws_mod, "resolve_workspace", lambda *_args, **_kwargs: workspace)
+    monkeypatch.setattr(ws_mod, "_launch_ws_run", capture_launch)
+    asyncio.run(ws_mod._handle_run_start(
+        manager=object(), queue=asyncio.Queue(), conn_id="conn-new",
+        command=ws_mod.StartCommand(
+            type="run.start", instruction="继续修复", thread_id="thread-p3-continue",
+            workspace=str(workspace),
+        ),
+        managed=True,
+    ))
+
+    assert captured["dev_task_id"] == task_id
+    assert captured["plan_todos"][0]["id"] == "fix"
+    assert (captured["plan_version"], captured["scope_version"]) == (2, 1)
+    assert captured["authorized_scope"]["write_paths"] == ["app.py"]
+    assert "plan_authorization" not in captured

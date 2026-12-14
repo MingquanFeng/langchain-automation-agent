@@ -543,6 +543,11 @@ def _execute_prepared(
     call_id: str = "",
 ) -> str:
     """再次校验摘要，保存原文备份，然后原子覆盖目标文件。"""
+    isolated = getattr(context, "isolated_copy", None)
+    if isolated is not None and getattr(isolated, "copy_root", None):
+        copy_root = Path(isolated.copy_root).expanduser().resolve()
+        if not change.target.is_relative_to(copy_root):
+            return "审批等待期间工作区已切换到隔离副本；旧预览已失效，本次未写入。请重新读取并发起编辑。"
     target, current, err = _read_editable(change.path)
     if target is None or current is None:
         return err
@@ -577,6 +582,11 @@ def _execute_prepared_group(
     在受控修复会话中额外持久化 `repair_change_groups` 审计记录；
     在普通编程会话中同样提供整组并发保护、逐文件备份与原子回滚。
     """
+    isolated = getattr(context, "isolated_copy", None)
+    if isolated is not None and getattr(isolated, "copy_root", None):
+        copy_root = Path(isolated.copy_root).expanduser().resolve()
+        if any(not change.target.is_relative_to(copy_root) for change in group.changes):
+            return "审批等待期间工作区已切换到隔离副本；旧预览已失效，本次未写入。请重新读取并发起编辑。"
     error = validate_prepared_edit_group(group)
     if error:
         return error

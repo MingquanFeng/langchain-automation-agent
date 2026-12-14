@@ -37,7 +37,7 @@ from agent.context import AgentContext
 from agent.graph import build_agent
 from agent.middleware.events import EventBridgeMiddleware
 from fakes import FakeModel
-from runtime.events import StreamNormalizer, ToolEnd, ToolError, ToolStart
+from runtime.events import RunError, StreamNormalizer, ToolEnd, ToolError, ToolStart
 
 
 # ---------- 端到端：事件真的进了流 ----------
@@ -261,6 +261,22 @@ def test_invalid_todo_emits_error_instead_of_success_event():
 
     assert any(isinstance(event, ToolError) and event.call_id == "todo-invalid-event" for event in events)
     assert not any(isinstance(event, ToolEnd) and event.call_id == "todo-invalid-event" for event in events)
+
+
+def test_missing_todo_id_returns_tool_error_without_ending_run():
+    """模型漏填步骤 id 时应收到可修正的工具错误，不能让整轮因 KeyError 失败。"""
+    invalid = [{"content": "等待批准", "status": "in_progress"}]
+    call = AIMessage(content="", tool_calls=[{
+        "name": "write_todos", "args": {"todos": invalid}, "id": "todo-missing-id", "type": "tool_call",
+    }])
+    events = _run_agent(
+        FakeModel(messages=iter([call, AIMessage(content="计划字段有误，需补充步骤 id。")])),
+        thread_id="evt-todo-missing-id",
+    )
+
+    assert any(isinstance(event, ToolError) and event.call_id == "todo-missing-id"
+               and "id" in event.message for event in events)
+    assert not any(isinstance(event, RunError) for event in events)
 
 
 def test_failed_command_result_is_preserved_on_tool_error(monkeypatch):

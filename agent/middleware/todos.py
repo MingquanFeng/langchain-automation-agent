@@ -75,10 +75,19 @@ def _invalid_todo_reason(todos: list[ExecutionTodo]) -> str | None:
             all_criteria.update(item["id"] for item in items
                                 if isinstance(item, dict) and isinstance(item.get("id"), str))
     for todo in todos:
-        todo_id = todo["id"].strip()
+        if not isinstance(todo, dict):
+            return "每个步骤必须是对象。"
+        todo_id = todo.get("id")
+        if not isinstance(todo_id, str):
+            return "每个步骤必须有非空且唯一的 id。"
+        todo_id = todo_id.strip()
         if not todo_id or todo_id in seen:
             return "每个步骤必须有非空且唯一的 id。"
-        status = todo["status"]
+        if not isinstance(todo.get("content"), str) or not todo["content"].strip():
+            return f"步骤 {todo_id} 的 content 必须是非空文本。"
+        status = todo.get("status")
+        if status not in {"pending", "in_progress", "completed", "failed", "skipped"}:
+            return f"步骤 {todo_id} 的 status 无效。"
         for dependency in todo.get("depends_on", []):
             if dependency not in seen:
                 return f"步骤 {todo_id} 的依赖 {dependency} 必须是更早的步骤。"
