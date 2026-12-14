@@ -341,6 +341,16 @@ class RunManager:
             handle.disconnect_event.set()
         handle.cancel_event.set()
         if handle.ctx is not None:
+            auth = getattr(handle.ctx, "plan_authorization", None)
+            if auth is not None and not getattr(auth, "revoked", False):
+                reason = "连接断开，开发计划授权已失效。" if disconnect else "用户取消任务，开发计划授权已失效。"
+                auth.revoke(reason)
+                handle.ctx.write_blocked_reason = reason
+                store = getattr(handle.ctx, "runtime_store", None)
+                if store is not None and hasattr(store, "revoke_plan_authorization"):
+                    store.revoke_plan_authorization(
+                        auth.authorization_id, status="cancelled", reason=reason,
+                    )
             handle.ctx.abort_active()
         if disconnect and handle.consumer is not None:
             handle.consumer.close()
@@ -353,6 +363,17 @@ class RunManager:
         handle = self.get(run_id)
         if handle is None:
             return False
+        if handle.ctx is not None:
+            auth = getattr(handle.ctx, "plan_authorization", None)
+            if auth is not None and not getattr(auth, "revoked", False):
+                reason = "任务已暂停，开发计划授权已失效，继续前须重新确认。"
+                auth.revoke(reason)
+                handle.ctx.write_blocked_reason = reason
+                store = getattr(handle.ctx, "runtime_store", None)
+                if store is not None and hasattr(store, "revoke_plan_authorization"):
+                    store.revoke_plan_authorization(
+                        auth.authorization_id, status="revoked", reason=reason,
+                    )
         handle.pause_event.set()
         if handle.approval_broker is not None:
             handle.approval_broker.pause_pending()
@@ -463,6 +484,13 @@ class RunManager:
             return False, f"计划范围已变更为 v{snap['scope_version']}，不能批准旧范围 v{scope_version}。"
         if snap.get("delivery_blocked"):
             return False, snap.get("delivery_block_reason") or "当前计划存在被跳过的必验步骤，须修改需求并重新确认后再批准。"
+        existing_auth = getattr(ctx, "plan_authorization", None)
+        if (
+            existing_auth is not None
+            and not getattr(existing_auth, "revoked", False)
+            and existing_auth.scope_version == scope_version
+        ):
+            return False, f"计划范围 v{scope_version} 已处于授权状态，请勿重复批准。"
 
         preview = ctx.plan_permission_preview()
         task_id = getattr(ctx, "dev_task_id", "") or ""
@@ -476,7 +504,7 @@ class RunManager:
             task_id = f"task-{run_id}"
             ctx.dev_task_id = task_id
 
-        from agent.isolated_copy import create_isolated_workspace_copy
+        from agent.isolated_copy import cleanup_isolated_workspace_copy, create_isolated_workspace_copy
         from agent.tools.files import SANDBOX
         from agent.workspace import current_workspace
 
@@ -499,8 +527,20 @@ class RunManager:
                 )
             except Exception as exc:
                 return False, f"创建隔离工作区副本失败：{exc}"
+            # P3.3：无法可靠建立 OS 沙箱隔离时暂停任务并明确说明原因，绝不降级放行。
+            runtime_env = getattr(isolated_copy, "runtime_env", None)
+            if runtime_env is not None and not runtime_env.sandbox_ready:
+                reason = runtime_env.isolation_error or "无法可靠建立 OS 进程沙箱隔离，任务已暂停。"
+                cleanup_isolated_workspace_copy(isolated_copy)
+                ctx.pause_reason = reason
+                handle.pause_event.set()
+                if handle.approval_broker is not None:
+                    handle.approval_broker.pause_pending()
+                return False, reason
         ctx.plan_authorization = auth
         ctx.isolated_copy = isolated_copy
+        ctx.write_blocked_reason = ""
+        ctx.pause_reason = ""
         plan_state.bind_authorized_scope(scope_version=auth.scope_version)
 
         store = getattr(ctx, "runtime_store", None)
@@ -542,6 +582,63 @@ class RunManager:
             handle.loop.call_soon_threadsafe(handle.queue.put_nowait, event)
         return True, ""
 
+    def revoke_plan(
+        self,
+        run_id: str,
+        owner: str,
+        *,
+        reason: str | None = None,
+    ) -> tuple[bool, str]:
+        """P3.4：撤销当前运行的开发计划授权，禁止后续写入、停止本次进程并记录现场。"""
+        handle = self.get(run_id)
+        if handle is None or handle.owner != owner or handle.worker_finished.is_set():
+            return False, "当前运行不存在、已结束或不属于当前连接"
+        ctx = handle.ctx
+        auth = getattr(ctx, "plan_authorization", None)
+        if auth is None or getattr(auth, "revoked", False):
+            return False, "当前没有可撤销的活跃计划授权"
+
+        revoke_reason = (reason or "").strip() or "用户撤销开发计划授权，后续写入已禁止。"
+        auth.revoke(revoke_reason)
+        ctx.write_blocked_reason = revoke_reason
+        ctx.pause_reason = revoke_reason
+        # 立即停止本次活跃子进程并唤醒/拒绝挂起审批，保留已完成的副本现场。
+        if hasattr(ctx, "abort_active"):
+            ctx.abort_active(set_cancel=False)
+        handle.pause_event.set()
+        if handle.approval_broker is not None:
+            handle.approval_broker.pause_pending()
+
+        store = getattr(ctx, "runtime_store", None)
+        if store is not None and hasattr(store, "revoke_plan_authorization"):
+            store.revoke_plan_authorization(
+                auth.authorization_id,
+                status="revoked",
+                reason=revoke_reason,
+            )
+
+        plan_state = getattr(ctx, "plan_state", None)
+        snap = plan_state.snapshot() if plan_state is not None else {}
+        updated_preview = ctx.plan_permission_preview() if hasattr(ctx, "plan_permission_preview") else None
+        if handle.queue is not None and handle.loop is not None and snap:
+            from .events import PlanUpdated
+
+            event = PlanUpdated(
+                run_id=run_id,
+                plan_version=snap.get("plan_version", 0),
+                scope_version=snap.get("scope_version", 0),
+                permission_preview=updated_preview,
+                todos=snap.get("todos") or [],
+                actor="user",
+                action="revoke_plan",
+                summary=f"已撤销开发计划授权（{auth.authorization_id}）：{revoke_reason}",
+                delivery_blocked=bool(snap.get("delivery_blocked")),
+                delivery_block_reason=str(snap.get("delivery_block_reason") or ""),
+                skipped_required_steps=list(snap.get("skipped_required_steps") or []),
+            )
+            handle.loop.call_soon_threadsafe(handle.queue.put_nowait, event)
+        return True, ""
+
     def disconnect(self, owner: str) -> None:
         """关闭连接的所有消费者，包括 run 已结束但事件尚未发完的情况。"""
         for handle in self.active_for(owner):
@@ -563,5 +660,16 @@ class RunManager:
             # 与移除活跃登记处于同一临界区，防止新任务见到半释放状态。
             if handle.lease is not None:
                 handle.lease.release()
+        if handle.ctx is not None:
+            auth = getattr(handle.ctx, "plan_authorization", None)
+            if auth is not None and not getattr(auth, "revoked", False):
+                auth.revoke("本次运行已结束，开发计划授权自动失效。")
+                store = getattr(handle.ctx, "runtime_store", None)
+                if store is not None and hasattr(store, "revoke_plan_authorization"):
+                    store.revoke_plan_authorization(
+                        auth.authorization_id,
+                        status="expired",
+                        reason="本次运行已结束，开发计划授权自动失效。",
+                    )
         if handle.approval_broker is not None:
             handle.approval_broker.cancel_pending()

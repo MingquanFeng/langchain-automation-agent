@@ -14,12 +14,12 @@
 
 ### 19.2 核心接口
 
-沿用当前 FastAPI 路由，不另建 `/api/v1` 服务或 SSE 通道。桌面工作台通过 `/ws` 发送 `run.start`、`cancel`、`approval.respond`，并接收结构化运行事件。Rust 宿主负责 sidecar 启停、服务地址和模型配置入口。
+沿用当前 FastAPI 路由，不另建 `/api/v1` 服务或 SSE 通道。桌面工作台通过 `/ws` 发送 `run.start`、`run.resume`、`cancel`、`pause`、`approval.respond`、`plan.adjust`、`plan.approve`、`plan.revoke`，并接收结构化运行事件。Rust 宿主负责 sidecar 启停、服务地址和模型配置入口。
 
 | 方法 | 接口 | 功能 |
 |---|---|---|
 | GET | `/health` | 服务健康状态与托管 sidecar 就绪校验 |
-| WS | `/ws` | 任务启动、取消、逐次审批及实时事件 |
+| WS | `/ws` | 任务启动、暂停/取消、逐次审批、计划调整/批准/撤销及实时事件 |
 | GET | `/threads`、`/threads/messages` | 会话列表与检查点消息；消息响应包含当前工作区最新持久化计划快照 `plan`（旧会话为 `null`） |
 | DELETE | `/threads` | 删除会话及关联运行记录 |
 | GET | `/runs`、`/runs/{run_id}/checks`、`/runs/{run_id}/approvals` | 运行历史、开发检查与审批执行记录 |

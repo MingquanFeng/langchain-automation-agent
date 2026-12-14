@@ -1481,3 +1481,90 @@ def test_ws_plan_approve_authorizes_scope_and_rejects_stale_or_out_of_scope(clie
             cleanup_isolated_workspace_copy(saved_copy_root)
         in_scope_file.unlink(missing_ok=True)
         oob_file.unlink(missing_ok=True)
+
+
+def test_ws_plan_revoke_stops_subsequent_writes_and_persists_revocation(client, monkeypatch, tmp_path):
+    """P3.4：WebSocket 收到 plan.revoke 后立即撤销授权、推送已撤销 plan.updated、落库并阻止后续写入。"""
+    from pathlib import Path
+    from langchain_core.messages import AIMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.store.memory import InMemoryStore
+    import agent.tools.files as files_mod
+    from agent.graph import build_agent
+    from agent.isolated_copy import cleanup_isolated_workspace_copy
+    from fakes import FakeModel
+
+    in_scope_rel = "out/p34_revoke_target.txt"
+    in_scope_file = files_mod.SANDBOX / in_scope_rel
+    in_scope_file.unlink(missing_ok=True)
+
+    responses = iter([
+        AIMessage(content="", tool_calls=[{
+            "name": "write_todos",
+            "args": {
+                "todos": [{
+                    "id": "s1",
+                    "content": "写入目标文件",
+                    "status": "in_progress",
+                    "candidate_files": [in_scope_rel],
+                }],
+            },
+            "id": "todo-p34",
+            "type": "tool_call",
+        }]),
+        AIMessage(content="", tool_calls=[{
+            "name": "write_file",
+            "args": {"path": "out/p34_wait.txt", "content": "wait"},
+            "id": "write-p34-wait",
+            "type": "tool_call",
+        }]),
+        AIMessage(content="", tool_calls=[{
+            "name": "write_file",
+            "args": {"path": in_scope_rel, "content": "should-not-write"},
+            "id": "write-p34-after-revoke",
+            "type": "tool_call",
+        }]),
+        AIMessage(content="结束"),
+    ])
+    fake_agent = build_agent(model=FakeModel(messages=responses), checkpointer=InMemorySaver(), store=InMemoryStore())
+    monkeypatch.setattr(server_mod, "get_agent", lambda: fake_agent)
+
+    saved_copy_root = ""
+    try:
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({"type": "run.start", "instruction": "测试撤销计划授权"})
+            before = _drain_until(ws, {"approval.request", "run.end", "run.error"})
+            assert before[-1]["type"] == "approval.request"
+            run_id = before[-1]["run_id"]
+
+            # 1. 批准范围 v1
+            ws.send_json({"type": "plan.approve", "run_id": run_id, "scope_version": 1})
+            approved_ev = _drain_until(ws, {"plan.updated", "run.error"})[-1]
+            assert approved_ev["type"] == "plan.updated"
+            assert approved_ev["permission_preview"]["approved"] is True
+            auth_id = approved_ev["permission_preview"]["authorization_id"]
+            saved_copy_root = approved_ev["permission_preview"].get("isolated_copy_root", "")
+
+            # 2. 撤销计划授权 -> 推送 revoked=True 的 plan.updated 并触发 run.paused
+            ws.send_json({"type": "plan.revoke", "run_id": run_id, "reason": "工作台点击撤销"})
+            after_revoke = _drain_until(ws, {"run.paused", "run.cancelled", "run.end", "run.error"})
+            plan_ev = next(e for e in after_revoke if e["type"] == "plan.updated" and e.get("action") == "revoke_plan")
+            assert plan_ev["permission_preview"]["approved"] is False
+            assert plan_ev["permission_preview"]["revoked"] is True
+            assert "工作台点击撤销" in plan_ev["permission_preview"]["revoke_reason"]
+            assert after_revoke[-1]["type"] == "run.paused"
+            assert "工作台点击撤销" in after_revoke[-1]["reason"]
+
+        assert not in_scope_file.exists()
+        if saved_copy_root:
+            assert not (Path(saved_copy_root) / in_scope_rel).exists()
+        store = server_mod.app.state.runtime_store
+        saved_auth = store.get_plan_authorization(auth_id)
+        assert saved_auth is not None
+        assert saved_auth["status"] == "revoked"
+        assert saved_auth["revoke_reason"] == "工作台点击撤销"
+    finally:
+        if saved_copy_root:
+            cleanup_isolated_workspace_copy(saved_copy_root)
+        in_scope_file.unlink(missing_ok=True)
+        (files_mod.SANDBOX / "out/p34_wait.txt").unlink(missing_ok=True)

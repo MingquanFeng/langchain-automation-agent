@@ -315,9 +315,18 @@ class StreamConsumer:
                 if ctx.repair_session is not None:
                     ctx.repair_session.close("paused", "修复已暂停，等待人工接管或继续。")
                 plan = ctx.plan_state.snapshot()
+                pause_reason = (
+                    getattr(ctx, "pause_reason", "")
+                    or (
+                        str(exc)
+                        if isinstance(exc, TaskPausedError) and str(exc) not in {"", "任务已在安全边界暂停"}
+                        else ""
+                    )
+                    or "已在安全边界暂停；已完成的操作已保留，可补充信息、调整计划或继续执行。"
+                )
                 self._emit_terminal(RunPaused(
                     run_id=self.run_id,
-                    reason="已在安全边界暂停；已完成的操作已保留，可补充信息、调整计划或继续执行。",
+                    reason=pause_reason,
                     plan_version=plan["plan_version"] if plan["todos"] else None,
                     scope_version=plan["scope_version"] if plan["todos"] else None,
                     todos=plan["todos"],

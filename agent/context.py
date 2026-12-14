@@ -225,6 +225,29 @@ class TaskPlanAuthorization:
     budget: dict[str, Any] = field(default_factory=dict)
     approved_at: float = field(default_factory=time.time)
     revoked: bool = False
+    revoked_reason: str = ""
+    revoked_at: float | None = None
+
+    def revoke(self, reason: str = "") -> bool:
+        """P3.4：撤销或失效本次开发计划授权；重复撤销返回 False。"""
+        if self.revoked:
+            return False
+        self.revoked = True
+        self.revoked_reason = reason or "当前开发计划授权已撤销，须重新申请审批。"
+        self.revoked_at = time.time()
+        return True
+
+    def scope_dict(self) -> dict[str, Any]:
+        """返回与 PlanState.scope_summary 同结构的授权范围快照，供权限差异比对。"""
+        return {
+            "write_paths": list(self.write_paths),
+            "required_commands": [
+                {"argv": list(cmd.get("argv") or ()), "cwd": str(cmd.get("cwd") or ".")}
+                for cmd in self.allowed_commands
+                if isinstance(cmd, dict) and isinstance(cmd.get("argv"), list)
+            ],
+            "acceptance_targets": list(self.acceptance_targets),
+        }
 
     @classmethod
     def from_plan(
@@ -280,15 +303,29 @@ class TaskPlanAuthorization:
         *,
         workspace: str | Path | None,
         current_scope_version: int,
+        script_workspace: str | Path | None = None,
     ) -> tuple[bool, str]:
         """逐次检查工具调用是否完全处于本次已批准计划边界内。"""
+        from .tools.risk import is_critical_config_path
+
         if self.revoked:
-            return False, "当前开发计划授权已撤销，须重新申请审批。"
+            return False, self.revoked_reason or "当前开发计划授权已撤销，须重新申请审批。"
         current_ws = str(Path(workspace).expanduser().resolve()) if workspace else ""
         if not self.workspace or current_ws != self.workspace:
             return False, "工作区与已批准的开发计划不一致，不能复用任务授权。"
         if current_scope_version <= 0 or current_scope_version != self.scope_version:
             return False, f"计划范围已变更为 v{current_scope_version}（原授权为 v{self.scope_version}），须重新申请审批。"
+
+        # P3.3：安装依赖、删除文件/目录、关键能力配置变更及 Git 写入必须保持单独逐次审批，
+        # 不得被开发计划授权自动放行。
+        if tool_name == "install_python_dependency":
+            return False, "安装依赖（install_python_dependency）须单独逐次审批，不得被开发计划授权自动放行。"
+        if tool_name in {"delete_file", "delete_directory"}:
+            return False, f"删除操作（{tool_name}）须单独逐次审批，不得被开发计划授权自动放行。"
+        if tool_name in {"git_stage", "git_commit", "git_branch"}:
+            return False, f"Git 写入操作（{tool_name}）须单独逐次审批，不得被开发计划授权自动放行。"
+        if tool_name in {"install_skill", "configure_mcp_server"}:
+            return False, f"关键配置变更（{tool_name}）须单独逐次审批，不得被开发计划授权自动放行。"
 
         ws_path = Path(self.workspace)
         if tool_name in _PLAN_AUTO_APPROVABLE_WRITE_TOOLS:
@@ -312,6 +349,8 @@ class TaskPlanAuthorization:
                 rel = _normalize_rel_path(ws_path, raw)
                 if rel is None or rel not in allowed:
                     return False, f"路径 {raw} 超出已批准开发计划的写入范围，须重新审批。"
+                if is_critical_config_path(rel):
+                    return False, f"路径 {raw} 属于关键配置文件，须单独逐次审批，不得被开发计划授权自动放行。"
             return True, self.basis()
 
         if tool_name == "run_command":
@@ -332,7 +371,8 @@ class TaskPlanAuthorization:
             if matched is None:
                 return False, f"命令 {argv}（cwd={cwd}）未在已批准的开发计划中，须重新审批。"
             expected_digests = matched.get("script_digests") or {}
-            actual_digests = compute_command_script_digests(self.workspace, argv, cwd)
+            digest_ws = script_workspace or self.workspace
+            actual_digests = compute_command_script_digests(digest_ws, argv, cwd)
             if actual_digests != expected_digests:
                 return False, "命令引用的脚本或配置文件内容已发生变化，须重新审批。"
             return True, self.basis()
@@ -568,6 +608,7 @@ class PlanState:
                 extra.append("启动验收实例前须审批目标与启动方式")
             if self.delivery_blocked:
                 extra.append("已跳过必验步骤：交付已阻止，须用户明确修改需求并重新确认")
+            extra.append("安装依赖、删除文件、关键配置变更及 Git 写入始终须单独逐次审批")
             extra.append("超出预览范围的文件、命令或外部操作须另行审批")
             return {
                 "plan_version": self.version,
@@ -1098,6 +1139,8 @@ class AgentContext:
     max_run_cost_usd: float | None = field(default=None, repr=False, compare=False)
     max_run_duration_seconds: int | None = field(default=None, repr=False, compare=False)
     abort_reason: str = field(default="", repr=False, compare=False)
+    pause_reason: str = field(default="", repr=False, compare=False)
+    write_blocked_reason: str = field(default="", repr=False, compare=False)
     context_debug: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
     # 长上下文工作记忆：按工作区隔离的文件摘要、关键约束，文件变更时自动标脏要求重读。
     observed_workspace: str = field(default="", repr=False, compare=False)
@@ -1121,7 +1164,57 @@ class AgentContext:
                                       else RUNTIME.max_run_duration_seconds),
         )
         auth = self.plan_authorization
-        if (
+        base_scope = (
+            auth.scope_dict()
+            if auth is not None
+            else (self.plan_state.authorized_scope if self.plan_state.authorized_scope else None)
+        )
+        base_scope_version = (
+            auth.scope_version
+            if auth is not None
+            else self.plan_state.authorized_scope_version
+        )
+        if base_scope is not None:
+            current_scope = PlanState.scope_summary(self.plan_state.snapshot()["todos"])
+            base_paths = set(base_scope.get("write_paths") or [])
+            cur_paths = set(current_scope.get("write_paths") or [])
+            base_cmds = {
+                (tuple(c.get("argv") or ()), str(c.get("cwd") or "."))
+                for c in (base_scope.get("required_commands") or [])
+                if isinstance(c, dict)
+            }
+            cur_cmds = {
+                (tuple(c.get("argv") or ()), str(c.get("cwd") or "."))
+                for c in (current_scope.get("required_commands") or [])
+                if isinstance(c, dict)
+            }
+            base_targets = set(base_scope.get("acceptance_targets") or [])
+            cur_targets = set(current_scope.get("acceptance_targets") or [])
+            added_paths = sorted(cur_paths - base_paths)
+            removed_paths = sorted(base_paths - cur_paths)
+            added_cmds = [{"argv": list(a), "cwd": c} for a, c in sorted(cur_cmds - base_cmds)]
+            removed_cmds = [{"argv": list(a), "cwd": c} for a, c in sorted(base_cmds - cur_cmds)]
+            added_targets = sorted(cur_targets - base_targets)
+            removed_targets = sorted(base_targets - cur_targets)
+            has_diff = bool(
+                added_paths or removed_paths or added_cmds or removed_cmds or added_targets or removed_targets
+            )
+            preview["permission_diff"] = {
+                "base_scope_version": base_scope_version,
+                "has_diff": has_diff,
+                "added_write_paths": added_paths,
+                "removed_write_paths": removed_paths,
+                "added_commands": added_cmds,
+                "removed_commands": removed_cmds,
+                "added_targets": added_targets,
+                "removed_targets": removed_targets,
+            }
+        if auth is not None and auth.revoked:
+            preview["approved"] = False
+            preview["revoked"] = True
+            preview["authorization_id"] = auth.authorization_id
+            preview["revoke_reason"] = auth.revoked_reason
+        elif (
             auth is not None
             and not auth.revoked
             and not preview.get("delivery_blocked")
@@ -1129,10 +1222,14 @@ class AgentContext:
             and auth.scope_version == preview.get("scope_version")
         ):
             preview["approved"] = True
+            preview["revoked"] = False
             preview["authorization_id"] = auth.authorization_id
             preview["authorized_scope_version"] = auth.scope_version
             if self.isolated_copy is not None:
                 preview["isolated_copy_root"] = str(getattr(self.isolated_copy, "copy_root", ""))
+                runtime_env = getattr(self.isolated_copy, "runtime_env", None)
+                if runtime_env is not None and hasattr(runtime_env, "summary"):
+                    preview["runtime_env"] = runtime_env.summary()
         return preview
 
     def persist_plan_version(self, *, actor: str, action: str, summary: str = "") -> str | None:
@@ -1268,9 +1365,9 @@ class AgentContext:
         with self._abort_lock:
             self._cleanup_callbacks.append(callback)
 
-    def abort_active(self) -> None:
-        """立即触发所有活跃同步调用的中止回调。"""
-        if self.cancel_event is not None:
+    def abort_active(self, *, set_cancel: bool = True) -> None:
+        """立即触发所有活跃同步调用的中止回调；仅取消时置位 cancel_event，撤销/暂停可只停子进程。"""
+        if set_cancel and self.cancel_event is not None:
             self.cancel_event.set()
         with self._abort_lock:
             callbacks = list(self._abort_callbacks.values())

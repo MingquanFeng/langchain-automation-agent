@@ -560,6 +560,8 @@ class RuntimeStore:
                     connection.execute("ALTER TABLE plan_authorizations ADD COLUMN copy_root TEXT NOT NULL DEFAULT ''")
                 if "source_baseline_json" not in auth_columns:
                     connection.execute("ALTER TABLE plan_authorizations ADD COLUMN source_baseline_json TEXT NOT NULL DEFAULT '{}'")
+                if "revoke_reason" not in auth_columns:
+                    connection.execute("ALTER TABLE plan_authorizations ADD COLUMN revoke_reason TEXT NOT NULL DEFAULT ''")
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS idx_plan_authorizations_task "
                     "ON plan_authorizations(task_id, approved_at DESC)"
@@ -2477,7 +2479,47 @@ class RuntimeStore:
             "status": row["status"],
             "approved_at": row["approved_at"],
             "revoked_at": row["revoked_at"],
+            "revoke_reason": row["revoke_reason"] if "revoke_reason" in row.keys() else "",
         }
+
+    def revoke_plan_authorization(
+        self,
+        authorization_id: str,
+        *,
+        status: str = "revoked",
+        reason: str = "",
+        revoked_at: float | None = None,
+    ) -> bool:
+        """P3.4：将指定计划授权标记为撤销/失效/取消并记录原因与时间戳。"""
+        if not authorization_id:
+            return False
+        self.initialize()
+        now = revoked_at if revoked_at is not None else time.time()
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT task_id, status FROM plan_authorizations WHERE authorization_id = ?",
+                (authorization_id,),
+            ).fetchone()
+            if row is None or row["status"] != "active":
+                return False
+            connection.execute(
+                """
+                UPDATE plan_authorizations
+                SET status = ?, revoked_at = ?, revoke_reason = ?
+                WHERE authorization_id = ? AND status = 'active'
+                """,
+                (status, now, reason or "", authorization_id),
+            )
+            task_status = "cancelled" if status == "cancelled" else "paused"
+            connection.execute(
+                """
+                UPDATE dev_tasks
+                SET status = ?, updated_at = ?
+                WHERE task_id = ?
+                """,
+                (task_status, now, row["task_id"]),
+            )
+            return True
 
     def record_artifact(
         self,

@@ -470,6 +470,15 @@ function sendPlanApprove(scopeVersion) {
   }));
 }
 
+function sendPlanRevoke(reason = "用户在工作台撤销开发计划授权") {
+  if (!activeRunId || !socket || socket.readyState !== WebSocket.OPEN) return;
+  socket.send(JSON.stringify({
+    type: "plan.revoke",
+    run_id: activeRunId,
+    reason,
+  }));
+}
+
 function renderPlanPermissionPreview(preview) {
   if (!preview || typeof preview !== "object" || !Number.isInteger(preview.scope_version)) {
     planPermissionPreview.hidden = true;
@@ -483,7 +492,7 @@ function renderPlanPermissionPreview(preview) {
   const limit = (value, unit = "") => Number(value) > 0 ? `${value}${unit}` : "未设置";
   const statusLabel = preview.delivery_blocked
     ? "禁止交付"
-    : (preview.approved ? "已授权" : "待授权");
+    : (preview.revoked ? "已撤销" : (preview.approved ? "已授权" : "待授权"));
   planPermissionSummary.textContent = `权限预览 · 范围 v${preview.scope_version} · ${statusLabel}`;
   const lines = [
     `拟写入路径：${values(preview.write_paths)}`,
@@ -495,16 +504,54 @@ function renderPlanPermissionPreview(preview) {
     `预算：模型调用 ${limit(budget.max_model_calls)}；Token ${limit(budget.max_run_tokens)}；费用 ${limit(budget.max_run_cost_usd, " USD")}；时长 ${limit(budget.max_run_duration_seconds, " 秒")}`,
     `额外审批：${values(preview.additional_approvals)}`,
   ];
-  if (preview.approved && preview.authorization_id) {
+  if (preview.authorization_id && (preview.approved || preview.revoked)) {
     lines.push(`授权编号：${preview.authorization_id}`);
+  }
+  if (preview.revoked) {
+    lines.push(`撤销原因：${preview.revoke_reason || "用户已撤销授权，后续写入已禁止"}`);
+  }
+  const diff = preview.permission_diff;
+  if (diff && typeof diff === "object" && diff.has_diff) {
+    const diffParts = [];
+    if (Array.isArray(diff.added_write_paths) && diff.added_write_paths.length) {
+      diffParts.push(`+ 写入路径：${diff.added_write_paths.join("、")}`);
+    }
+    if (Array.isArray(diff.removed_write_paths) && diff.removed_write_paths.length) {
+      diffParts.push(`- 写入路径：${diff.removed_write_paths.join("、")}`);
+    }
+    if (Array.isArray(diff.added_commands) && diff.added_commands.length) {
+      diffParts.push(`+ 命令：${commands(diff.added_commands)}`);
+    }
+    if (Array.isArray(diff.removed_commands) && diff.removed_commands.length) {
+      diffParts.push(`- 命令：${commands(diff.removed_commands)}`);
+    }
+    if (Array.isArray(diff.added_targets) && diff.added_targets.length) {
+      diffParts.push(`+ 验收实例：${diff.added_targets.join("、")}`);
+    }
+    if (Array.isArray(diff.removed_targets) && diff.removed_targets.length) {
+      diffParts.push(`- 验收实例：${diff.removed_targets.join("、")}`);
+    }
+    if (diffParts.length) {
+      lines.push(`权限差异（对比 v${diff.base_scope_version || 0}）：${diffParts.join("；")}`);
+    }
   }
   if (preview.delivery_blocked) {
     lines.push(`交付状态：已阻止（${preview.delivery_block_reason || "用户跳过了必验步骤，须明确修改需求并重新确认"}）`);
   }
   planPermissionContent.textContent = lines.join("\n");
-  const existingApproveBtn = planPermissionPreview.querySelector(".plan-approve-btn");
-  if (existingApproveBtn) existingApproveBtn.remove();
-  if (activeRunId && !preview.approved && !preview.delivery_blocked && preview.scope_version > 0) {
+  for (const existingBtn of planPermissionPreview.querySelectorAll(".plan-approve-btn, .plan-revoke-btn")) {
+    existingBtn.remove();
+  }
+  if (activeRunId && preview.approved && !preview.revoked) {
+    const revokeBtn = document.createElement("button");
+    revokeBtn.type = "button";
+    revokeBtn.className = "execution-todo-btn plan-revoke-btn";
+    revokeBtn.textContent = "撤销授权";
+    revokeBtn.addEventListener("click", () => {
+      sendPlanRevoke("用户在工作台撤销开发计划授权");
+    });
+    planPermissionPreview.append(revokeBtn);
+  } else if (activeRunId && !preview.approved && !preview.delivery_blocked && preview.scope_version > 0) {
     const approveBtn = document.createElement("button");
     approveBtn.type = "button";
     approveBtn.className = "execution-todo-btn plan-approve-btn";

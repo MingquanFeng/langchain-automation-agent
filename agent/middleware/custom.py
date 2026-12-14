@@ -180,6 +180,7 @@ class TaskGateMiddleware(AgentMiddleware):
                         tc.get("args") or {},
                         workspace=auth_ws,
                         current_scope_version=scope_ver,
+                        script_workspace=getattr(isolated, "copy_root", None) if isolated is not None else auth_ws,
                     )
                     if ok:
                         continue

@@ -66,7 +66,14 @@ from ..tools.edits import (
     discard_approval_preview,
     prepare_approval_preview,
 )
-from ..context import TaskCancelledError, TaskPausedError, check_cancelled, check_paused, resolve_runtime_store
+from ..context import (
+    TaskCancelledError,
+    TaskPausedError,
+    check_cancelled,
+    check_paused,
+    resolve_runtime_store,
+    run_context_scope,
+)
 from ..redaction import redact_sensitive_text, redact_value
 from ..workspace import workspace_scope
 
@@ -220,11 +227,12 @@ class EventBridgeMiddleware(AgentMiddleware):
         runtime = getattr(request, "runtime", None)
         context = getattr(runtime, "context", None)
         isolated = getattr(context, "isolated_copy", None)
-        if isolated is not None and getattr(isolated, "copy_root", None):
-            with workspace_scope(isolated.copy_root, rules=getattr(isolated, "inherited_rules", None)):
+        with run_context_scope(context):
+            if isolated is not None and getattr(isolated, "copy_root", None):
+                with workspace_scope(isolated.copy_root, rules=getattr(isolated, "inherited_rules", None)):
+                    return self._wrap_tool_call_in_workspace(request, handler)
+            with workspace_scope(getattr(context, "workspace", None)):
                 return self._wrap_tool_call_in_workspace(request, handler)
-        with workspace_scope(getattr(context, "workspace", None)):
-            return self._wrap_tool_call_in_workspace(request, handler)
 
     def _wrap_tool_call_in_workspace(self, request, handler):
         """包住一次工具调用：策略限额 → 预览与审批 → 执行与事件发射 → 统一清理。
@@ -274,6 +282,14 @@ class EventBridgeMiddleware(AgentMiddleware):
             return repair_blocked
 
         entered_pending = session is not None and name in {"edit_file", "edit_files"}
+        if decision != "allow":
+            write_blocked = getattr(ctx, "write_blocked_reason", "") if ctx is not None else ""
+            if write_blocked:
+                msg = f"{write_blocked} 后续写入或命令执行已禁止。"
+                self._record_plan_receipt(ctx, name, ok=False, message=msg)
+                self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": msg})
+                return ToolMessage(content=msg, name=name, tool_call_id=call_id, status="error")
+
         try:
             event_args, preview_error = self._prepare_preview(ctx, name, call_id, args)
             if preview_error:
@@ -472,6 +488,7 @@ class EventBridgeMiddleware(AgentMiddleware):
                 raw_args if raw_args is not None else event_args,
                 workspace=auth_ws,
                 current_scope_version=current_scope,
+                script_workspace=getattr(isolated, "copy_root", None) if isolated is not None else auth_ws,
             )
             if in_scope:
                 if ctx is not None:
@@ -552,6 +569,29 @@ class EventBridgeMiddleware(AgentMiddleware):
                     "cancelled": ("cancelled", "修复已停止：用户取消了审批。"),
                 }.get(approval, ("rejected", "修复已停止：用户拒绝了编辑或检查。"))
                 _close_repair(session, *terminal)
+            elif ctx is not None and plan_auth is not None and not getattr(plan_auth, "revoked", False):
+                # P3.4：交互审批被明确拒绝或超时时，撤销当前计划授权、禁止后续写入、停止本次进程并记录现场。
+                broker_outcome = getattr(ctx, "approval_results", {}).get(call_id)
+                if broker_outcome in {"rejected", "timed_out"}:
+                    reason = (
+                        "审批超时，开发计划授权已失效，后续写入已禁止。"
+                        if broker_outcome == "timed_out"
+                        else "审批被拒绝，开发计划授权已失效，后续写入已禁止。"
+                    )
+                    plan_auth.revoke(reason)
+                    ctx.write_blocked_reason = reason
+                    ctx.pause_reason = reason
+                    if hasattr(ctx, "abort_active"):
+                        ctx.abort_active(set_cancel=False)
+                    if getattr(ctx, "pause_event", None) is not None:
+                        ctx.pause_event.set()
+                    store = getattr(ctx, "runtime_store", None)
+                    if store is not None and hasattr(store, "revoke_plan_authorization"):
+                        store.revoke_plan_authorization(
+                            plan_auth.authorization_id,
+                            status="expired" if broker_outcome == "timed_out" else "revoked",
+                            reason=reason,
+                        )
             self._emit({
                 "type": "tool.error", "name": name, "call_id": call_id,
                 "message": message, **_repair_payload(session),

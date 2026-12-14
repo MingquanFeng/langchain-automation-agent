@@ -437,3 +437,355 @@ def test_task_plan_authorization_checks_paths_script_digest_and_records_basis(tm
     assert approvals[0]["call_id"] == "c-in"
     assert approvals[0]["approval_basis"] == auth.basis()
     assert approvals[0]["scope_version"] == 1
+
+
+def test_p33_high_risk_ops_and_critical_config_never_auto_approved_by_plan(tmp_path: Path, monkeypatch) -> None:
+    """P3.3：安装依赖、删除文件、关键配置变更及 Git 写入必须保持单独逐次审批，不得被计划授权自动放行。"""
+    from agent.context import AgentContext, TaskPlanAuthorization
+    from agent.graph import build_agent
+    from agent.tools import files as files_mod
+    from agent.tools.risk import is_critical_config_path, supports_session_approval
+    from fakes import FakeModel
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    (ws / ".env.example").write_text("FOO=bar\n", encoding="utf-8")
+    monkeypatch.setattr(files_mod, "SANDBOX", ws.resolve())
+
+    # 1. 风险表：高风险删除、安装依赖、能力配置与 Git 写入均禁止会话级放行
+    for tool_name in (
+        "install_python_dependency",
+        "delete_file",
+        "delete_directory",
+        "install_skill",
+        "configure_mcp_server",
+        "git_stage",
+        "git_commit",
+        "git_branch",
+    ):
+        assert supports_session_approval(tool_name) is False
+
+    # 2. 关键配置路径识别：依赖/锁文件/环境密钥/工作区规则/CI/部署均判定为关键配置，普通源码与示例模板不误判
+    for crit in (
+        "pyproject.toml",
+        "package.json",
+        "package-lock.json",
+        "uv.lock",
+        "requirements.txt",
+        "requirements-dev.txt",
+        "Cargo.toml",
+        "Cargo.lock",
+        ".env",
+        ".env.local",
+        ".axu/rules.json",
+        ".github/workflows/ci.yml",
+        "desktop/src-tauri/tauri.conf.json",
+    ):
+        assert is_critical_config_path(crit) is True, crit
+    for normal in ("app.py", "src/service.py", "tests/test_app.py", ".env.example", "docs/README.md"):
+        assert is_critical_config_path(normal) is False, normal
+
+    # 3. 即使计划候选写路径显式包含关键配置文件，TaskPlanAuthorization 仍禁止自动放行
+    todos = [{
+        "id": "s1",
+        "content": "修改代码与配置",
+        "status": "in_progress",
+        "candidate_files": ["app.py", "pyproject.toml", "package.json", ".axu/rules.json", ".env.example"],
+    }]
+    auth = TaskPlanAuthorization.from_plan(
+        task_id="task-p33-risk",
+        workspace=str(ws),
+        plan_version=1,
+        scope_version=1,
+        todos=todos,
+        budget={"max_model_calls": 30},
+    )
+    assert auth.check_tool_call("write_file", {"path": "app.py"}, workspace=ws, current_scope_version=1)[0] is True
+    assert auth.check_tool_call("write_file", {"path": ".env.example"}, workspace=ws, current_scope_version=1)[0] is True
+
+    for crit_path in ("pyproject.toml", "package.json", ".axu/rules.json"):
+        ok, reason = auth.check_tool_call("write_file", {"path": crit_path}, workspace=ws, current_scope_version=1)
+        assert ok is False and "关键配置" in reason
+    ok_batch, reason_batch = auth.check_tool_call(
+        "edit_files",
+        {"edits": [{"path": "app.py"}, {"path": "pyproject.toml"}]},
+        workspace=ws,
+        current_scope_version=1,
+    )
+    assert ok_batch is False and "关键配置" in reason_batch
+
+    for tool_name, tool_args, keyword in (
+        ("install_python_dependency", {"package": "pytest", "version": "8.0.0"}, "安装依赖"),
+        ("delete_file", {"path": "app.py"}, "删除"),
+        ("delete_directory", {"path": "sub"}, "删除"),
+        ("git_stage", {"paths": ["app.py"]}, "Git"),
+        ("git_commit", {"message": "feat: x"}, "Git"),
+        ("git_branch", {"action": "create", "name": "feat/x"}, "Git"),
+        ("configure_mcp_server", {"name": "x"}, "关键配置"),
+        ("install_skill", {"name": "x"}, "关键配置"),
+    ):
+        ok, reason = auth.check_tool_call(tool_name, tool_args, workspace=ws, current_scope_version=1)
+        assert ok is False and keyword in reason
+
+    # 4. 端到端通过 Agent：正常计划内写入自动通过，关键配置/删除/安装依赖/Git 写入必须触发逐次审批弹窗
+    popup_calls: list[tuple[str, str]] = []
+    ctx = AgentContext(
+        task_name="p33-approval-gate",
+        trigger="api",
+        allow_write=False,
+        workspace=str(ws),
+        approval_handler=lambda name, cid, _args: popup_calls.append((name, cid)) or False,
+    )
+    ctx.plan_state.restore(todos, version=1, scope_version=1)
+    ctx.plan_authorization = auth
+
+    agent = build_agent(
+        model=FakeModel(messages=iter([
+            AIMessage(content="", tool_calls=[
+                {"name": "write_file", "args": {"path": "app.py", "content": "x = 2\n"}, "id": "c-ok", "type": "tool_call"},
+                {"name": "write_file", "args": {"path": "pyproject.toml", "content": "hacked"}, "id": "c-cfg", "type": "tool_call"},
+                {"name": "delete_file", "args": {"path": "app.py"}, "id": "c-del", "type": "tool_call"},
+                {"name": "git_stage", "args": {"paths": ["app.py"]}, "id": "c-git", "type": "tool_call"},
+            ]),
+            AIMessage(content="完成"),
+        ])),
+        checkpointer=InMemorySaver(),
+    )
+    agent.invoke(
+        {"messages": [HumanMessage(content="执行修改")]},
+        {"configurable": {"thread_id": "t-p33-gate"}},
+        context=ctx,
+    )
+    assert (ws / "app.py").read_text(encoding="utf-8") == "x = 2\n"
+    assert (ws / "pyproject.toml").read_text(encoding="utf-8") == '[project]\nname = "demo"\n'
+    assert len(popup_calls) == 3
+    assert set(popup_calls) == {
+        ("write_file", "c-cfg"),
+        ("delete_file", "c-del"),
+        ("git_stage", "c-git"),
+    }
+
+
+def test_p34_revoke_timeout_diff_and_anti_inheritance(tmp_path, monkeypatch) -> None:
+    """P3.4：撤销/超时/拒绝后禁止后续写入并停止进程；权限差异可计算；旧连接/切工作区/重复答复不得继承授权。"""
+    from pathlib import Path
+    from agent.context import AgentContext, TaskPlanAuthorization
+    from agent.graph import build_agent
+    from agent.tools import files as files_mod
+    from fakes import FakeModel
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from runtime.runs import RunHandle, RunManager
+    from runtime.storage import RuntimeStore
+
+    ws = tmp_path / "ws_a"
+    ws_b = tmp_path / "ws_b"
+    ws.mkdir()
+    ws_b.mkdir()
+    (ws / "a.py").write_text("a = 1\n", encoding="utf-8")
+    monkeypatch.setattr(files_mod, "SANDBOX", ws.resolve())
+
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    store.initialize()
+    store.start_run(
+        run_id="run-p34",
+        thread_id="thread-p34",
+        task_name="p34-test",
+        trigger="api",
+        instruction="测试撤销与防继承",
+        workspace=str(ws),
+    )
+
+    todos_v1 = [{
+        "id": "s1",
+        "content": "修改 a.py 并测试",
+        "status": "pending",
+        "candidate_files": ["a.py"],
+        "required_commands": [{"argv": ["pytest", "-q"], "cwd": "."}],
+        "launch_target": "http://127.0.0.1:8000",
+    }]
+    aborted = []
+    pause_ev = threading.Event()
+    ctx = AgentContext(
+        task_name="p34-test",
+        trigger="api",
+        allow_write=False,
+        workspace=str(ws),
+        run_id="run-p34",
+        thread_id="thread-p34",
+        runtime_store=store,
+        pause_event=pause_ev,
+    )
+    ctx.register_abort(lambda: aborted.append("stopped"))
+    ctx.plan_state.restore(todos_v1, version=1, scope_version=1)
+
+    manager = RunManager()
+    handle = RunHandle(
+        run_id="run-p34",
+        owner="conn-1",
+        thread_id="thread-p34",
+        instruction="测试撤销",
+        task_name="p34-test",
+        pause_event=pause_ev,
+        ctx=ctx,
+    )
+    manager._runs["run-p34"] = handle
+
+    try:
+        # 1. 旧连接/其他连接不能批准
+        ok_other, _ = manager.approve_plan("run-p34", "conn-old", scope_version=1)
+        assert ok_other is False
+
+        # 2. 合法连接批准成功；重复批准同一 scope_version 被拒绝
+        ok_app, err_app = manager.approve_plan("run-p34", "conn-1", scope_version=1)
+        assert ok_app is True, err_app
+        assert ctx.plan_authorization is not None
+        auth_id = ctx.plan_authorization.authorization_id
+        ok_dup, dup_msg = manager.approve_plan("run-p34", "conn-1", scope_version=1)
+        assert ok_dup is False and "重复批准" in dup_msg
+
+        # 3. 切换工作区不能继承授权
+        ok_ws, _ = ctx.plan_authorization.check_tool_call(
+            "write_file", {"path": "a.py"}, workspace=ws_b, current_scope_version=1,
+        )
+        assert ok_ws is False
+
+        # 4. 权限差异：变更计划移除命令后，permission_preview 展示差异
+        ctx.plan_state.restore(
+            [{
+                "id": "s1",
+                "content": "仅修改 a.py",
+                "status": "pending",
+                "candidate_files": ["a.py"],
+                "required_commands": [],
+                "launch_target": "",
+            }],
+            version=2,
+            scope_version=2,
+            authorized_scope=ctx.plan_authorization.scope_dict(),
+            authorized_scope_version=1,
+        )
+        diff = ctx.plan_permission_preview()["permission_diff"]
+        assert diff["has_diff"] is True
+        assert diff["base_scope_version"] == 1
+        assert len(diff["removed_commands"]) == 1
+        assert diff["removed_targets"] == ["http://127.0.0.1:8000"]
+
+        # 5. 旧连接不能撤销；合法连接撤销后停止进程、置位暂停、落库撤销记录；重复撤销被拒绝
+        ok_rev_other, _ = manager.revoke_plan("run-p34", "conn-old", reason="越权撤销")
+        assert ok_rev_other is False
+        ok_rev, err_rev = manager.revoke_plan("run-p34", "conn-1", reason="用户主动撤销")
+        assert ok_rev is True, err_rev
+        assert ctx.plan_authorization.revoked is True
+        assert pause_ev.is_set()
+        assert aborted == ["stopped"]
+        assert "用户主动撤销" in ctx.write_blocked_reason
+        saved = store.get_plan_authorization(auth_id)
+        assert saved is not None and saved["status"] == "revoked"
+        assert saved["revoke_reason"] == "用户主动撤销"
+        ok_rev_dup, _ = manager.revoke_plan("run-p34", "conn-1", reason="重复撤销")
+        assert ok_rev_dup is False
+
+        # 6. 撤销后禁止后续写入（即使原本在范围内）
+        ctx.pause_event = None
+        agent = build_agent(
+            model=FakeModel(messages=iter([
+                AIMessage(content="", tool_calls=[
+                    {"name": "write_file", "args": {"path": "a.py", "content": "should-not-write"}, "id": "c-after-rev", "type": "tool_call"},
+                ]),
+                AIMessage(content="已停止"),
+            ])),
+            checkpointer=InMemorySaver(),
+        )
+        agent.invoke(
+            {"messages": [HumanMessage(content="继续写")]},
+            {"configurable": {"thread_id": "thread-p34"}},
+            context=ctx,
+        )
+        assert (ws / "a.py").read_text(encoding="utf-8") == "a = 1\n"
+        if ctx.isolated_copy is not None:
+            assert (Path(ctx.isolated_copy.copy_root) / "a.py").read_text(encoding="utf-8") == "a = 1\n"
+    finally:
+        if ctx.isolated_copy is not None:
+            from agent.isolated_copy import cleanup_isolated_workspace_copy
+
+            cleanup_isolated_workspace_copy(ctx.isolated_copy)
+
+    # 7. 审批超时（ApprovalBroker）：自动撤销计划授权、禁止后续写入、停止进程并落库 expired
+    auth2 = TaskPlanAuthorization.from_plan(
+        task_id="task-p34-to",
+        workspace=str(ws),
+        plan_version=1,
+        scope_version=1,
+        todos=todos_v1,
+        budget={},
+    )
+    store.record_plan_authorization(
+        authorization_id=auth2.authorization_id,
+        task_id=auth2.task_id,
+        run_id="run-p34",
+        thread_id="thread-p34",
+        workspace=str(ws),
+        scope_version=1,
+        plan_version=1,
+        write_paths=["a.py"],
+        commands=[],
+        acceptance_targets=[],
+        budget={},
+    )
+    emitted: queue.Queue = queue.Queue()
+    aborted2 = []
+    pause2 = threading.Event()
+    ctx2 = AgentContext(
+        task_name="p34-timeout",
+        trigger="api",
+        allow_write=False,
+        workspace=str(ws),
+        run_id="run-p34",
+        runtime_store=store,
+        pause_event=pause2,
+    )
+    ctx2.register_abort(lambda: aborted2.append("stopped"))
+    broker = ApprovalBroker(
+        run_id="run-p34",
+        emit=emitted.put,
+        cancel_event=threading.Event(),
+        pause_event=pause2,
+        timeout=0.02,
+        outcomes=ctx2.approval_results,
+    )
+    ctx2.approval_handler = broker.request
+    ctx2.plan_state.restore(todos_v1, version=1, scope_version=1)
+    ctx2.plan_authorization = auth2
+
+    agent2 = build_agent(
+        model=FakeModel(messages=iter([
+            AIMessage(content="", tool_calls=[
+                {"name": "write_file", "args": {"path": "oob.py", "content": "x"}, "id": "c-to", "type": "tool_call"},
+            ]),
+            AIMessage(content="", tool_calls=[
+                {"name": "write_file", "args": {"path": "a.py", "content": "blocked-after-to"}, "id": "c-after-to", "type": "tool_call"},
+            ]),
+            AIMessage(content="结束"),
+        ])),
+        checkpointer=InMemorySaver(),
+    )
+    from agent.context import TaskPausedError
+
+    with pytest.raises(TaskPausedError):
+        agent2.invoke(
+            {"messages": [HumanMessage(content="触发超时")]},
+            {"configurable": {"thread_id": "thread-p34-to"}},
+            context=ctx2,
+        )
+    assert auth2.revoked is True
+    assert pause2.is_set()
+    assert aborted2 == ["stopped"]
+    assert "超时" in ctx2.write_blocked_reason
+    assert (ws / "a.py").read_text(encoding="utf-8") == "a = 1\n"
+    saved2 = store.get_plan_authorization(auth2.authorization_id)
+    assert saved2 is not None and saved2["status"] == "expired"

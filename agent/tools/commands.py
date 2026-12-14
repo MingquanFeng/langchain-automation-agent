@@ -22,9 +22,21 @@ from typing import Any
 from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
 
-from ..context import AgentContext, TaskCancelledError, check_cancelled, resolve_runtime_store
+from ..context import (
+    AgentContext,
+    TaskCancelledError,
+    TaskPausedError,
+    check_cancelled,
+    get_current_context,
+    resolve_runtime_store,
+)
 from ..redaction import redact_sensitive_text
-from ..sandbox import is_os_sandbox_supported, sandbox_temp_dir, wrap_command_for_sandbox
+from ..sandbox import (
+    is_os_sandbox_supported,
+    sandbox_temp_dir,
+    verify_reliable_sandbox_isolation,
+    wrap_command_for_sandbox,
+)
 from . import files as files_mod
 
 
@@ -51,6 +63,12 @@ _COMMAND_ALLOW_NETWORK: ContextVar[bool] = ContextVar("_command_allow_network", 
 
 class CommandValidationError(ValueError):
     """命令不属于受控开发白名单。"""
+
+
+def _active_isolated_copy(context: AgentContext | None = None) -> Any:
+    """获取当前上下文绑定的隔离工作区副本（如有）。"""
+    ctx = context if context is not None else get_current_context()
+    return getattr(ctx, "isolated_copy", None) if ctx is not None else None
 
 
 def _workspace_root() -> Path:
@@ -248,6 +266,14 @@ def _validate_argv(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[lis
 
     python_project = _nearest_python_project_root(resolved_cwd, root)
     venv_commands = {name: _project_venv_python(python_project, name) for name in ("python", "python3")}
+    # P3.3：隔离副本排除了 .venv，但允许以只读方式复用原目录经校验的可信虚拟环境解释器与锁定依赖。
+    isolated_copy = _active_isolated_copy()
+    runtime_env = getattr(isolated_copy, "runtime_env", None) if isolated_copy is not None else None
+    trusted_py = getattr(runtime_env, "trusted_python", None) if runtime_env is not None else None
+    if trusted_py and Path(trusted_py).exists():
+        for name in ("python", "python3"):
+            if venv_commands[name] is None:
+                venv_commands[name] = Path(trusted_py)
     venv_paths = {str(path) for path in venv_commands.values() if path is not None}
     if command in {"pytest", sys.executable, "python", "python3"} | venv_paths:
         if command == "pytest":
@@ -452,15 +478,29 @@ def validate_saved_command(argv: list[str], cwd: str, timeout_seconds: int) -> t
     return preview, ""
 
 
-def _safe_environment(temp_dir: Path | None = None) -> dict[str, str]:
+def _safe_environment(
+    temp_dir: Path | None = None,
+    runtime_env: Any = None,
+) -> dict[str, str]:
     """只继承运行常见开发命令所需环境，不传递 API Key 等应用变量。"""
     # Tauri sidecar 的 PATH 可能不含 Homebrew Node 或 rustup Cargo；只补标准安装目录，
     # 不扫描项目目录或任意用户自定义脚本路径。
+    if runtime_env is None:
+        isolated = _active_isolated_copy()
+        runtime_env = getattr(isolated, "runtime_env", None) if isolated is not None else None
+
+    extra_bins: list[str] = []
+    source_nm = getattr(runtime_env, "source_node_modules", None) if runtime_env is not None else None
+    if isinstance(source_nm, str) and source_nm:
+        nm_bin = Path(source_nm) / ".bin"
+        if nm_bin.is_dir() and not nm_bin.is_symlink():
+            extra_bins.append(str(nm_bin))
+
     node_paths = [path for path in _NODE_BIN_DIRS if Path(path, "npm").is_file()]
     home = os.environ.get("HOME", "")
     cargo_bin = Path(home) / ".cargo" / "bin" if home else None
     cargo_paths = [str(cargo_bin)] if cargo_bin is not None and (cargo_bin / "cargo").is_file() else []
-    path_parts = [*node_paths, *cargo_paths, os.environ.get("PATH", os.defpath)]
+    path_parts = [*extra_bins, *node_paths, *cargo_paths, os.environ.get("PATH", os.defpath)]
     environment = {"PATH": os.pathsep.join(path_parts), "HOME": home}
     if temp_dir is not None:
         environment["TMPDIR"] = str(temp_dir)
@@ -468,6 +508,12 @@ def _safe_environment(temp_dir: Path | None = None) -> dict[str, str]:
         value = os.environ.get(name)
         if value:
             environment[name] = value
+    # P3.3：注入隔离测试库、测试配置与只读依赖路径变量，绝不泄露原目录密钥。
+    env_vars = getattr(runtime_env, "env_vars", None) if runtime_env is not None else None
+    if isinstance(env_vars, dict):
+        for key, value in env_vars.items():
+            if isinstance(key, str) and isinstance(value, str):
+                environment[key] = value
     return environment
 
 
@@ -498,17 +544,43 @@ def _run_process(
     context: AgentContext | None,
 ) -> tuple[str, int | None, str]:
     """运行命令并有界收集输出，返回 status、退出码和脱敏后的输出。"""
+    isolated_copy = _active_isolated_copy(context)
+    runtime_env = getattr(isolated_copy, "runtime_env", None) if isolated_copy is not None else None
+    deny_write_paths: list[Path] = []
+    if isolated_copy is not None and getattr(isolated_copy, "source_workspace", None):
+        # P3.3：隔离副本内执行任何脚本前必须确认 OS 沙箱可用且能可靠隔离原目录；
+        # 无法可靠隔离时立即暂停并明确说明原因，严禁降级为无沙箱执行。
+        ok, reason = verify_reliable_sandbox_isolation(
+            isolated_copy.source_workspace,
+            getattr(isolated_copy, "copy_root", _workspace_root()),
+        )
+        if not ok:
+            if context is not None:
+                context.pause_reason = reason
+                if context.pause_event is not None:
+                    context.pause_event.set()
+            raise TaskPausedError(reason)
+        deny_write_paths.append(Path(isolated_copy.source_workspace))
+
     with sandbox_temp_dir("axu-cmd-") as temp_dir:
-        sandbox_argv, _ = wrap_command_for_sandbox(
+        sandbox_argv, sandbox_active = wrap_command_for_sandbox(
             argv,
             workspace=_workspace_root(),
             temp_dir=temp_dir,
             allow_network=_COMMAND_ALLOW_NETWORK.get(),
+            deny_write_paths=deny_write_paths,
         )
+        if isolated_copy is not None and not sandbox_active:
+            reason = "OS 进程沙箱未能激活，无法可靠限制脚本对原目录的写入，任务已暂停。"
+            if context is not None:
+                context.pause_reason = reason
+                if context.pause_event is not None:
+                    context.pause_event.set()
+            raise TaskPausedError(reason)
         process = subprocess.Popen(
             sandbox_argv,
             cwd=cwd,
-            env=_safe_environment(temp_dir=temp_dir),
+            env=_safe_environment(temp_dir=temp_dir, runtime_env=runtime_env),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -612,6 +684,13 @@ def _run_audited_command(
         )
         if track_repair and context is not None:
             context.command_results[call_id] = {"status": "cancelled", "exit_code": None}
+        raise
+    except TaskPausedError as exc:
+        audit_store.finish_command_execution(
+            audit_id, status="paused", exit_code=None, output_summary=str(exc),
+        )
+        if track_repair and context is not None:
+            context.command_results[call_id] = {"status": "paused", "exit_code": None}
         raise
     except OSError as exc:
         message = redact_sensitive_text(f"{error_prefix}：{type(exc).__name__}: {exc}")

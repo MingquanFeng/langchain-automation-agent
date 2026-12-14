@@ -15,6 +15,7 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -22,6 +23,7 @@ from typing import Any
 import uuid
 
 from .config import APP_HOME
+from .sandbox import sandbox_backend, verify_reliable_sandbox_isolation
 from .workspace import WorkspaceRules, load_workspace_rules, match_workspace_rule
 
 
@@ -108,10 +110,82 @@ EXCLUDED_CACHE_SUFFIXES: frozenset[str] = frozenset({
     ".pyo",
 })
 
+# P3.3 隔离副本内准备独立运行环境的固定目录名（便于后续差异核对与清理跳过）
+ISOLATED_ENV_DIRNAME = ".axu-env"
+
+# 常见锁定依赖清单文件名，用于在副本中盘点可复用的锁定依赖
+LOCKFILE_NAMES: frozenset[str] = frozenset({
+    "uv.lock",
+    "poetry.lock",
+    "pipfile.lock",
+    "requirements.txt",
+    "requirements-dev.txt",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "cargo.lock",
+    "go.sum",
+})
+
+# 独立测试配置中必须重定向到副本隔离目录的环境变量键名
+_TEST_DB_ENV_KEYS: frozenset[str] = frozenset({
+    "DATABASE_URL",
+    "DB_URL",
+    "SQLITE_URL",
+})
+_TEST_DB_FILE_ENV_KEYS: frozenset[str] = frozenset({
+    "DB_PATH",
+    "SQLITE_PATH",
+    "RUNTIME_DB_PATH",
+    "MEMORY_DB_PATH",
+})
+_TEST_DATA_DIR_ENV_KEYS: frozenset[str] = frozenset({
+    "DATA_DIR",
+    "AXU_DATA_DIR",
+    "APP_HOME",
+})
+
 
 # ============================================================
 # 2. 数据结构
 # ============================================================
+
+@dataclass
+class IsolatedRuntimeEnv:
+    """P3.3 隔离副本内的可运行测试环境（独立测试库、测试配置与可信只读工具链引用）。"""
+
+    env_root: str
+    test_data_dir: str
+    test_db_path: str
+    test_config_path: str
+    test_tmp_dir: str
+    trusted_python: str | None = None
+    source_venv: str | None = None
+    source_node_modules: str | None = None
+    lockfiles: list[str] = field(default_factory=list)
+    env_vars: dict[str, str] = field(default_factory=dict)
+    sandbox_backend: str = "none"
+    sandbox_ready: bool = False
+    isolation_error: str = ""
+
+    def summary(self) -> dict[str, Any]:
+        """返回可序列化的隔离运行环境摘要，供数据库持久化与权限预览展示。"""
+        return {
+            "env_root": self.env_root,
+            "test_data_dir": self.test_data_dir,
+            "test_db_path": self.test_db_path,
+            "test_config_path": self.test_config_path,
+            "trusted_python": self.trusted_python,
+            "source_venv": self.source_venv,
+            "source_node_modules": self.source_node_modules,
+            "lockfiles": list(self.lockfiles),
+            "sandbox_backend": self.sandbox_backend,
+            "sandbox_ready": self.sandbox_ready,
+            "isolation_error": self.isolation_error,
+        }
+
 
 @dataclass
 class IsolatedWorkspaceCopy:
@@ -132,11 +206,12 @@ class IsolatedWorkspaceCopy:
         "symlinks": [],
     })
     git_baseline: dict[str, Any] = field(default_factory=dict)
+    runtime_env: IsolatedRuntimeEnv | None = None
     created_at: float = field(default_factory=time.time)
 
     def baseline_summary(self) -> dict[str, Any]:
         """返回可序列化的原目录与暂存区基线摘要，供数据库持久化。"""
-        return {
+        summary: dict[str, Any] = {
             "copy_id": self.copy_id,
             "source_workspace": self.source_workspace,
             "copy_root": self.copy_root,
@@ -150,6 +225,9 @@ class IsolatedWorkspaceCopy:
             "git_baseline": dict(self.git_baseline),
             "created_at": self.created_at,
         }
+        if self.runtime_env is not None:
+            summary["runtime_env"] = self.runtime_env.summary()
+        return summary
 
 
 # ============================================================
@@ -283,6 +361,145 @@ def _default_copy_base_dir() -> Path:
     return Path(tempfile.gettempdir()) / "axu-workcopies"
 
 
+def _build_isolated_test_config(
+    copy_root: Path,
+    *,
+    test_db_path: Path,
+    test_data_dir: Path,
+) -> str:
+    """基于副本内的示例配置生成独立测试配置，绝不读取原目录真实 .env 密钥。"""
+    overrides = {
+        "AXU_ISOLATED_ENV": "1",
+        "AXU_TEST_DB_PATH": str(test_db_path),
+        "AXU_TEST_DATA_DIR": str(test_data_dir),
+        "DATABASE_URL": f"sqlite:///{test_db_path}",
+    }
+    output_lines: list[str] = [
+        "# 由阿序 P3.3 自动生成的隔离测试配置（与原目录真实配置与数据库完全隔离）",
+    ]
+    seen_keys: set[str] = set()
+
+    template: Path | None = None
+    for name in (".env.example", ".env.sample", ".env.template"):
+        candidate = copy_root / name
+        if candidate.is_file() and not candidate.is_symlink():
+            template = candidate
+            break
+
+    if template is not None:
+        try:
+            raw_lines = template.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            raw_lines = []
+        for line in raw_lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, _, val = stripped.partition("=")
+            key_clean = key.strip()
+            if not key_clean:
+                continue
+            key_upper = key_clean.upper()
+            if key_upper in _TEST_DB_ENV_KEYS:
+                output_lines.append(f"{key_clean}=sqlite:///{test_db_path}")
+            elif key_upper in _TEST_DB_FILE_ENV_KEYS:
+                output_lines.append(f"{key_clean}={test_db_path}")
+            elif key_upper in _TEST_DATA_DIR_ENV_KEYS:
+                output_lines.append(f"{key_clean}={test_data_dir}")
+            else:
+                output_lines.append(f"{key_clean}={val.strip()}")
+            seen_keys.add(key_upper)
+
+    for key, value in overrides.items():
+        if key not in seen_keys:
+            output_lines.append(f"{key}={value}")
+    return "\n".join(output_lines) + "\n"
+
+
+def prepare_isolated_runtime_env(copy: IsolatedWorkspaceCopy) -> IsolatedRuntimeEnv:
+    """P3.3：在隔离副本内准备独立测试库与测试配置，并绑定可复用的只读可信工具链与锁定依赖。"""
+    source_root = Path(copy.source_workspace).expanduser().resolve()
+    copy_root = Path(copy.copy_root).expanduser().resolve()
+
+    backend = sandbox_backend()
+    sandbox_ready, isolation_error = verify_reliable_sandbox_isolation(source_root, copy_root)
+
+    env_root = copy_root / ISOLATED_ENV_DIRNAME
+    test_data_dir = env_root / "data"
+    test_tmp_dir = env_root / "tmp"
+    test_data_dir.mkdir(parents=True, exist_ok=True)
+    test_tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    # 初始化独立的空 SQLite 测试数据库，完全隔离于原目录的真实业务数据库。
+    test_db_path = test_data_dir / "test.sqlite3"
+    conn = sqlite3.connect(test_db_path)
+    conn.close()
+
+    # 生成独立测试配置文件（仅参考副本内的 .env.example 等模板，不接触原目录真实 .env）。
+    test_config_path = env_root / "test.env"
+    test_config_path.write_text(
+        _build_isolated_test_config(copy_root, test_db_path=test_db_path, test_data_dir=test_data_dir),
+        encoding="utf-8",
+    )
+
+    # 盘点副本中随工作树复制过来的锁定依赖清单。
+    lockfiles = sorted(
+        rel for rel in copy.copied_files
+        if Path(rel).name.lower() in LOCKFILE_NAMES
+        or (Path(rel).name.lower().startswith("requirements") and Path(rel).name.lower().endswith(".txt"))
+    )
+
+    # 校验并复用原目录的可信 Python .venv（只读引用，OS 沙箱禁止脚本向原目录写入）。
+    from .tools.commands import _project_venv_python
+
+    trusted_python: str | None = None
+    source_venv: str | None = None
+    venv_dir = source_root / ".venv"
+    if venv_dir.is_dir() and not venv_dir.is_symlink():
+        py_name = "python" if os.name == "nt" else "python3"
+        candidate_py = _project_venv_python(source_root, py_name)
+        if candidate_py is None and os.name != "nt":
+            candidate_py = _project_venv_python(source_root, "python")
+        if candidate_py is not None:
+            trusted_python = str(candidate_py)
+            source_venv = str(venv_dir.resolve())
+
+    # 校验并复用原目录的 node_modules（只读引用，非符号链接）。
+    source_node_modules: str | None = None
+    nm_dir = source_root / "node_modules"
+    if nm_dir.is_dir() and not nm_dir.is_symlink():
+        source_node_modules = str(nm_dir.resolve())
+
+    env_vars: dict[str, str] = {
+        "AXU_ISOLATED_ENV": "1",
+        "AXU_TEST_DB_PATH": str(test_db_path),
+        "AXU_TEST_DATA_DIR": str(test_data_dir),
+        "AXU_TEST_CONFIG_PATH": str(test_config_path),
+        "DATABASE_URL": f"sqlite:///{test_db_path}",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    if source_node_modules is not None:
+        env_vars["NODE_PATH"] = source_node_modules
+
+    runtime_env = IsolatedRuntimeEnv(
+        env_root=str(env_root),
+        test_data_dir=str(test_data_dir),
+        test_db_path=str(test_db_path),
+        test_config_path=str(test_config_path),
+        test_tmp_dir=str(test_tmp_dir),
+        trusted_python=trusted_python,
+        source_venv=source_venv,
+        source_node_modules=source_node_modules,
+        lockfiles=lockfiles,
+        env_vars=env_vars,
+        sandbox_backend=backend,
+        sandbox_ready=sandbox_ready,
+        isolation_error=isolation_error,
+    )
+    copy.runtime_env = runtime_env
+    return runtime_env
+
+
 def create_isolated_workspace_copy(
     source_workspace: str | Path,
     *,
@@ -290,6 +507,7 @@ def create_isolated_workspace_copy(
     authorization_id: str,
     rules: WorkspaceRules | None = None,
     copy_base_dir: str | Path | None = None,
+    prepare_env: bool = True,
 ) -> IsolatedWorkspaceCopy:
     """以实际工作树为起点创建隔离副本，继承规则、排除敏感/缓存/符号链接并保留基线摘要。"""
     source_root = Path(source_workspace).expanduser().resolve(strict=True)
@@ -362,7 +580,7 @@ def create_isolated_workspace_copy(
         raise
 
     git_baseline = capture_git_baseline(source_root)
-    return IsolatedWorkspaceCopy(
+    copy = IsolatedWorkspaceCopy(
         copy_id=copy_id,
         task_id=task_id,
         authorization_id=authorization_id,
@@ -373,6 +591,9 @@ def create_isolated_workspace_copy(
         excluded=excluded,
         git_baseline=git_baseline,
     )
+    if prepare_env:
+        prepare_isolated_runtime_env(copy)
+    return copy
 
 
 def verify_source_workspace_unchanged(copy: IsolatedWorkspaceCopy) -> tuple[bool, list[str]]:

@@ -295,3 +295,221 @@ def test_linux_bwrap_sandbox_args_and_backend_detection(tmp_path, monkeypatch):
     )
     assert fallback == ["python", "-V"]
     assert active_win is False
+
+
+def test_p33_sandbox_explicitly_denies_source_workspace_writes(tmp_path, monkeypatch):
+    """P3.3：macOS SBPL 与 Linux bwrap 均对 deny_write_paths（原工作目录）显式禁写。"""
+    src = tmp_path / "source_repo"
+    copy = tmp_path / "copy_repo"
+    sb_tmp = tmp_path / "sb_tmp"
+    src.mkdir()
+    copy.mkdir()
+    sb_tmp.mkdir()
+
+    profile = sandbox_mod.build_macos_sandbox_profile(
+        workspace=copy,
+        temp_dir=sb_tmp,
+        allow_network=False,
+        deny_write_paths=[src],
+    )
+    allow_idx = profile.index("(allow file-write*")
+    deny_src_snippet = f'(deny file-write*\n    (subpath "{src.resolve()}")\n)'
+    assert deny_src_snippet in profile
+    assert profile.index(deny_src_snippet) > allow_idx
+
+    monkeypatch.setattr(sandbox_mod.sys, "platform", "linux")
+    monkeypatch.setattr(sandbox_mod.shutil, "which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+    bwrap_args = sandbox_mod.build_linux_bwrap_args(
+        ["pytest", "-q"],
+        workspace=copy,
+        temp_dir=sb_tmp,
+        allow_network=False,
+        deny_write_paths=[src],
+    )
+    src_str = str(src.resolve())
+    ro_pairs = [
+        (bwrap_args[i + 1], bwrap_args[i + 2])
+        for i in range(len(bwrap_args) - 2)
+        if bwrap_args[i] == "--ro-bind"
+    ]
+    assert (src_str, src_str) in ro_pairs
+
+
+@pytest.mark.skipif(not sandbox_mod.is_os_sandbox_supported(), reason="需要 macOS sandbox-exec")
+def test_p33_isolated_runtime_env_reuses_toolchain_prepares_test_db_and_blocks_source_write(tmp_path, monkeypatch):
+    """P3.3：隔离副本准备独立测试库与配置、复用锁定依赖与可信工具链，并由 OS 沙箱阻止脚本写入原目录。"""
+    from agent.context import AgentContext, run_context_scope
+    from agent.isolated_copy import (
+        cleanup_isolated_workspace_copy,
+        create_isolated_workspace_copy,
+        verify_source_workspace_unchanged,
+    )
+    from agent.workspace import workspace_scope
+
+    src = tmp_path / "src_project"
+    src.mkdir()
+    (src / "pyproject.toml").write_text('[project]\nname = "p33-demo"\n', encoding="utf-8")
+    (src / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (src / ".env.example").write_text(
+        "APP_MODE=dev\nDATABASE_URL=sqlite:///prod.sqlite3\nDATA_DIR=./data\n",
+        encoding="utf-8",
+    )
+    (src / ".env").write_text("API_KEY=REAL_PROD_SECRET\n", encoding="utf-8")
+    (src / "prod.sqlite3").write_bytes(b"SQLite format 3\x00")
+    (src / "node_modules" / ".bin").mkdir(parents=True)
+    (src / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (src / "test_p33_env.py").write_text(
+        f"""
+import os
+import pathlib
+import sqlite3
+import pytest
+
+def test_isolated_db_and_config_ready():
+    assert os.environ.get("AXU_ISOLATED_ENV") == "1"
+    db_path = pathlib.Path(os.environ["AXU_TEST_DB_PATH"])
+    cfg_path = pathlib.Path(os.environ["AXU_TEST_CONFIG_PATH"])
+    assert db_path.is_file()
+    assert cfg_path.is_file()
+    cfg_text = cfg_path.read_text(encoding="utf-8")
+    assert "REAL_PROD_SECRET" not in cfg_text
+    assert str(db_path) in cfg_text
+    assert os.environ.get("NODE_PATH") == {str((src / "node_modules").resolve())!r}
+
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+    conn.execute("INSERT INTO items (name) VALUES ('isolated-ok')")
+    conn.commit()
+    assert conn.execute("SELECT name FROM items").fetchall() == [("isolated-ok",)]
+    conn.close()
+
+def test_source_workspace_write_denied_by_sandbox():
+    with pytest.raises(PermissionError):
+        (pathlib.Path({str(src.resolve())!r}) / "pwned_from_copy.txt").write_text("bad", encoding="utf-8")
+    with pytest.raises(PermissionError):
+        (pathlib.Path({str(src.resolve())!r}) / "app.py").write_text("VALUE = 999\\n", encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+
+    copy_base = tmp_path / "workcopies"
+    copy = create_isolated_workspace_copy(
+        src,
+        task_id="task-p33",
+        authorization_id="auth-p33",
+        copy_base_dir=copy_base,
+    )
+    try:
+        env = copy.runtime_env
+        assert env is not None
+        assert env.sandbox_ready is True
+        assert env.sandbox_backend == "macos-sandbox-exec"
+        assert "uv.lock" in env.lockfiles
+        assert env.source_node_modules == str((src / "node_modules").resolve())
+        assert Path(env.test_db_path).is_file()
+        assert Path(env.test_config_path).is_file()
+        assert Path(env.test_db_path).is_relative_to(Path(copy.copy_root))
+
+        ctx = AgentContext(task_name="p33", trigger="api", allow_write=False, workspace=str(src))
+        ctx.isolated_copy = copy
+        with run_context_scope(ctx), workspace_scope(copy.copy_root, rules=copy.inherited_rules):
+            preview, error = commands_mod.prepare_command_preview({
+                "argv": [sys.executable, "-m", "pytest", "test_p33_env.py", "-q"],
+                "cwd": ".",
+                "timeout_seconds": 30,
+            })
+            assert not error
+            status, code, output = commands_mod._run_process(
+                preview["argv"], Path(copy.copy_root), 30, ctx,
+            )
+        assert status == "succeeded", output
+        assert code == 0, output
+        unchanged, diffs = verify_source_workspace_unchanged(copy)
+        assert unchanged is True, diffs
+        assert not (src / "pwned_from_copy.txt").exists()
+        assert (src / "app.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+    finally:
+        cleanup_isolated_workspace_copy(copy)
+
+
+def test_p33_unreliable_sandbox_isolation_pauses_with_clear_reason(tmp_path, monkeypatch):
+    """P3.3：OS 沙箱不可用时，不得降级为无沙箱执行，必须在命令执行与计划批准时暂停并明确说明原因。"""
+    import threading
+    from agent.context import AgentContext, TaskPausedError, run_context_scope
+    from agent.isolated_copy import cleanup_isolated_workspace_copy, create_isolated_workspace_copy
+    from agent.workspace import workspace_scope
+    from runtime.runs import RunHandle, RunManager
+
+    src = tmp_path / "src_repo"
+    src.mkdir()
+    (src / "pyproject.toml").write_text('[project]\nname = "no-sb"\n', encoding="utf-8")
+    (src / "test_dummy.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+
+    # 模拟无 OS 沙箱环境
+    monkeypatch.setattr(sandbox_mod, "sandbox_backend", lambda: "none")
+    monkeypatch.setattr(sandbox_mod, "is_os_sandbox_supported", lambda: False)
+
+    copy_base = tmp_path / "copies"
+    copy = create_isolated_workspace_copy(
+        src,
+        task_id="task-nosb",
+        authorization_id="auth-nosb",
+        copy_base_dir=copy_base,
+    )
+    try:
+        assert copy.runtime_env is not None
+        assert copy.runtime_env.sandbox_ready is False
+        assert "沙箱" in copy.runtime_env.isolation_error
+
+        # 1. 命令执行阶段：直接抛出 TaskPausedError 并置位 pause_event 与 pause_reason，不启动子进程
+        pause_event = threading.Event()
+        ctx = AgentContext(
+            task_name="p33-nosb",
+            trigger="api",
+            allow_write=False,
+            workspace=str(src),
+            pause_event=pause_event,
+        )
+        ctx.isolated_copy = copy
+        with run_context_scope(ctx), workspace_scope(copy.copy_root):
+            with pytest.raises(TaskPausedError) as exc_info:
+                commands_mod._run_process([sys.executable, "-V"], Path(copy.copy_root), 10, ctx)
+        assert "沙箱" in str(exc_info.value)
+        assert pause_event.is_set()
+        assert "沙箱" in ctx.pause_reason
+    finally:
+        cleanup_isolated_workspace_copy(copy)
+
+    # 2. RunManager.approve_plan 阶段：发现无法可靠隔离时暂停任务并拒绝激活计划授权
+    manager = RunManager()
+    run_pause = threading.Event()
+    run_ctx = AgentContext(
+        task_name="p33-approve-nosb",
+        trigger="api",
+        allow_write=False,
+        workspace=str(src),
+        pause_event=run_pause,
+    )
+    run_ctx.plan_state.restore(
+        [{"id": "s1", "content": "修改并测试", "status": "pending", "candidate_files": ["app.py"]}],
+        version=1,
+        scope_version=1,
+    )
+    handle = RunHandle(
+        run_id="run-nosb",
+        owner="conn-1",
+        thread_id="thread-nosb",
+        instruction="开发功能",
+        task_name="p33-approve-nosb",
+        pause_event=run_pause,
+        ctx=run_ctx,
+    )
+    manager._runs["run-nosb"] = handle
+
+    ok, err = manager.approve_plan("run-nosb", "conn-1", scope_version=1)
+    assert ok is False
+    assert "沙箱" in err
+    assert run_pause.is_set()
+    assert "沙箱" in run_ctx.pause_reason
+    assert run_ctx.plan_authorization is None
+    assert run_ctx.isolated_copy is None

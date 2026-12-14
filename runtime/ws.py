@@ -101,6 +101,14 @@ class PlanApproveCommand(WSCommand):
     scope_version: int
 
 
+class PlanRevokeCommand(WSCommand):
+    """P3.4：撤销当前运行的开发计划授权，禁止后续写入并停止本次进程。"""
+
+    type: Literal["plan.revoke"]
+    run_id: Annotated[str, StringConstraints(min_length=1, max_length=256)]
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)] | None = None
+
+
 WS_COMMAND_TYPES = {
     "run.start": StartCommand,
     "run.resume": ResumeCommand,
@@ -109,6 +117,7 @@ WS_COMMAND_TYPES = {
     "approval.respond": ApprovalCommand,
     "plan.adjust": PlanAdjustCommand,
     "plan.approve": PlanApproveCommand,
+    "plan.revoke": PlanRevokeCommand,
 }
 
 
@@ -264,6 +273,14 @@ async def _handle_ws_command(
             command.run_id,
             conn_id,
             scope_version=command.scope_version,
+        )
+        if not ok:
+            await queue.put(RunError(run_id=command.run_id, message=message, recoverable=True))
+    elif isinstance(command, PlanRevokeCommand):
+        ok, message = manager.revoke_plan(
+            command.run_id,
+            conn_id,
+            reason=command.reason,
         )
         if not ok:
             await queue.put(RunError(run_id=command.run_id, message=message, recoverable=True))

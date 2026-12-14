@@ -87,14 +87,39 @@ def default_deny_read_paths(workspace: Path | None = None) -> tuple[Path, ...]:
     return tuple(result)
 
 
+def verify_reliable_sandbox_isolation(
+    source_workspace: str | Path,
+    copy_root: str | Path,
+) -> tuple[bool, str]:
+    """核对当前平台是否具备可靠的 OS 进程沙箱来限制脚本写入原目录。"""
+    backend = sandbox_backend()
+    if backend == "none":
+        return (
+            False,
+            "当前平台缺少可用的 OS 进程沙箱（macOS sandbox-exec 或 Linux bwrap），"
+            "无法可靠阻止脚本写入原目录，任务已暂停。",
+        )
+    try:
+        src = Path(source_workspace).expanduser().resolve()
+        dst = Path(copy_root).expanduser().resolve()
+    except OSError as exc:
+        return False, f"无法解析原目录或隔离副本路径（{exc}），无法建立可靠隔离，任务已暂停。"
+    if not dst.is_dir():
+        return False, "隔离副本目录不存在，无法建立可靠隔离环境，任务已暂停。"
+    if dst == src or dst.is_relative_to(src) or src.is_relative_to(dst):
+        return False, "隔离副本目录与原工作目录存在重合或包含关系，无法可靠阻止脚本写入原目录，任务已暂停。"
+    return True, ""
+
+
 def build_macos_sandbox_profile(
     *,
     workspace: Path | None,
     temp_dir: Path,
     allow_network: bool = False,
     deny_read_paths: Iterable[Path] = (),
+    deny_write_paths: Iterable[Path] = (),
 ) -> str:
-    """构造 macOS sandbox-exec SBPL 策略：限工作区/临时目录写、禁读敏感目录、按需禁网。"""
+    """构造 macOS sandbox-exec SBPL 策略：限工作区/临时目录写、禁写原目录、禁读敏感目录、按需禁网。"""
     lines = ["(version 1)", "(allow default)"]
     if not allow_network:
         lines.append("(deny network*)")
@@ -112,6 +137,16 @@ def build_macos_sandbox_profile(
         '    (literal "/dev/dtracehelper")',
     ])
     lines.append("(allow file-write*\n" + "\n".join(allow_rules) + "\n)")
+
+    # SBPL 采用后匹配优先生效；显式禁写原工作目录等受保护路径，防止脚本越界写回原目录。
+    all_deny_writes: list[Path] = []
+    for extra_w in deny_write_paths:
+        resolved_w = _resolve_existing_or_norm(extra_w)
+        if resolved_w not in all_deny_writes:
+            all_deny_writes.append(resolved_w)
+    if all_deny_writes:
+        write_deny_rules = "\n".join(f'    (subpath "{_sbpl_quote(str(p))}")' for p in all_deny_writes)
+        lines.append(f"(deny file-write*\n{write_deny_rules}\n)")
 
     all_deny_reads: list[Path] = list(default_deny_read_paths(workspace))
     ws_resolved = _resolve_existing_or_norm(workspace) if workspace is not None else None
@@ -136,9 +171,10 @@ def build_linux_bwrap_args(
     temp_dir: Path,
     allow_network: bool = False,
     deny_read_paths: Iterable[Path] = (),
+    deny_write_paths: Iterable[Path] = (),
     bwrap_bin: str | None = None,
 ) -> list[str]:
-    """构造 Linux Bubblewrap (bwrap) 沙箱命令：根只读、工作区/临时目录可写、屏蔽敏感目录、按需断网。"""
+    """构造 Linux Bubblewrap (bwrap) 沙箱命令：根只读、工作区/临时目录可写、原目录显式只读、屏蔽敏感目录、按需断网。"""
     binary = bwrap_bin or shutil.which(BWRAP_BIN) or BWRAP_BIN
     args = [
         binary,
@@ -153,6 +189,13 @@ def build_linux_bwrap_args(
     args.extend(["--bind", td, td])
 
     ws_resolved = _resolve_existing_or_norm(workspace) if workspace is not None else None
+    for extra_w in deny_write_paths:
+        resolved_w = _resolve_existing_or_norm(extra_w)
+        if ws_resolved is not None and (ws_resolved == resolved_w or ws_resolved.is_relative_to(resolved_w)):
+            continue
+        if resolved_w.exists():
+            args.extend(["--ro-bind", str(resolved_w), str(resolved_w)])
+
     masked: list[Path] = []
     for candidate in [*default_deny_read_paths(workspace), *deny_read_paths]:
         resolved = _resolve_existing_or_norm(candidate)
@@ -176,6 +219,7 @@ def wrap_command_for_sandbox(
     temp_dir: Path,
     allow_network: bool = False,
     deny_read_paths: Iterable[Path] = (),
+    deny_write_paths: Iterable[Path] = (),
 ) -> tuple[list[str], bool]:
     """在支持的平台上用 OS 沙箱包装命令；返回 (实际 argv, 是否已启用 OS 沙箱)。"""
     if not is_os_sandbox_supported():
@@ -187,6 +231,7 @@ def wrap_command_for_sandbox(
             temp_dir=temp_dir,
             allow_network=allow_network,
             deny_read_paths=deny_read_paths,
+            deny_write_paths=deny_write_paths,
         )
         return [SANDBOX_EXEC_BIN, "-p", profile, *argv], True
     if backend == "linux-bwrap":
@@ -196,6 +241,7 @@ def wrap_command_for_sandbox(
             temp_dir=temp_dir,
             allow_network=allow_network,
             deny_read_paths=deny_read_paths,
+            deny_write_paths=deny_write_paths,
         ), True
     return list(argv), False
 

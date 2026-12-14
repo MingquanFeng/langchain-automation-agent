@@ -132,16 +132,106 @@ INTERNAL_TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
 
 
 # 仅本地工作区写入与持久记忆写入允许在交互会话内由用户显式选择“本会话允许同类”。
-# 命令执行、外部通知和联网读取即使在交互模式也必须保持逐次审批。
+# 命令执行、外部通知、联网读取以及下方显式列出的高风险工具即使在交互模式也必须保持逐次审批。
 SESSION_APPROVABLE_RISK_LEVELS: frozenset[str] = frozenset({
     "workspace_write",
     "persistent_state_write",
 })
 
+# P3.3：安装依赖、删除文件/目录、关键能力配置变更及 Git 写入始终必须单独逐次审批，
+# 既不得授予会话级放行，也不得被开发计划授权自动放行。
+ALWAYS_PER_CALL_APPROVAL_TOOLS: frozenset[str] = frozenset({
+    "delete_file",
+    "delete_directory",
+    "install_python_dependency",
+    "install_skill",
+    "configure_mcp_server",
+    "git_stage",
+    "git_commit",
+    "git_branch",
+})
+
+# 关键配置文件名与敏感目录段：即便出现在计划候选写路径中，也不得由计划授权自动放行，
+# 必须退回单独逐次审批，防止模型静默篡改依赖清单、锁文件、密钥环境、工作区规则或部署配置。
+_CRITICAL_CONFIG_FILENAMES: frozenset[str] = frozenset({
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "uv.lock",
+    "poetry.lock",
+    "pipfile",
+    "pipfile.lock",
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "cargo.toml",
+    "cargo.lock",
+    "go.mod",
+    "go.sum",
+    ".env",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    "mcp.json",
+    "tauri.conf.json",
+    "alembic.ini",
+    "dockerfile",
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    "makefile",
+    ".gitlab-ci.yml",
+})
+_CRITICAL_CONFIG_DIR_PARTS: frozenset[str] = frozenset({
+    ".axu",
+    ".github",
+    ".gitlab",
+    "terraform",
+    "alembic",
+    "migrations",
+    "migration",
+    "deploy",
+    "deployment",
+    "infra",
+})
+_NON_CRITICAL_ENV_TEMPLATES: frozenset[str] = frozenset({
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+})
+
+
+def is_critical_config_path(rel_posix: str) -> bool:
+    """判断工作区内相对路径是否属于关键配置文件（依赖/锁文件/环境密钥/规则/CI/部署）。"""
+    if not isinstance(rel_posix, str) or not rel_posix.strip():
+        return False
+    normalized = rel_posix.replace("\\", "/").strip().strip("/")
+    if not normalized:
+        return False
+    parts = [part.lower() for part in normalized.split("/") if part and part != "."]
+    if not parts:
+        return False
+    if any(part in _CRITICAL_CONFIG_DIR_PARTS for part in parts[:-1]):
+        return True
+    name = parts[-1]
+    if name in _NON_CRITICAL_ENV_TEMPLATES:
+        return False
+    if name in _CRITICAL_CONFIG_FILENAMES:
+        return True
+    if name.startswith(".env.") or name.endswith(".env"):
+        return True
+    if name.startswith("requirements") and name.endswith(".txt"):
+        return True
+    if name.endswith((".pem", ".key", ".secret")):
+        return True
+    return False
+
 
 def supports_session_approval(tool_name: str | None) -> bool:
     """判断工具是否允许在交互会话内授予同类放行。"""
-    if not tool_name:
+    if not tool_name or tool_name in ALWAYS_PER_CALL_APPROVAL_TOOLS:
         return False
     return TOOL_RISK_LEVELS.get(tool_name) in SESSION_APPROVABLE_RISK_LEVELS
 
