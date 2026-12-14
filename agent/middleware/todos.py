@@ -26,6 +26,13 @@ class AcceptanceCriterion(TypedDict):
     required: bool
 
 
+class PlannedCommand(TypedDict):
+    """计划中待审批的检查命令；声明不触发执行。"""
+
+    argv: list[str]
+    cwd: str
+
+
 class ExecutionTodo(TypedDict):
     """单次运行的有序步骤；仍存入 LangChain 原有的 `todos` 状态。"""
 
@@ -37,6 +44,10 @@ class ExecutionTodo(TypedDict):
     actual_result: NotRequired[str]
     reason: NotRequired[str]
     acceptance_items: NotRequired[list[AcceptanceCriterion]]
+    candidate_files: NotRequired[list[str]]
+    required_commands: NotRequired[list[PlannedCommand]]
+    launch_target: NotRequired[str]
+    acceptance_ids: NotRequired[list[str]]
 
 
 _PLAN_GUIDANCE = """
@@ -48,12 +59,21 @@ depends_on 只能引用清单中排在当前步骤之前的 id。
 precondition、操作 action、预期 expected、必验标记 required。
 例如历史筛选分别核对只看失败、继续加载不重不漏、恢复全部、工作区隔离，
 不能把这四种行为合并成一句笼统的“功能正常”。
+开发计划为各步骤填写 depends_on、candidate_files、required_commands（argv 与 cwd）、
+launch_target 和 acceptance_ids；无关字段用空列表或空字符串。所需命令只是计划，
+必须另行审批执行。缺少会改变功能行为的条件时先询问，不要臆造验收预期。
 """
 
 
 def _invalid_todo_reason(todos: list[ExecutionTodo]) -> str | None:
     """拒绝会让依赖与失败原因失真的清单，避免覆盖已有状态。"""
     seen: dict[str, str] = {}
+    all_criteria: set[str] = set()
+    for todo in todos:
+        items = todo.get("acceptance_items", [])
+        if isinstance(items, list):
+            all_criteria.update(item["id"] for item in items
+                                if isinstance(item, dict) and isinstance(item.get("id"), str))
     for todo in todos:
         todo_id = todo["id"].strip()
         if not todo_id or todo_id in seen:
@@ -64,6 +84,30 @@ def _invalid_todo_reason(todos: list[ExecutionTodo]) -> str | None:
                 return f"步骤 {todo_id} 的依赖 {dependency} 必须是更早的步骤。"
             if status in {"in_progress", "completed"} and seen[dependency] != "completed":
                 return f"步骤 {todo_id} 依赖 {dependency}，前置步骤未完成前不能标为 {status}。"
+        for field in ("candidate_files", "acceptance_ids"):
+            values = todo.get(field, [])
+            if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
+                return f"步骤 {todo_id} 的 {field} 必须是非空字符串列表。"
+            if len(values) != len(set(values)):
+                return f"步骤 {todo_id} 的 {field} 不得重复。"
+        for acceptance_id in todo.get("acceptance_ids", []):
+            if acceptance_id not in all_criteria:
+                return f"步骤 {todo_id} 引用了不存在的验收项 {acceptance_id}。"
+        for file_path in todo.get("candidate_files", []):
+            from pathlib import PurePosixPath
+            path = PurePosixPath(file_path)
+            if path.is_absolute() or ".." in path.parts or file_path in {".", ""}:
+                return f"步骤 {todo_id} 的候选文件必须位于工作区内。"
+        commands = todo.get("required_commands", [])
+        if not isinstance(commands, list):
+            return f"步骤 {todo_id} 的 required_commands 必须是列表。"
+        for command in commands:
+            if (not isinstance(command, dict) or not isinstance(command.get("argv"), list)
+                or not command["argv"] or any(not isinstance(arg, str) or not arg for arg in command["argv"])
+                or not isinstance(command.get("cwd"), str) or not command["cwd"].strip()):
+                return f"步骤 {todo_id} 的检查命令须包含 argv 和 cwd。"
+        if not isinstance(todo.get("launch_target", ""), str):
+            return f"步骤 {todo_id} 的启动目标必须是文本。"
         if status in {"failed", "skipped"} and not todo.get("reason", "").strip():
             return f"步骤 {todo_id} 失败或跳过时必须填写 reason。"
         criteria = todo.get("acceptance_items", [])

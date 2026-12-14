@@ -343,7 +343,7 @@ class EventBridgeMiddleware(AgentMiddleware):
             elif name == "run_command" and command_result is not None and command_result.get("status") == "succeeded":
                 ctx.pending_verify_after_edit = False
                 ctx.verify_gate_reminded = False
-        self._record_plan_receipt(ctx, name, ok=cmd_ok)
+        self._record_plan_receipt(ctx, name, ok=cmd_ok, args=args)
         self._emit({
             "type": "tool.end",
             "name": name,
@@ -541,11 +541,12 @@ class EventBridgeMiddleware(AgentMiddleware):
                 logger.exception("无法保存修复检查状态：%s", ctx.run_id)
 
     @staticmethod
-    def _record_plan_receipt(ctx: object | None, name: str, *, ok: bool, message: str = "") -> None:
+    def _record_plan_receipt(ctx: object | None, name: str, *, ok: bool, message: str = "",
+                             args: dict | None = None) -> None:
         """同步非清单工具的真实回执到计划状态，供 write_todos 校核一致性。"""
         plan_state = getattr(ctx, "plan_state", None)
         if plan_state is not None and hasattr(plan_state, "record_tool_receipt"):
-            plan_state.record_tool_receipt(name, ok=ok, message=message)
+            plan_state.record_tool_receipt(name, ok=ok, message=message, args=args)
 
     # ---------- 发事件 ----------
 

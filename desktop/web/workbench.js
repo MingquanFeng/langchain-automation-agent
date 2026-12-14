@@ -476,6 +476,10 @@ function renderExecutionTodos(todos, planVersion = currentPlanVersion) {
       acceptanceItems: Array.isArray(todo.acceptance_items || todo.acceptanceItems) ? (todo.acceptance_items || todo.acceptanceItems).filter((item) =>
         item && typeof item.id === "string" && typeof item.precondition === "string" &&
         typeof item.action === "string" && typeof item.expected === "string") : [],
+      candidateFiles: Array.isArray(todo.candidate_files || todo.candidateFiles) ? (todo.candidate_files || todo.candidateFiles).filter((name) => typeof name === "string") : [],
+      requiredCommands: Array.isArray(todo.required_commands || todo.requiredCommands) ? (todo.required_commands || todo.requiredCommands).filter((command) => command && Array.isArray(command.argv) && typeof command.cwd === "string") : [],
+      launchTarget: typeof (todo.launch_target ?? todo.launchTarget) === "string" ? (todo.launch_target ?? todo.launchTarget) : "",
+      acceptanceIds: Array.isArray(todo.acceptance_ids || todo.acceptanceIds) ? (todo.acceptance_ids || todo.acceptanceIds).filter((id) => typeof id === "string") : [],
     }))
     : [];
   currentPlanTodos = executionTodos;
@@ -520,6 +524,14 @@ function renderExecutionTodos(todos, planVersion = currentPlanVersion) {
       todo.reason ? `原因：${todo.reason}` : "",
     ].filter(Boolean).join(" · ");
     copy.append(content, status);
+    const scope = document.createElement("small");
+    scope.textContent = [
+      todo.candidateFiles.length ? `候选文件：${todo.candidateFiles.join("、")}` : "",
+      todo.requiredCommands.length ? `检查：${todo.requiredCommands.map((command) => `${command.argv.join(" ")}（${command.cwd}）`).join("；")}` : "",
+      todo.launchTarget ? `启动目标：${todo.launchTarget}` : "",
+      todo.acceptanceIds.length ? `关联验收：${todo.acceptanceIds.join("、")}` : "",
+    ].filter(Boolean).join(" · ");
+    if (scope.textContent) copy.append(scope);
     for (const criterion of todo.acceptanceItems) {
       const detail = document.createElement("small");
       detail.textContent = `${criterion.id} · ${criterion.required ? "必验" : "可选"} · 前置：${criterion.precondition} · 操作：${criterion.action} · 预期：${criterion.expected}`;

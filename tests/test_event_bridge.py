@@ -482,6 +482,49 @@ def test_development_plan_preserves_verifiable_h01_behaviors():
     assert _invalid_todo_reason([{**todos[0], "acceptance_items": [{**items[0], "expected": ""}]}]) is not None
 
 
+def test_development_steps_link_files_commands_launch_and_acceptance():
+    """计划元数据进入桌面事件；缺失验收项或非法顺序在工具入口被拒绝。"""
+    from agent.middleware.todos import _invalid_todo_reason
+    from runtime.events import PlanUpdated
+
+    criterion = {"id": "H01", "precondition": "alpha 有失败记录", "action": "筛选", "expected": "只含 alpha", "required": True}
+    todos = [
+        {"id": "locate", "content": "定位", "status": "completed"},
+        {"id": "edit", "content": "修改", "status": "pending", "depends_on": ["locate"],
+         "candidate_files": ["apps/history/main.py", "apps/history/records.py"],
+         "acceptance_ids": ["H01"]},
+        {"id": "check", "content": "检查", "status": "pending", "depends_on": ["edit"],
+         "required_commands": [{"argv": ["python", "-m", "pytest"], "cwd": "apps/history"}],
+         "launch_target": "main:app", "acceptance_items": [criterion], "acceptance_ids": ["H01"]},
+    ]
+    assert _invalid_todo_reason(todos) is None
+    call = AIMessage(content="", tool_calls=[{"name": "write_todos", "args": {"todos": todos}, "id": "plan-p22", "type": "tool_call"}])
+    events = _run_agent(FakeModel(messages=iter([call, AIMessage(content="计划完成")])), thread_id="evt-plan-p22")
+    plans = [event for event in events if isinstance(event, PlanUpdated)]
+    assert len(plans) == 1 and plans[0].todos == todos
+    assert "不存在的验收项" in _invalid_todo_reason([todos[0], {**todos[1], "acceptance_ids": ["missing"]}])
+    assert "依赖" in _invalid_todo_reason([todos[1], todos[0]])
+    assert "工作区内" in _invalid_todo_reason([todos[0], {**todos[1], "candidate_files": ["../private.py"]}, todos[2]])
+
+
+def test_plan_cannot_complete_check_without_matching_successful_command():
+    """模型自述完成不替代真实命令回执，失败及不同参数均不能放行。"""
+    from agent.context import PlanState
+
+    state = PlanState()
+    command = {"argv": ["python", "-m", "pytest"], "cwd": "apps/history"}
+    pending = {"id": "check", "content": "运行测试", "status": "pending", "required_commands": [command]}
+    assert state.apply_model_todos([pending])[1] is None
+    complete = {**pending, "status": "completed", "actual_result": "测试通过"}
+    assert "尚未成功执行" in state.apply_model_todos([complete])[1]
+    state.record_tool_receipt("run_command", ok=False, args=command)
+    assert "尚未成功执行" in state.apply_model_todos([complete])[1]
+    state.record_tool_receipt("run_command", ok=True, args={"argv": ["python", "-m", "pytest"], "cwd": "."})
+    assert "尚未成功执行" in state.apply_model_todos([complete])[1]
+    state.record_tool_receipt("run_command", ok=True, args=command)
+    assert state.apply_model_todos([complete])[1] is None
+
+
 def test_write_todos_blocks_completed_after_rejected_tool_until_acknowledged(tmp_path):
     """写工具被拒绝或失败后，模型不得将对应步骤直接标为 completed。"""
     from langgraph.checkpoint.memory import InMemorySaver

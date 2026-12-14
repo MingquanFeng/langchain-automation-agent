@@ -144,14 +144,20 @@ class PlanState:
     pending_user_override: bool = False
     terminated_by_user: bool = False
     unresolved_failures: dict[str, str] = field(default_factory=dict)
+    successful_commands: set[tuple[tuple[str, ...], str]] = field(default_factory=set)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
-    def record_tool_receipt(self, tool_name: str, *, ok: bool, message: str = "") -> None:
+    def record_tool_receipt(self, tool_name: str, *, ok: bool, message: str = "",
+                            args: dict[str, Any] | None = None) -> None:
         """记录非清单工具的真实执行回执，供后续 write_todos 状态校核。"""
         if not tool_name or tool_name == "write_todos":
             return
         with self._lock:
             if ok:
+                if tool_name == "run_command" and isinstance(args, dict):
+                    argv, cwd = args.get("argv"), args.get("cwd")
+                    if isinstance(argv, list) and all(isinstance(arg, str) for arg in argv) and isinstance(cwd, str):
+                        self.successful_commands.add((tuple(argv), cwd))
                 self.unresolved_failures.pop(tool_name, None)
                 for group in _TOOL_RECOVERY_GROUPS:
                     if tool_name in group:
@@ -178,6 +184,11 @@ class PlanState:
             for item in todos:
                 step_id = str(item.get("id") or "")
                 status = item.get("status")
+                if status == "completed" and previous_status.get(step_id) != "completed":
+                    for command in item.get("required_commands", []):
+                        receipt = (tuple(command["argv"]), command["cwd"])
+                        if receipt not in self.successful_commands:
+                            return self.version, f"步骤 {step_id} 所需命令尚未成功执行：{command['argv']}。"
                 if step_id in user_skipped and status in {"pending", "in_progress", "completed"}:
                     return self.version, f"步骤 {step_id} 已被用户跳过，不能恢复执行或标为已完成。"
                 if (
