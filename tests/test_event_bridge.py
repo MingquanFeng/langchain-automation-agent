@@ -456,6 +456,9 @@ def test_write_todos_emits_plan_updated_event():
     plan_events = [event for event in events if isinstance(event, PlanUpdated)]
     assert len(plan_events) == 1
     assert plan_events[0].plan_version == 1
+    assert plan_events[0].scope_version == 1
+    assert plan_events[0].permission_preview["scope_version"] == 1
+    assert plan_events[0].permission_preview["approved"] is False
     assert plan_events[0].actor == "model"
     assert [t["id"] for t in plan_events[0].todos] == ["s1", "s2"]
 
@@ -523,6 +526,47 @@ def test_plan_cannot_complete_check_without_matching_successful_command():
     assert "尚未成功执行" in state.apply_model_todos([complete])[1]
     state.record_tool_receipt("run_command", ok=True, args=command)
     assert state.apply_model_todos([complete])[1] is None
+
+
+def test_permission_preview_scope_version_changes_only_with_authorization_scope():
+    """进度更新沿用范围版本；增删路径、调整内容或跳过步骤使旧授权失效。"""
+    from agent.context import PlanState
+
+    state = PlanState()
+    step = {"id": "edit", "content": "修改历史筛选", "status": "pending",
+            "candidate_files": ["apps/history/main.py"],
+            "required_commands": [{"argv": ["python", "-m", "pytest"], "cwd": "apps/history"},
+                                  {"argv": ["npm", "run", "build"], "cwd": "desktop"}],
+            "launch_target": "main:app",
+            "acceptance_items": [{"id": "A1", "precondition": "有失败记录", "action": "筛选",
+                                  "expected": "仅失败记录", "required": True}],
+            "acceptance_ids": ["A1"]}
+    assert state.apply_model_todos([step])[1] is None
+    assert state.snapshot()["scope_version"] == 1
+    preview = state.permission_preview(max_model_calls=30, max_run_tokens=1000,
+                                       max_run_cost_usd=1.5, max_run_duration_seconds=600)
+    assert preview["write_paths"] == ["apps/history/main.py"]
+    assert preview["test_scripts"][0]["cwd"] == "apps/history"
+    assert preview["build_scripts"][0]["argv"] == ["npm", "run", "build"]
+    assert preview["acceptance_targets"] == ["main:app"]
+    assert preview["acceptance_ids"] == ["A1"]
+    assert preview["budget"]["max_run_tokens"] == 1000
+    assert preview["approved"] is False and preview["additional_approvals"]
+
+    assert state.apply_model_todos([{**step, "status": "in_progress"}])[1] is None
+    assert state.snapshot()["plan_version"] == 2
+    assert state.is_scope_version_current(1)
+    changed = {**step, "status": "in_progress", "candidate_files": ["apps/history/records.py"]}
+    assert state.apply_model_todos([changed])[1] is None
+    assert state.snapshot()["scope_version"] == 2
+    assert not state.is_scope_version_current(1)
+    assert state.is_scope_version_current(2)
+
+    assert state.apply_model_todos([{**changed, "status": "pending"}])[1] is None
+    assert state.snapshot()["scope_version"] == 2
+    adjusted, error = state.apply_user_adjustment(base_version=4, action="skip_step", step_id="edit")
+    assert error is None and adjusted["scope_version"] == 3
+    assert not state.is_scope_version_current(2)
 
 
 def test_write_todos_blocks_completed_after_rejected_tool_until_acknowledged(tmp_path):

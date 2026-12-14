@@ -22,6 +22,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import hashlib
+import json
 from pathlib import Path
 import threading
 
@@ -139,6 +140,8 @@ class PlanState:
     """单次运行的版本化执行计划；记录模型与用户的每次调整。"""
 
     version: int = 0
+    scope_version: int = 0
+    _scope_signature: str = ""
     todos: list[dict[str, Any]] = field(default_factory=list)
     revisions: list[dict[str, Any]] = field(default_factory=list)
     pending_user_override: bool = False
@@ -146,6 +149,61 @@ class PlanState:
     unresolved_failures: dict[str, str] = field(default_factory=dict)
     successful_commands: set[tuple[tuple[str, ...], str]] = field(default_factory=set)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+
+    @staticmethod
+    def _scope_fingerprint(todos: list[dict[str, Any]]) -> str:
+        """只把授权相关的计划内容纳入范围版本；进度和执行结果不触发重新授权。"""
+        fields = ("id", "content", "depends_on", "candidate_files", "required_commands",
+                  "launch_target", "acceptance_ids", "acceptance_items", "expected_result")
+        empty_lists = {"depends_on", "candidate_files", "required_commands", "acceptance_ids", "acceptance_items"}
+        scope = [{**{key: item.get(key, [] if key in empty_lists else "") for key in fields},
+                  "skipped": item.get("status") == "skipped"} for item in todos]
+        return hashlib.sha256(json.dumps(scope, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+    def _update_scope_version(self, todos: list[dict[str, Any]]) -> None:
+        fingerprint = self._scope_fingerprint(todos)
+        if fingerprint != self._scope_signature:
+            self.scope_version += 1
+            self._scope_signature = fingerprint
+
+    def is_scope_version_current(self, approved_version: int) -> bool:
+        """后续任务授权只能对应当前范围版本，不能沿用旧版批准。"""
+        with self._lock:
+            return self.scope_version > 0 and approved_version == self.scope_version
+
+    def permission_preview(self, *, max_model_calls: int, max_run_tokens: int,
+                           max_run_cost_usd: float, max_run_duration_seconds: int) -> dict[str, Any]:
+        """生成只读权限预览；候选范围尚未获批，不改变现有逐次审批闸门。"""
+        with self._lock:
+            paths = sorted({path for item in self.todos for path in item.get("candidate_files", [])})
+            commands = list({(tuple(cmd["argv"]), cmd["cwd"])
+                             for item in self.todos for cmd in item.get("required_commands", [])})
+            scripts = [{"argv": list(argv), "cwd": cwd} for argv, cwd in sorted(commands)]
+            targets = sorted({item["launch_target"] for item in self.todos if item.get("launch_target")})
+            criteria = sorted({criterion["id"] for item in self.todos
+                               for criterion in item.get("acceptance_items", [])})
+            extra = []
+            if paths:
+                extra.append("写入候选文件前须审批具体修改")
+            if scripts:
+                extra.append("执行命令前须审批完整参数、执行目录及脚本内容")
+            if targets:
+                extra.append("启动验收实例前须审批目标与启动方式")
+            extra.append("超出预览范围的文件、命令或外部操作须另行审批")
+            return {
+                "scope_version": self.scope_version,
+                "write_paths": paths,
+                "test_scripts": [cmd for cmd in scripts if any("test" in arg or "pytest" in arg for arg in cmd["argv"])],
+                "build_scripts": [cmd for cmd in scripts if any("build" in arg for arg in cmd["argv"])],
+                "other_commands": [cmd for cmd in scripts if not any("test" in arg or "pytest" in arg or "build" in arg for arg in cmd["argv"])],
+                "acceptance_targets": targets,
+                "acceptance_ids": criteria,
+                "budget": {"max_model_calls": max_model_calls, "max_run_tokens": max_run_tokens,
+                           "max_run_cost_usd": max_run_cost_usd,
+                           "max_run_duration_seconds": max_run_duration_seconds},
+                "additional_approvals": extra,
+                "approved": False,
+            }
 
     def record_tool_receipt(self, tool_name: str, *, ok: bool, message: str = "",
                             args: dict[str, Any] | None = None) -> None:
@@ -205,6 +263,7 @@ class PlanState:
                     acknowledged_failure = True
             if acknowledged_failure:
                 self.unresolved_failures.clear()
+            self._update_scope_version(todos)
             self.version += 1
             self.todos = [dict(item) for item in todos]
             self.revisions.append({
@@ -268,6 +327,7 @@ class PlanState:
             else:
                 return None, "不支持的计划调整动作。"
 
+            self._update_scope_version(updated)
             self.version += 1
             self.todos = updated
             self.pending_user_override = True
@@ -281,6 +341,7 @@ class PlanState:
             })
             return {
                 "plan_version": self.version,
+                "scope_version": self.scope_version,
                 "todos": [dict(item) for item in self.todos],
                 "actor": "user",
                 "action": action,
@@ -292,6 +353,7 @@ class PlanState:
         with self._lock:
             return {
                 "plan_version": self.version,
+                "scope_version": self.scope_version,
                 "todos": [dict(item) for item in self.todos],
                 "terminated_by_user": self.terminated_by_user,
             }
@@ -301,6 +363,8 @@ class PlanState:
         with self._lock:
             self.version = max(version, 0)
             self.todos = [dict(item) for item in todos]
+            self._scope_signature = self._scope_fingerprint(self.todos)
+            self.scope_version = max(1, version) if self.todos else 0
             self.pending_user_override = any(
                 item.get("adjusted_by") == "user" for item in self.todos
             )
@@ -571,6 +635,19 @@ class AgentContext:
     _abort_callbacks: dict[int, Callable[[], None]] = field(default_factory=dict, init=False, repr=False, compare=False)
     _abort_seq: int = field(default=0, init=False, repr=False, compare=False)
     _cleanup_callbacks: list[Callable[[], None]] = field(default_factory=list, init=False, repr=False, compare=False)
+
+    def plan_permission_preview(self) -> dict[str, Any]:
+        """按本轮实际预算生成计划权限预览，仍由原工具审批系统逐次执行。"""
+        from .config import RUNTIME
+
+        return self.plan_state.permission_preview(
+            max_model_calls=RUNTIME.max_model_calls,
+            max_run_tokens=self.max_run_tokens if self.max_run_tokens is not None else RUNTIME.max_run_tokens,
+            max_run_cost_usd=(self.max_run_cost_usd if self.max_run_cost_usd is not None
+                              else RUNTIME.max_run_cost_usd),
+            max_run_duration_seconds=(self.max_run_duration_seconds if self.max_run_duration_seconds is not None
+                                      else RUNTIME.max_run_duration_seconds),
+        )
 
     def sync_observation_workspace(self, workspace: Path | str | None) -> bool:
         """校验当前工作区是否切换；跨工作区时清空旧文件摘要与约束，禁止复用旧内容。"""

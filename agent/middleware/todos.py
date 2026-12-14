@@ -191,6 +191,8 @@ class ObservableTodoListMiddleware(TodoListMiddleware):
         self._emit_writer({
             "type": "plan.updated",
             "plan_version": version,
+            "scope_version": ctx.plan_state.snapshot()["scope_version"],
+            "permission_preview": ctx.plan_permission_preview(),
             "todos": [dict(item) for item in ctx.plan_state.todos],
             "actor": "model",
             "action": "write_todos",

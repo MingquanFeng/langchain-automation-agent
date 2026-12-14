@@ -218,9 +218,11 @@ class RunManager:
             outcomes=ctx.approval_results,
             modified_args_out=ctx.approval_modified_args,
             on_outcome=on_approval,
+            get_scope_version=lambda: ctx.plan_state.snapshot()["scope_version"],
             is_session_allowed=lambda name: (
                 False
                 if getattr(ctx, "execution_mode", "standard") == "strict"
+                or ctx.plan_state.snapshot()["scope_version"] > 0
                 else self.is_session_tool_allowed(owner, resolved_thread_id, workspace_key, name)
             ),
             on_session_grant=lambda name: (
@@ -424,6 +426,7 @@ class RunManager:
         )
         if error or payload is None:
             return False, error or "计划调整失败"
+        payload["permission_preview"] = handle.ctx.plan_permission_preview()
         if handle.queue is not None and handle.loop is not None:
             from .events import PlanUpdated
 

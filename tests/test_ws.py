@@ -1195,7 +1195,7 @@ def test_ws_plan_adjust_updates_version_and_preserves_approval_gate(client, monk
             assert plan_v1["plan_version"] == 1
             approval = before_approval[-1]
 
-            # 在等待审批时调整第二步内容，推进到 v2；旧批准不会自动放行，仍需响应 approval.respond。
+            # 等待审批时调整步骤会改变授权范围，旧请求不能批准新版计划。
             ws.send_json({
                 "type": "plan.adjust",
                 "run_id": approval["run_id"],
@@ -1208,13 +1208,15 @@ def test_ws_plan_adjust_updates_version_and_preserves_approval_gate(client, monk
             assert after_adjust[-1]["type"] == "plan.updated", after_adjust
             plan_v2 = after_adjust[-1]
             assert plan_v2["plan_version"] == 2
+            assert plan_v2["scope_version"] > plan_v1["scope_version"]
+            assert plan_v2["permission_preview"]["scope_version"] == plan_v2["scope_version"]
             assert plan_v2["actor"] == "user"
             assert plan_v2["todos"][1]["content"] == "改为只做只读复核"
             assert not target.exists()
 
             ws.send_json({"type": "approval.respond", "run_id": approval["run_id"], "call_id": approval["call_id"], "approved": True})
             _drain_until(ws, {"run.end", "run.error"})
-        assert target.read_text() == "ok"
+        assert not target.exists()
     finally:
         target.unlink(missing_ok=True)
 

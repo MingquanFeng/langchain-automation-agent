@@ -201,6 +201,8 @@ class ApprovalRequest(BaseEvent):
 
     # 是否允许用户在审批卡片中直接微调参数后放行。
     editable_args: bool = False
+    # 请求创建时的计划授权范围版本；范围变更后旧请求不能放行。
+    scope_version: int = 0
 
 
 class ApprovalExpired(BaseEvent):
@@ -278,6 +280,8 @@ class PlanUpdated(BaseEvent):
 
     type: Literal["plan.updated"] = "plan.updated"
     plan_version: int = 1
+    scope_version: int = 0
+    permission_preview: dict[str, Any] = Field(default_factory=dict)
     todos: list[dict[str, Any]] = Field(default_factory=list)
     actor: Literal["model", "user"] = "model"
     action: str = ""

@@ -156,6 +156,9 @@ const taskStateIcon = $("#taskStateIcon");
 const taskProgressTrack = $("#taskProgressTrack");
 const executionTodoCard = $("#executionTodoCard");
 const executionTodoSummary = $("#executionTodoSummary");
+const planPermissionPreview = $("#planPermissionPreview");
+const planPermissionSummary = $("#planPermissionSummary");
+const planPermissionContent = $("#planPermissionContent");
 const executionTodoEmpty = $("#executionTodoEmpty");
 const executionTodoList = $("#executionTodoList");
 const executionTodoFooter = $("#executionTodoFooter");
@@ -458,6 +461,31 @@ function sendPlanAdjust(action, extra = {}) {
   }));
 }
 
+function renderPlanPermissionPreview(preview) {
+  if (!preview || typeof preview !== "object" || !Number.isInteger(preview.scope_version)) {
+    planPermissionPreview.hidden = true;
+    planPermissionContent.textContent = "";
+    return;
+  }
+  const commands = (items) => Array.isArray(items) && items.length
+    ? items.map((item) => `${(item.argv || []).join(" ")}（${item.cwd || "."}）`).join("；") : "未列明";
+  const values = (items) => Array.isArray(items) && items.length ? items.join("、") : "未列明";
+  const budget = preview.budget || {};
+  const limit = (value, unit = "") => Number(value) > 0 ? `${value}${unit}` : "未设置";
+  planPermissionSummary.textContent = `权限预览 · 范围 v${preview.scope_version} · 待授权`;
+  planPermissionContent.textContent = [
+    `拟写入路径：${values(preview.write_paths)}`,
+    `测试脚本：${commands(preview.test_scripts)}`,
+    `构建脚本：${commands(preview.build_scripts)}`,
+    `其他命令：${commands(preview.other_commands)}`,
+    `验收实例：${values(preview.acceptance_targets)}`,
+    `验收项：${values(preview.acceptance_ids)}`,
+    `预算：模型调用 ${limit(budget.max_model_calls)}；Token ${limit(budget.max_run_tokens)}；费用 ${limit(budget.max_run_cost_usd, " USD")}；时长 ${limit(budget.max_run_duration_seconds, " 秒")}`,
+    `额外审批：${values(preview.additional_approvals)}`,
+  ].join("\n");
+  planPermissionPreview.hidden = false;
+}
+
 planTerminateBtn?.addEventListener("click", () => {
   sendPlanAdjust("terminate_remaining", { reason: "用户终止后续步骤" });
 });
@@ -491,6 +519,7 @@ function renderExecutionTodos(todos, planVersion = currentPlanVersion) {
   if (executionTodoFooter) executionTodoFooter.hidden = !(activeRunId && hasPending);
 
   if (!executionTodos.length) {
+    renderPlanPermissionPreview(null);
     executionTodoSummary.textContent = "空清单";
     return;
   }
@@ -2152,6 +2181,7 @@ function showEvent(event) {
     scrollToBottom();
   } else if (event.type === "plan.updated") {
     renderExecutionTodos(event.todos, event.plan_version);
+    renderPlanPermissionPreview(event.permission_preview);
     if (event.actor === "user" && event.summary) {
       addNotice(`计划 v${event.plan_version}：${event.summary}`);
     }

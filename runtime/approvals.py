@@ -61,6 +61,7 @@ class _PendingApproval:
     """
 
     name: str = ""
+    scope_version: int = 0
     approved: bool | None = None
     scope: str = "once"
     modified_args: dict[str, Any] | None = None
@@ -85,6 +86,7 @@ class ApprovalBroker:
         outcomes: dict[str, str] | None = None,
         modified_args_out: dict[str, dict[str, Any]] | None = None,
         on_outcome: Callable[[str, str, str, str, float], None] | None = None,
+        get_scope_version: Callable[[], int] | None = None,
         is_session_allowed: Callable[[str], bool] | None = None,
         on_session_grant: Callable[[str], None] | None = None,
     ) -> None:
@@ -107,6 +109,7 @@ class ApprovalBroker:
         self.modified_args_out = modified_args_out if modified_args_out is not None else {}
         # 桌面运行传入持久化回调；测试和非托管调用可保持内存审批语义。
         self.on_outcome = on_outcome
+        self.get_scope_version = get_scope_version or (lambda: 0)
         self.is_session_allowed = is_session_allowed
         self.on_session_grant = on_session_grant
 
@@ -147,7 +150,7 @@ class ApprovalBroker:
                 self.on_outcome(self.run_id, call_id, name, "approved", time.time())
             return True
 
-        pending = _PendingApproval(name=name)
+        pending = _PendingApproval(name=name, scope_version=self.get_scope_version())
         with self._turn:
             # 同一个 run 内 call_id 必须唯一；重复 id 无法安全地区分两次决定。
             if call_id in self._pending:
@@ -178,6 +181,7 @@ class ApprovalBroker:
                 risk_level=TOOL_RISK_LEVELS[name],
                 allow_session=supports_session_approval(name),
                 editable_args=supports_approval_arg_edit(name),
+                scope_version=pending.scope_version,
             ))
             with self._turn:
                 while pending.approved is None and not self._interrupted():
@@ -193,6 +197,8 @@ class ApprovalBroker:
                             self.run_id, call_id, redact_sensitive_text(name),
                         )
                         return False
+                    if pending.approved is True and pending.scope_version != self.get_scope_version():
+                        pending.approved = False
                     outcome = "approved" if pending.approved is True else "rejected"
                     self.outcomes[call_id] = outcome
                     if pending.approved is True and pending.modified_args is not None:
@@ -259,6 +265,10 @@ class ApprovalBroker:
             # request 线程可能还没来得及清理刚过期的条目；在这里再次核对截止时间，
             # 防止迟到的允许应答抢在 finally 清理前进入。
             if time.monotonic() >= pending.expires_at:
+                return False
+            if approved and pending.scope_version != self.get_scope_version():
+                pending.approved = False
+                self._turn.notify_all()
                 return False
 
             cleaned_args: dict[str, Any] | None = None

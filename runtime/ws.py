@@ -235,7 +235,7 @@ async def _handle_ws_command(
             scope=command.scope,
             modified_args=command.modified_args,
         ):
-            await queue.put(RunError(run_id=command.run_id, message="授权请求不存在、已处理、参数不合法或不属于当前连接", recoverable=True))
+            await queue.put(RunError(run_id=command.run_id, message="授权请求不存在、已处理、计划范围已变更、参数不合法或不属于当前连接", recoverable=True))
     elif isinstance(command, PlanAdjustCommand):
         ok, message = manager.adjust_plan(
             command.run_id,
