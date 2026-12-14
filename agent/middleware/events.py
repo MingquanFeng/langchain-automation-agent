@@ -254,10 +254,15 @@ class EventBridgeMiddleware(AgentMiddleware):
             self._record_plan_receipt(ctx, name, ok=False, message=str(blocked.content))
             return blocked
 
+        plan_state = getattr(ctx, "plan_state", None)
+        plan_auth = getattr(ctx, "plan_authorization", None)
+        scope_ver = plan_state.snapshot()["scope_version"] if plan_state is not None else 0
         decision = decide_tool_permission(
             name,
             allow_write=bool(getattr(ctx, "allow_write", False)),
             execution_mode=getattr(ctx, "execution_mode", "standard"),
+            has_active_plan=scope_ver > 0 or plan_auth is not None,
+            has_plan_authorization=plan_auth is not None and not getattr(plan_auth, "revoked", False),
         )
         session, repair_blocked = self._check_repair_policy(ctx, name, args, call_id)
         if repair_blocked is not None:
@@ -273,7 +278,7 @@ class EventBridgeMiddleware(AgentMiddleware):
                 return ToolMessage(content=preview_error, name=name, tool_call_id=call_id, status="error")
 
             if decision != "allow":
-                rejected = self._await_approval(ctx, decision, name, call_id, event_args, session)
+                rejected = self._await_approval(ctx, decision, name, call_id, event_args, session, raw_args=args)
                 if rejected is not None:
                     self._record_plan_receipt(ctx, name, ok=False, message=str(rejected.content))
                     return rejected
@@ -441,14 +446,56 @@ class EventBridgeMiddleware(AgentMiddleware):
     def _await_approval(
         self, ctx: object | None, decision: str, name: str, call_id: str,
         event_args: dict[str, Any], session: object | None,
+        *, raw_args: dict[str, Any] | None = None,
     ) -> ToolMessage | None:
-        """执行逐次审批等待，并在取消或拒绝时返回匹配的 ToolMessage。"""
+        """执行计划授权逐次核对或交互逐次审批等待，并在取消或拒绝时返回匹配的 ToolMessage。"""
+        plan_auth = getattr(ctx, "plan_authorization", None)
+        plan_mismatch_reason = ""
+        if decision == "require_approval" and plan_auth is not None:
+            plan_state = getattr(ctx, "plan_state", None)
+            current_scope = plan_state.snapshot()["scope_version"] if plan_state is not None else 0
+            from ..tools.files import SANDBOX
+            from ..workspace import current_workspace
+
+            in_scope, detail = plan_auth.check_tool_call(
+                name,
+                raw_args if raw_args is not None else event_args,
+                workspace=getattr(ctx, "workspace", None) or current_workspace(SANDBOX),
+                current_scope_version=current_scope,
+            )
+            if in_scope:
+                if ctx is not None:
+                    ctx.approval_results[call_id] = "approved"
+                    store = getattr(ctx, "runtime_store", None)
+                    run_id = getattr(ctx, "run_id", "")
+                    if store is not None and run_id and hasattr(store, "record_approval"):
+                        from ..tools.risk import TOOL_RISK_LEVELS
+
+                        risk_level = TOOL_RISK_LEVELS.get(name, "workspace_write")
+                        store.record_approval(
+                            run_id,
+                            call_id,
+                            name,
+                            risk_level,
+                            "approved",
+                            time.time(),
+                            basis=detail,
+                            scope_version=current_scope,
+                        )
+                return None
+            plan_mismatch_reason = detail
+
         approval_handler = getattr(ctx, "approval_handler", None)
         approved = False
         if decision == "require_approval" and callable(approval_handler):
             ctx.pending_approval_tool_call = {"id": call_id, "name": name}
+            request_args = (
+                {**event_args, "_plan_boundary_note": plan_mismatch_reason}
+                if plan_mismatch_reason
+                else event_args
+            )
             try:
-                approved = approval_handler(name, call_id, event_args) is True
+                approved = approval_handler(name, call_id, request_args) is True
             except Exception:
                 approved = False
         try:
@@ -481,9 +528,13 @@ class EventBridgeMiddleware(AgentMiddleware):
                 else:
                     message = f"工具 {name or '<未知>'} 没有风险登记，按默认拒绝策略未执行。"
             elif callable(approval_handler):
-                message = "用户未批准本次工具调用，工具未执行。"
+                message = (
+                    f"{plan_mismatch_reason} 用户未批准本次工具调用，工具未执行。"
+                    if plan_mismatch_reason
+                    else "用户未批准本次工具调用，工具未执行。"
+                )
             else:
-                message = "当前入口不支持单次授权，本次工具调用已拒绝。"
+                message = plan_mismatch_reason or "当前入口不支持单次授权，本次工具调用已拒绝。"
             if session is not None and name in {"edit_file", "edit_files", "run_command"}:
                 approval = getattr(ctx, "approval_results", {}).pop(call_id, "rejected")
                 terminal = {

@@ -25,6 +25,8 @@ import hashlib
 import json
 from pathlib import Path
 import threading
+import time
+import uuid
 
 # Literal：类型字面量。
 # 用来把某个字段的取值限制在固定的几个字符串里。
@@ -126,6 +128,216 @@ class RepairSession:
         if not self.terminal_status:
             self.terminal_status = status
             self.terminal_message = message
+
+
+_PLAN_AUTO_APPROVABLE_WRITE_TOOLS: frozenset[str] = frozenset({
+    "edit_file",
+    "edit_files",
+    "write_file",
+    "append_file",
+    "save_json",
+    "generate_chart",
+    "create_directory",
+    "restore_file_backup",
+})
+
+
+def _normalize_rel_path(workspace: Path, raw_path: str) -> str | None:
+    """将工具路径规范化为工作区内 POSIX 相对路径；越界返回 None。"""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    try:
+        ws = workspace.expanduser().resolve()
+        candidate = (ws / raw_path).resolve()
+        if not candidate.is_relative_to(ws):
+            return None
+        return candidate.relative_to(ws).as_posix()
+    except OSError:
+        return None
+
+
+def _sha256_file(path: Path) -> str | None:
+    try:
+        if not path.is_file():
+            return None
+        h = hashlib.sha256()
+        with path.open("rb") as handle:
+            while chunk := handle.read(65_536):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def compute_command_script_digests(
+    workspace: str | Path | None,
+    argv: list[str],
+    cwd: str,
+) -> dict[str, str]:
+    """计算命令引用的工作区内脚本或 package.json 内容摘要，用于检测换脚本。"""
+    if not workspace or not argv:
+        return {}
+    ws = Path(workspace).expanduser().resolve()
+    try:
+        cmd_cwd = (ws / (cwd or ".")).resolve()
+        if not cmd_cwd.is_relative_to(ws):
+            return {}
+    except OSError:
+        return {}
+    digests: dict[str, str] = {}
+    # npm/pnpm/yarn/bun 脚本定义依赖 package.json
+    prog = Path(argv[0]).name.lower()
+    if prog in {"npm", "pnpm", "yarn", "bun"}:
+        pkg = (cmd_cwd / "package.json").resolve()
+        if pkg.is_relative_to(ws) and pkg.is_file():
+            digest = _sha256_file(pkg)
+            if digest:
+                digests[pkg.relative_to(ws).as_posix()] = digest
+    # argv 中指向工作区内真实文件的脚本/测试文件全部锁定摘要
+    for token in argv:
+        if not isinstance(token, str) or not token or token.startswith("-"):
+            continue
+        for base in (cmd_cwd, ws):
+            try:
+                candidate = (base / token).resolve()
+            except OSError:
+                continue
+            if candidate.is_relative_to(ws) and candidate.is_file():
+                digest = _sha256_file(candidate)
+                if digest:
+                    digests[candidate.relative_to(ws).as_posix()] = digest
+                break
+    return digests
+
+
+@dataclass
+class TaskPlanAuthorization:
+    """P3.1 任务级开发计划授权：绑定任务、原工作区、范围版本、路径、命令与脚本摘要、目标实例和预算。"""
+
+    authorization_id: str
+    task_id: str
+    workspace: str
+    scope_version: int
+    plan_version: int
+    write_paths: tuple[str, ...] = ()
+    allowed_commands: tuple[dict[str, Any], ...] = ()
+    acceptance_targets: tuple[str, ...] = ()
+    budget: dict[str, Any] = field(default_factory=dict)
+    approved_at: float = field(default_factory=time.time)
+    revoked: bool = False
+
+    @classmethod
+    def from_plan(
+        cls,
+        *,
+        task_id: str,
+        workspace: str,
+        plan_version: int,
+        scope_version: int,
+        todos: list[dict[str, Any]],
+        budget: dict[str, Any],
+    ) -> "TaskPlanAuthorization":
+        """从当前计划版本构建并锁定任务授权（含工作区内脚本内容 SHA-256）。"""
+        ws = str(Path(workspace).expanduser().resolve()) if workspace else ""
+        ws_path = Path(ws) if ws else None
+        summary = PlanState.scope_summary(todos)
+        norm_paths: list[str] = []
+        for raw in summary["write_paths"]:
+            rel = _normalize_rel_path(ws_path, raw) if ws_path is not None else raw.strip().lstrip("./")
+            if rel and rel not in norm_paths:
+                norm_paths.append(rel)
+        bound_commands: list[dict[str, Any]] = []
+        for cmd in summary["required_commands"]:
+            argv = list(cmd["argv"])
+            cwd = str(cmd["cwd"])
+            norm_cwd = _normalize_rel_path(ws_path, cwd) if ws_path is not None else cwd
+            digests = compute_command_script_digests(ws, argv, cwd)
+            bound_commands.append({
+                "argv": argv,
+                "cwd": norm_cwd if norm_cwd is not None else cwd,
+                "script_digests": digests,
+            })
+        return cls(
+            authorization_id=f"auth-{uuid.uuid4().hex[:8]}",
+            task_id=task_id,
+            workspace=ws,
+            scope_version=scope_version,
+            plan_version=plan_version,
+            write_paths=tuple(sorted(norm_paths)),
+            allowed_commands=tuple(bound_commands),
+            acceptance_targets=tuple(summary["acceptance_targets"]),
+            budget=dict(budget),
+        )
+
+    def basis(self) -> str:
+        """返回写入审批审计表的批准依据标识。"""
+        return f"plan_authorization:{self.authorization_id}:scope_v{self.scope_version}"
+
+    def check_tool_call(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        workspace: str | Path | None,
+        current_scope_version: int,
+    ) -> tuple[bool, str]:
+        """逐次检查工具调用是否完全处于本次已批准计划边界内。"""
+        if self.revoked:
+            return False, "当前开发计划授权已撤销，须重新申请审批。"
+        current_ws = str(Path(workspace).expanduser().resolve()) if workspace else ""
+        if not self.workspace or current_ws != self.workspace:
+            return False, "工作区与已批准的开发计划不一致，不能复用任务授权。"
+        if current_scope_version <= 0 or current_scope_version != self.scope_version:
+            return False, f"计划范围已变更为 v{current_scope_version}（原授权为 v{self.scope_version}），须重新申请审批。"
+
+        ws_path = Path(self.workspace)
+        if tool_name in _PLAN_AUTO_APPROVABLE_WRITE_TOOLS:
+            raw_paths: list[str] = []
+            if tool_name == "edit_files":
+                edits = args.get("edits") if isinstance(args.get("edits"), list) else args.get("files")
+                if not isinstance(edits, list) or not edits:
+                    return False, "批量编辑缺少有效文件路径，无法匹配计划授权。"
+                for item in edits:
+                    if isinstance(item, dict) and isinstance(item.get("path"), str):
+                        raw_paths.append(item["path"])
+                    else:
+                        return False, "批量编辑包含非法路径项，须重新审批。"
+            else:
+                path_val = args.get("path")
+                if not isinstance(path_val, str) or not path_val.strip():
+                    return False, f"工具 {tool_name} 缺少目标路径，须重新审批。"
+                raw_paths.append(path_val)
+            allowed = set(self.write_paths)
+            for raw in raw_paths:
+                rel = _normalize_rel_path(ws_path, raw)
+                if rel is None or rel not in allowed:
+                    return False, f"路径 {raw} 超出已批准开发计划的写入范围，须重新审批。"
+            return True, self.basis()
+
+        if tool_name == "run_command":
+            argv = args.get("argv")
+            cwd = args.get("cwd", ".")
+            if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv) or not isinstance(cwd, str):
+                return False, "命令参数格式无效，无法匹配计划授权。"
+            norm_cwd = _normalize_rel_path(ws_path, cwd)
+            if norm_cwd is None:
+                return False, f"命令执行目录 {cwd} 越出工作区，不能使用计划授权。"
+            matched = next(
+                (
+                    item for item in self.allowed_commands
+                    if item.get("argv") == argv and item.get("cwd") == norm_cwd
+                ),
+                None,
+            )
+            if matched is None:
+                return False, f"命令 {argv}（cwd={cwd}）未在已批准的开发计划中，须重新审批。"
+            expected_digests = matched.get("script_digests") or {}
+            actual_digests = compute_command_script_digests(self.workspace, argv, cwd)
+            if actual_digests != expected_digests:
+                return False, "命令引用的脚本或配置文件内容已发生变化，须重新审批。"
+            return True, self.basis()
+
+        return False, f"工具 {tool_name} 属于计划外高风险操作，须单独逐次审批。"
 
 
 _TOOL_RECOVERY_GROUPS: tuple[frozenset[str], ...] = (
@@ -860,6 +1072,7 @@ class AgentContext:
     # 由运行时入口注入；工具和中间件优先使用它，未注入时由 resolve_runtime_store 兜底。
     runtime_store: Any = field(default=None, repr=False, compare=False)
     plan_state: PlanState = field(default_factory=PlanState, repr=False, compare=False)
+    plan_authorization: TaskPlanAuthorization | None = field(default=None, repr=False, compare=False)
     # 改后验证闸门（Verify-after-Edit）：记录本轮修改过的源码文件，
     # 在 run_command 验证通过前阻止模型直接宣布完成。
     verify_after_edit: bool = field(default=False, repr=False, compare=False)
@@ -895,10 +1108,10 @@ class AgentContext:
     _cleanup_callbacks: list[Callable[[], None]] = field(default_factory=list, init=False, repr=False, compare=False)
 
     def plan_permission_preview(self) -> dict[str, Any]:
-        """按本轮实际预算生成计划权限预览，仍由原工具审批系统逐次执行。"""
+        """按本轮实际预算生成计划权限预览；若当前范围版本已获批则标明授权 ID。"""
         from .config import RUNTIME
 
-        return self.plan_state.permission_preview(
+        preview = self.plan_state.permission_preview(
             max_model_calls=RUNTIME.max_model_calls,
             max_run_tokens=self.max_run_tokens if self.max_run_tokens is not None else RUNTIME.max_run_tokens,
             max_run_cost_usd=(self.max_run_cost_usd if self.max_run_cost_usd is not None
@@ -906,6 +1119,18 @@ class AgentContext:
             max_run_duration_seconds=(self.max_run_duration_seconds if self.max_run_duration_seconds is not None
                                       else RUNTIME.max_run_duration_seconds),
         )
+        auth = self.plan_authorization
+        if (
+            auth is not None
+            and not auth.revoked
+            and not preview.get("delivery_blocked")
+            and auth.scope_version > 0
+            and auth.scope_version == preview.get("scope_version")
+        ):
+            preview["approved"] = True
+            preview["authorization_id"] = auth.authorization_id
+            preview["authorized_scope_version"] = auth.scope_version
+        return preview
 
     def persist_plan_version(self, *, actor: str, action: str, summary: str = "") -> str | None:
         """将当前计划版本与任务状态持久化到 runtime_store（若已注入）。"""

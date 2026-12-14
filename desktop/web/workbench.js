@@ -461,6 +461,15 @@ function sendPlanAdjust(action, extra = {}) {
   }));
 }
 
+function sendPlanApprove(scopeVersion) {
+  if (!activeRunId || !socket || socket.readyState !== WebSocket.OPEN) return;
+  socket.send(JSON.stringify({
+    type: "plan.approve",
+    run_id: activeRunId,
+    scope_version: scopeVersion,
+  }));
+}
+
 function renderPlanPermissionPreview(preview) {
   if (!preview || typeof preview !== "object" || !Number.isInteger(preview.scope_version)) {
     planPermissionPreview.hidden = true;
@@ -472,9 +481,10 @@ function renderPlanPermissionPreview(preview) {
   const values = (items) => Array.isArray(items) && items.length ? items.join("、") : "未列明";
   const budget = preview.budget || {};
   const limit = (value, unit = "") => Number(value) > 0 ? `${value}${unit}` : "未设置";
-  planPermissionSummary.textContent = preview.delivery_blocked
-    ? `权限预览 · 范围 v${preview.scope_version} · 禁止交付`
-    : `权限预览 · 范围 v${preview.scope_version} · 待授权`;
+  const statusLabel = preview.delivery_blocked
+    ? "禁止交付"
+    : (preview.approved ? "已授权" : "待授权");
+  planPermissionSummary.textContent = `权限预览 · 范围 v${preview.scope_version} · ${statusLabel}`;
   const lines = [
     `拟写入路径：${values(preview.write_paths)}`,
     `测试脚本：${commands(preview.test_scripts)}`,
@@ -485,10 +495,25 @@ function renderPlanPermissionPreview(preview) {
     `预算：模型调用 ${limit(budget.max_model_calls)}；Token ${limit(budget.max_run_tokens)}；费用 ${limit(budget.max_run_cost_usd, " USD")}；时长 ${limit(budget.max_run_duration_seconds, " 秒")}`,
     `额外审批：${values(preview.additional_approvals)}`,
   ];
+  if (preview.approved && preview.authorization_id) {
+    lines.push(`授权编号：${preview.authorization_id}`);
+  }
   if (preview.delivery_blocked) {
     lines.push(`交付状态：已阻止（${preview.delivery_block_reason || "用户跳过了必验步骤，须明确修改需求并重新确认"}）`);
   }
   planPermissionContent.textContent = lines.join("\n");
+  const existingApproveBtn = planPermissionPreview.querySelector(".plan-approve-btn");
+  if (existingApproveBtn) existingApproveBtn.remove();
+  if (activeRunId && !preview.approved && !preview.delivery_blocked && preview.scope_version > 0) {
+    const approveBtn = document.createElement("button");
+    approveBtn.type = "button";
+    approveBtn.className = "execution-todo-btn plan-approve-btn";
+    approveBtn.textContent = `批准范围 v${preview.scope_version}`;
+    approveBtn.addEventListener("click", () => {
+      sendPlanApprove(preview.scope_version);
+    });
+    planPermissionPreview.append(approveBtn);
+  }
   planPermissionPreview.hidden = false;
 }
 

@@ -179,7 +179,7 @@ class ApprovalBroker:
                 name=name,
                 args=safe_args,
                 risk_level=TOOL_RISK_LEVELS[name],
-                allow_session=supports_session_approval(name),
+                allow_session=supports_session_approval(name) and pending.scope_version == 0,
                 editable_args=supports_approval_arg_edit(name),
                 scope_version=pending.scope_version,
             ))
@@ -279,8 +279,10 @@ class ApprovalBroker:
                     return False
 
             # 先写入决定，再通知工作线程，确保被唤醒时状态已经完整。
+            # P3.1：存在开发计划范围版本时禁止会话级放行，防止绕过任务边界。
             pending.approved = approved
-            pending.scope = "once" if cleaned_args is not None else (scope if approved else "once")
+            effective_scope = "once" if (cleaned_args is not None or pending.scope_version > 0) else (scope if approved else "once")
+            pending.scope = effective_scope
             pending.modified_args = cleaned_args
             self._turn.notify_all()
             return True

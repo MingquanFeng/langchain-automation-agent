@@ -128,3 +128,41 @@ def test_start_command_accepts_execution_mode() -> None:
     assert allow_cmd.execution_mode == "allow_all"
     default_cmd = StartCommand(type="run.start", instruction="hello")
     assert default_cmd.execution_mode == "standard"
+
+
+def test_allow_all_cannot_bypass_active_plan_boundary(tmp_path: Path, monkeypatch) -> None:
+    """P3.1：即使在 allow_all 模式下，存在活跃开发计划时仍不能绕过任务边界直接写入。"""
+    from agent.tools import files as files_mod
+
+    monkeypatch.setattr(files_mod, "SANDBOX", tmp_path.resolve())
+    model = FakeModel(messages=iter([
+        AIMessage(
+            content="",
+            tool_calls=[{
+                "name": "write_file",
+                "args": {"path": "out_of_scope.txt", "content": "nope"},
+                "id": "call-allow-all-plan-1",
+                "type": "tool_call",
+            }],
+        ),
+        AIMessage(content="未获任务边界授权，已停止。"),
+    ]))
+    agent = build_agent(model=model, checkpointer=InMemorySaver())
+    ctx = AgentContext(
+        task_name="plan-boundary-test",
+        trigger="api",
+        allow_write=False,
+        execution_mode="allow_all",
+        workspace=str(tmp_path),
+    )
+    ctx.plan_state.restore(
+        [{"id": "s1", "content": "仅修改 target.py", "status": "pending", "candidate_files": ["target.py"]}],
+        version=1,
+        scope_version=1,
+    )
+    agent.invoke(
+        {"messages": [{"role": "user", "content": "写一个范围外文件"}]},
+        {"configurable": {"thread_id": "t-allow-all-plan"}},
+        context=ctx,
+    )
+    assert not (tmp_path / "out_of_scope.txt").exists()

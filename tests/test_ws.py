@@ -1382,3 +1382,92 @@ def test_ws_skip_required_step_blocks_delivery_and_persists_plan_versions(client
         assert [(v["plan_version"], v["scope_version"]) for v in body["plan_versions"]] == [(1, 1), (2, 2)]
     finally:
         target.unlink(missing_ok=True)
+
+
+def test_ws_plan_approve_authorizes_scope_and_rejects_stale_or_out_of_scope(client, monkeypatch):
+    """P3.1：WS plan.approve 校验 scope_version、持久化授权，允许范围内写入并阻断范围外调用。"""
+    from agent.graph import build_agent
+    from agent.tools.files import SANDBOX
+    from fakes import FakeModel
+    from langchain_core.messages import AIMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.store.memory import InMemoryStore
+
+    in_scope_rel = f"plan-p31-in-{uuid.uuid4().hex[:8]}.txt"
+    oob_rel = f"plan-p31-oob-{uuid.uuid4().hex[:8]}.txt"
+    in_scope_file = SANDBOX / in_scope_rel
+    oob_file = SANDBOX / oob_rel
+    in_scope_file.unlink(missing_ok=True)
+    oob_file.unlink(missing_ok=True)
+
+    responses = iter([
+        AIMessage(content="", tool_calls=[{
+            "name": "write_todos",
+            "args": {"todos": [{
+                "id": "s1",
+                "content": "写入计划内文件",
+                "status": "in_progress",
+                "candidate_files": [in_scope_rel],
+            }]},
+            "id": "todo-p31-1",
+            "type": "tool_call",
+        }]),
+        AIMessage(content="", tool_calls=[{
+            "name": "write_file",
+            "args": {"path": oob_rel, "content": "should-prompt"},
+            "id": "write-p31-oob",
+            "type": "tool_call",
+        }]),
+        AIMessage(content="", tool_calls=[{
+            "name": "write_file",
+            "args": {"path": in_scope_rel, "content": "authorized-by-plan"},
+            "id": "write-p31-in",
+            "type": "tool_call",
+        }]),
+        AIMessage(content="全部完成"),
+    ])
+    fake_agent = build_agent(model=FakeModel(messages=responses), checkpointer=InMemorySaver(), store=InMemoryStore())
+    monkeypatch.setattr(server_mod, "get_agent", lambda: fake_agent)
+
+    try:
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({"type": "run.start", "instruction": "按计划写入文件"})
+            before_approval = _drain_until(ws, {"approval.request", "run.end", "run.error"})
+            assert before_approval[-1]["type"] == "approval.request"
+            approval = before_approval[-1]
+            # 有计划时禁止会话级放行
+            assert approval["allow_session"] is False
+            run_id = approval["run_id"]
+
+            # 1. 错误的 scope_version 不能批准
+            ws.send_json({"type": "plan.approve", "run_id": run_id, "scope_version": 99})
+            err_ev = _drain_until(ws, {"run.error"})[-1]
+            assert "不能批准旧范围" in err_ev["message"]
+
+            # 2. 批准当前 scope_version=1 -> 推送已授权 plan.updated
+            ws.send_json({"type": "plan.approve", "run_id": run_id, "scope_version": 1})
+            approved_ev = _drain_until(ws, {"plan.updated", "run.error"})[-1]
+            assert approved_ev["type"] == "plan.updated"
+            assert approved_ev["permission_preview"]["approved"] is True
+            auth_id = approved_ev["permission_preview"]["authorization_id"]
+            assert auth_id.startswith("auth-")
+
+            # 3. 拒绝范围外的 write-p31-oob；随后的范围内 write-p31-in 应由计划授权自动放行
+            ws.send_json({"type": "approval.respond", "run_id": run_id, "call_id": approval["call_id"], "approved": False})
+            tail = _drain_until(ws, {"run.end", "run.error"})
+            assert tail[-1]["type"] == "run.end"
+
+        assert not oob_file.exists()
+        assert in_scope_file.read_text(encoding="utf-8") == "authorized-by-plan"
+        store = server_mod.app.state.runtime_store
+        saved_auth = store.get_plan_authorization(auth_id)
+        assert saved_auth is not None
+        assert saved_auth["scope_version"] == 1
+        assert in_scope_rel in saved_auth["write_paths"]
+        approvals = store.get_run_approvals(run_id)
+        in_scope_rec = next(a for a in approvals if a["call_id"] == "write-p31-in")
+        assert in_scope_rec["outcome"] == "approved"
+        assert in_scope_rec["approval_basis"] == f"plan_authorization:{auth_id}:scope_v1"
+    finally:
+        in_scope_file.unlink(missing_ok=True)
+        oob_file.unlink(missing_ok=True)

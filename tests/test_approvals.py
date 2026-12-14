@@ -337,3 +337,103 @@ def test_approval_modified_args_validates_fields_and_runs_with_updated_args(tmp_
     )
     assert not (workspace / "orig.md").exists()
     assert (workspace / "approved.md").read_text(encoding="utf-8") == "safe content"
+
+
+def test_task_plan_authorization_checks_paths_script_digest_and_records_basis(tmp_path: Path, monkeypatch) -> None:
+    """P3.1：任务级计划授权逐次核对路径/命令/脚本摘要并记录批准依据；换脚本或越界须重新审批。"""
+    from agent.context import AgentContext, TaskPlanAuthorization
+    from agent.graph import build_agent
+    from agent.tools import files as files_mod
+    from fakes import FakeModel
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from runtime.storage import RuntimeStore
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    script = ws / "check.py"
+    script.write_text("print('v1')\n", encoding="utf-8")
+    monkeypatch.setattr(files_mod, "SANDBOX", ws.resolve())
+
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    store.initialize()
+    store.start_run(
+        run_id="run-p31-1",
+        thread_id="thread-p31-1",
+        task_name="计划授权测试",
+        trigger="api",
+        instruction="按计划写入",
+        workspace=str(ws),
+    )
+    todos = [{
+        "id": "s1",
+        "content": "修改目标文件并跑检查",
+        "status": "in_progress",
+        "candidate_files": ["allowed.txt"],
+        "required_commands": [{"argv": ["python3", "check.py"], "cwd": "."}],
+        "launch_target": "http://127.0.0.1:8000",
+    }]
+    auth = TaskPlanAuthorization.from_plan(
+        task_id="task-p31-1",
+        workspace=str(ws),
+        plan_version=1,
+        scope_version=1,
+        todos=todos,
+        budget={"max_model_calls": 30},
+    )
+    # 1. 范围内写文件通过并带批准依据；越界路径、换工作区、旧 scope_version、高风险删除均拒绝
+    ok, basis = auth.check_tool_call("write_file", {"path": "allowed.txt", "content": "ok"}, workspace=ws, current_scope_version=1)
+    assert ok is True and basis.startswith("plan_authorization:")
+    ok_oob, reason_oob = auth.check_tool_call("write_file", {"path": "other.txt", "content": "no"}, workspace=ws, current_scope_version=1)
+    assert ok_oob is False and "超出" in reason_oob
+    ok_ws, _ = auth.check_tool_call("write_file", {"path": "allowed.txt"}, workspace=tmp_path, current_scope_version=1)
+    assert ok_ws is False
+    ok_ver, _ = auth.check_tool_call("write_file", {"path": "allowed.txt"}, workspace=ws, current_scope_version=2)
+    assert ok_ver is False
+    ok_del, _ = auth.check_tool_call("delete_file", {"path": "allowed.txt"}, workspace=ws, current_scope_version=1)
+    assert ok_del is False
+
+    # 2. 命令与脚本内容摘要一致时通过；修改脚本内容后立即失效要求重新审批
+    ok_cmd, _ = auth.check_tool_call("run_command", {"argv": ["python3", "check.py"], "cwd": "."}, workspace=ws, current_scope_version=1)
+    assert ok_cmd is True
+    script.write_text("print('v2-tampered')\n", encoding="utf-8")
+    ok_tampered, reason_tampered = auth.check_tool_call("run_command", {"argv": ["python3", "check.py"], "cwd": "."}, workspace=ws, current_scope_version=1)
+    assert ok_tampered is False and "脚本" in reason_tampered
+
+    # 3. 通过 Agent 端到端执行范围内写入，不触发弹窗且持久化 approval_basis
+    popup_called = []
+    ctx = AgentContext(
+        task_name="计划授权测试",
+        trigger="api",
+        allow_write=False,
+        workspace=str(ws),
+        run_id="run-p31-1",
+        runtime_store=store,
+        approval_handler=lambda name, cid, _args: popup_called.append((name, cid)) or False,
+    )
+    ctx.plan_state.restore(todos, version=1, scope_version=1)
+    ctx.plan_authorization = auth
+    agent = build_agent(
+        model=FakeModel(messages=iter([
+            AIMessage(content="", tool_calls=[
+                {"name": "write_file", "args": {"path": "allowed.txt", "content": "via-plan"}, "id": "c-in", "type": "tool_call"},
+                {"name": "write_file", "args": {"path": "extra.txt", "content": "oob"}, "id": "c-oob", "type": "tool_call"},
+            ]),
+            AIMessage(content="完成"),
+        ])),
+        checkpointer=InMemorySaver(),
+    )
+    agent.invoke(
+        {"messages": [HumanMessage(content="执行写入")]},
+        {"configurable": {"thread_id": "thread-p31-1"}},
+        context=ctx,
+    )
+    assert (ws / "allowed.txt").read_text(encoding="utf-8") == "via-plan"
+    assert not (ws / "extra.txt").exists()
+    # 仅范围外的 extra.txt 弹出了逐次审批
+    assert popup_called == [("write_file", "c-oob")]
+    approvals = store.get_run_approvals("run-p31-1", workspace=str(ws))
+    assert approvals is not None and len(approvals) == 1
+    assert approvals[0]["call_id"] == "c-in"
+    assert approvals[0]["approval_basis"] == auth.basis()
+    assert approvals[0]["scope_version"] == 1

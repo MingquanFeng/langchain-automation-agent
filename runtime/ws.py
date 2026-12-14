@@ -93,6 +93,14 @@ class PlanAdjustCommand(WSCommand):
     reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)] | None = None
 
 
+class PlanApproveCommand(WSCommand):
+    """P3.1：按当前 scope_version 批准一次开发计划。"""
+
+    type: Literal["plan.approve"]
+    run_id: Annotated[str, StringConstraints(min_length=1, max_length=256)]
+    scope_version: int
+
+
 WS_COMMAND_TYPES = {
     "run.start": StartCommand,
     "run.resume": ResumeCommand,
@@ -100,6 +108,7 @@ WS_COMMAND_TYPES = {
     "pause": PauseCommand,
     "approval.respond": ApprovalCommand,
     "plan.adjust": PlanAdjustCommand,
+    "plan.approve": PlanApproveCommand,
 }
 
 
@@ -250,6 +259,14 @@ async def _handle_ws_command(
         )
         if not ok:
             await queue.put(RunError(run_id=command.run_id, message=message, recoverable=True))
+    elif isinstance(command, PlanApproveCommand):
+        ok, message = manager.approve_plan(
+            command.run_id,
+            conn_id,
+            scope_version=command.scope_version,
+        )
+        if not ok:
+            await queue.put(RunError(run_id=command.run_id, message=message, recoverable=True))
 
 
 async def _launch_ws_run(
@@ -333,7 +350,14 @@ async def _launch_ws_run(
             on_terminal=lambda event: _record_terminal_event(store, event, ctx),
             on_approval=lambda run_id, call_id, name, outcome, decided_at: (
                 store.record_approval(
-                    run_id, call_id, name, TOOL_RISK_LEVELS[name], outcome, decided_at,
+                    run_id,
+                    call_id,
+                    name,
+                    TOOL_RISK_LEVELS[name],
+                    outcome,
+                    decided_at,
+                    basis="manual_approval",
+                    scope_version=ctx.plan_state.snapshot()["scope_version"],
                 )
             ),
             on_tool_event=lambda event: _record_approved_tool_event(store, event),

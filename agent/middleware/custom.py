@@ -145,18 +145,38 @@ class TaskGateMiddleware(AgentMiddleware):
                 }
             return None
         blocked = []
+        plan_state = getattr(ctx, "plan_state", None)
+        plan_auth = getattr(ctx, "plan_authorization", None)
+        scope_ver = plan_state.snapshot()["scope_version"] if plan_state is not None else 0
+        has_active_plan = scope_ver > 0 or plan_auth is not None
+        has_plan_auth = plan_auth is not None and not getattr(plan_auth, "revoked", False)
         for tc in tool_calls:
             decision = decide_tool_permission(
                 tc.get("name"),
                 allow_write=ctx.allow_write,
                 execution_mode=getattr(ctx, "execution_mode", "standard"),
+                has_active_plan=has_active_plan,
+                has_plan_authorization=has_plan_auth,
             )
             if decision == "allow":
                 continue
             # 有交互授权回调时，把决定留给 EventBridgeMiddleware 在执行前请求；
-            # 非交互入口没有该回调，必须在这里默认拒绝有副作用的工具。
-            if decision == "require_approval" and ctx.approval_handler is not None:
-                continue
+            # 若存在已批准的开发计划授权且当前调用命中任务边界，也交由 EventBridgeMiddleware 校验并记账。
+            if decision == "require_approval":
+                if ctx.approval_handler is not None:
+                    continue
+                if has_plan_auth:
+                    from ..tools.files import SANDBOX
+                    from ..workspace import current_workspace
+
+                    ok, _ = plan_auth.check_tool_call(
+                        str(tc.get("name") or ""),
+                        tc.get("args") or {},
+                        workspace=getattr(ctx, "workspace", None) or current_workspace(SANDBOX),
+                        current_scope_version=scope_ver,
+                    )
+                    if ok:
+                        continue
             blocked.append((tc, decision))
 
         if not blocked:

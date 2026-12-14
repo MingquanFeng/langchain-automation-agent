@@ -382,10 +382,19 @@ class RuntimeStore:
                         execution_status TEXT,
                         execution_duration_ms INTEGER,
                         backup_ids TEXT NOT NULL DEFAULT '[]',
+                        approval_basis TEXT NOT NULL DEFAULT '',
+                        scope_version INTEGER NOT NULL DEFAULT 0,
                         PRIMARY KEY (run_id, call_id)
                     )
                     """
                 )
+                approval_columns = {
+                    row["name"] for row in connection.execute("PRAGMA table_info(approval_decisions)")
+                }
+                if "approval_basis" not in approval_columns:
+                    connection.execute("ALTER TABLE approval_decisions ADD COLUMN approval_basis TEXT NOT NULL DEFAULT ''")
+                if "scope_version" not in approval_columns:
+                    connection.execute("ALTER TABLE approval_decisions ADD COLUMN scope_version INTEGER NOT NULL DEFAULT 0")
                 command_columns = {
                     row["name"] for row in connection.execute("PRAGMA table_info(command_executions)")
                 }
@@ -523,8 +532,31 @@ class RuntimeStore:
                     "CREATE INDEX IF NOT EXISTS idx_plan_versions_run "
                     "ON plan_versions(run_id, plan_version DESC)"
                 )
+                # P3.1 任务级计划授权记录：绑定任务、原工作区、范围版本、读写路径、命令及脚本摘要、目标实例与预算。
                 connection.execute(
-                    "INSERT INTO runtime_metadata(key, value) VALUES ('schema_version', '2.4') "
+                    """CREATE TABLE IF NOT EXISTS plan_authorizations (
+                        authorization_id TEXT PRIMARY KEY,
+                        task_id TEXT NOT NULL,
+                        run_id TEXT NOT NULL,
+                        thread_id TEXT NOT NULL,
+                        workspace TEXT NOT NULL DEFAULT '',
+                        scope_version INTEGER NOT NULL,
+                        plan_version INTEGER NOT NULL,
+                        write_paths_json TEXT NOT NULL DEFAULT '[]',
+                        commands_json TEXT NOT NULL DEFAULT '[]',
+                        acceptance_targets_json TEXT NOT NULL DEFAULT '[]',
+                        budget_json TEXT NOT NULL DEFAULT '{}',
+                        status TEXT NOT NULL DEFAULT 'active',
+                        approved_at REAL NOT NULL,
+                        revoked_at REAL
+                    )"""
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_plan_authorizations_task "
+                    "ON plan_authorizations(task_id, approved_at DESC)"
+                )
+                connection.execute(
+                    "INSERT INTO runtime_metadata(key, value) VALUES ('schema_version', '3.1') "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
                 )
                 connection.execute(
@@ -864,18 +896,18 @@ class RuntimeStore:
 
     def record_approval(
         self, run_id: str, call_id: str, tool_name: str, risk_level: str,
-        outcome: str, decided_at: float,
+        outcome: str, decided_at: float, *, basis: str = "", scope_version: int = 0,
     ) -> None:
-        """在放行工具前保存一次审批决定；重复 call_id 不能覆盖旧决定。"""
+        """在放行工具前保存一次审批决定及批准依据；重复 call_id 不能覆盖旧决定。"""
         if outcome not in {"approved", "rejected", "timed_out", "cancelled", "failed"}:
             raise ValueError("审批结果无效")
         self.initialize()
         with self._connect() as connection:
             connection.execute(
                 "INSERT INTO approval_decisions "
-                "(run_id, call_id, tool_name, risk_level, outcome, decided_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (run_id, call_id, tool_name, risk_level, outcome, decided_at),
+                "(run_id, call_id, tool_name, risk_level, outcome, decided_at, approval_basis, scope_version) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (run_id, call_id, tool_name, risk_level, outcome, decided_at, basis or "", int(scope_version or 0)),
             )
 
     def record_approved_tool_result(
@@ -914,6 +946,7 @@ class RuntimeStore:
             rows = connection.execute(
                 "SELECT a.call_id, a.tool_name, a.risk_level, a.outcome, a.decided_at, "
                 "a.execution_status, a.execution_duration_ms, a.backup_ids, "
+                "a.approval_basis, a.scope_version, "
                 "c.category AS command_category, c.status AS command_status, c.exit_code "
                 "FROM approval_decisions a LEFT JOIN command_executions c "
                 "ON c.run_id = a.run_id AND c.call_id = a.call_id "
@@ -1605,6 +1638,9 @@ class RuntimeStore:
                 f"DELETE FROM plan_versions WHERE run_id IN ({placeholders})", batch,
             )
             connection.execute(
+                f"DELETE FROM plan_authorizations WHERE run_id IN ({placeholders})", batch,
+            )
+            connection.execute(
                 f"DELETE FROM dev_tasks WHERE latest_run_id IN ({placeholders}) "
                 f"AND task_id NOT IN (SELECT DISTINCT task_id FROM plan_versions)",
                 batch,
@@ -1683,6 +1719,10 @@ class RuntimeStore:
                 self._delete_run_children(connection, run_ids)
             connection.execute(
                 "DELETE FROM plan_versions WHERE task_id IN (SELECT task_id FROM dev_tasks WHERE thread_id = ?)",
+                (thread_id,),
+            )
+            connection.execute(
+                "DELETE FROM plan_authorizations WHERE thread_id = ?",
                 (thread_id,),
             )
             connection.execute("DELETE FROM dev_tasks WHERE thread_id = ?", (thread_id,))
@@ -2307,6 +2347,121 @@ class RuntimeStore:
                 (resolved_task_id,),
             ).fetchall()
         return [self._serialize_plan_version(row) for row in rows]
+
+    def record_plan_authorization(
+        self,
+        *,
+        authorization_id: str,
+        task_id: str,
+        run_id: str,
+        thread_id: str,
+        workspace: str,
+        scope_version: int,
+        plan_version: int,
+        write_paths: list[str],
+        commands: list[dict[str, Any]],
+        acceptance_targets: list[str],
+        budget: dict[str, Any],
+        approved_at: float | None = None,
+    ) -> dict[str, Any]:
+        """持久化一次开发计划授权，并同步更新 dev_tasks 的已授权范围摘要。"""
+        self.initialize()
+        now = approved_at if approved_at is not None else time.time()
+        auth_scope = {
+            "write_paths": list(write_paths),
+            "required_commands": [
+                {"argv": list(cmd["argv"]), "cwd": str(cmd["cwd"])}
+                for cmd in commands
+                if isinstance(cmd, dict) and isinstance(cmd.get("argv"), list)
+            ],
+            "acceptance_targets": list(acceptance_targets),
+        }
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO plan_authorizations(
+                    authorization_id, task_id, run_id, thread_id, workspace,
+                    scope_version, plan_version, write_paths_json, commands_json,
+                    acceptance_targets_json, budget_json, status, approved_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+                """,
+                (
+                    authorization_id,
+                    task_id,
+                    run_id,
+                    thread_id,
+                    workspace or "",
+                    scope_version,
+                    plan_version,
+                    json.dumps(write_paths, ensure_ascii=False),
+                    json.dumps(commands, ensure_ascii=False),
+                    json.dumps(acceptance_targets, ensure_ascii=False),
+                    json.dumps(budget, ensure_ascii=False),
+                    now,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE dev_tasks
+                SET status = 'authorized',
+                    authorized_scope_version = ?,
+                    authorized_scope_json = ?,
+                    updated_at = ?
+                WHERE task_id = ?
+                """,
+                (
+                    scope_version,
+                    json.dumps(auth_scope, ensure_ascii=False, sort_keys=True),
+                    now,
+                    task_id,
+                ),
+            )
+        return self.get_plan_authorization(authorization_id) or {}
+
+    def get_plan_authorization(
+        self,
+        authorization_id: str,
+        *,
+        workspace: str | None = None,
+    ) -> dict[str, Any] | None:
+        """读取单条持久化计划授权记录。"""
+        self.initialize()
+        with self._connect() as connection:
+            if workspace is not None:
+                row = connection.execute(
+                    "SELECT * FROM plan_authorizations WHERE authorization_id = ? AND workspace = ?",
+                    (authorization_id, workspace),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT * FROM plan_authorizations WHERE authorization_id = ?",
+                    (authorization_id,),
+                ).fetchone()
+        if row is None:
+            return None
+
+        def _load(raw: str | None, fallback: Any) -> Any:
+            try:
+                return json.loads(raw) if raw else fallback
+            except ValueError:
+                return fallback
+
+        return {
+            "authorization_id": row["authorization_id"],
+            "task_id": row["task_id"],
+            "run_id": row["run_id"],
+            "thread_id": row["thread_id"],
+            "workspace": row["workspace"],
+            "scope_version": row["scope_version"],
+            "plan_version": row["plan_version"],
+            "write_paths": _load(row["write_paths_json"], []),
+            "commands": _load(row["commands_json"], []),
+            "acceptance_targets": _load(row["acceptance_targets_json"], []),
+            "budget": _load(row["budget_json"], {}),
+            "status": row["status"],
+            "approved_at": row["approved_at"],
+            "revoked_at": row["revoked_at"],
+        }
 
     def record_artifact(
         self,

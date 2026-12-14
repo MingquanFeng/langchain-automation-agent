@@ -48,7 +48,7 @@ from typing import Any, Callable
 
 # AgentContext：运行时上下文。
 from agent.config import RUNTIME
-from agent.context import AgentContext
+from agent.context import AgentContext, TaskPlanAuthorization
 
 # StreamConsumer：真正地执行体（阶段 3）。
 from runtime.consumer import StreamConsumer
@@ -438,6 +438,93 @@ class RunManager:
             from .events import PlanUpdated
 
             event = PlanUpdated(run_id=run_id, **payload)
+            handle.loop.call_soon_threadsafe(handle.queue.put_nowait, event)
+        return True, ""
+
+    def approve_plan(
+        self,
+        run_id: str,
+        owner: str,
+        *,
+        scope_version: int,
+    ) -> tuple[bool, str]:
+        """P3.1：批准当前运行的开发计划范围，绑定任务、工作区、路径、命令与脚本摘要、目标和预算。"""
+        handle = self.get(run_id)
+        if handle is None or handle.owner != owner or handle.worker_finished.is_set():
+            return False, "当前运行不存在、已结束或不属于当前连接"
+        ctx = handle.ctx
+        plan_state = getattr(ctx, "plan_state", None)
+        if plan_state is None:
+            return False, "当前运行不支持计划授权"
+        snap = plan_state.snapshot()
+        if snap["scope_version"] <= 0 or not snap["todos"]:
+            return False, "当前没有可批准的开发计划"
+        if scope_version != snap["scope_version"]:
+            return False, f"计划范围已变更为 v{snap['scope_version']}，不能批准旧范围 v{scope_version}。"
+        if snap.get("delivery_blocked"):
+            return False, snap.get("delivery_block_reason") or "当前计划存在被跳过的必验步骤，须修改需求并重新确认后再批准。"
+
+        preview = ctx.plan_permission_preview()
+        task_id = getattr(ctx, "dev_task_id", "") or ""
+        if not task_id and hasattr(ctx, "persist_plan_version"):
+            task_id = ctx.persist_plan_version(
+                actor="user",
+                action="approve_plan",
+                summary=f"准备批准计划范围 v{scope_version}",
+            ) or ""
+        if not task_id:
+            task_id = f"task-{run_id}"
+            ctx.dev_task_id = task_id
+
+        from agent.tools.files import SANDBOX
+        from agent.workspace import current_workspace
+
+        effective_ws = str(getattr(ctx, "workspace", None) or current_workspace(SANDBOX))
+        auth = TaskPlanAuthorization.from_plan(
+            task_id=task_id,
+            workspace=effective_ws,
+            plan_version=snap["plan_version"],
+            scope_version=snap["scope_version"],
+            todos=snap["todos"],
+            budget=preview.get("budget") or {},
+        )
+        ctx.plan_authorization = auth
+        plan_state.bind_authorized_scope(scope_version=auth.scope_version)
+
+        store = getattr(ctx, "runtime_store", None)
+        if store is not None and hasattr(store, "record_plan_authorization"):
+            store.record_plan_authorization(
+                authorization_id=auth.authorization_id,
+                task_id=auth.task_id,
+                run_id=run_id,
+                thread_id=handle.thread_id,
+                workspace=auth.workspace,
+                scope_version=auth.scope_version,
+                plan_version=auth.plan_version,
+                write_paths=list(auth.write_paths),
+                commands=list(auth.allowed_commands),
+                acceptance_targets=list(auth.acceptance_targets),
+                budget=auth.budget,
+                approved_at=auth.approved_at,
+            )
+
+        updated_preview = ctx.plan_permission_preview()
+        if handle.queue is not None and handle.loop is not None:
+            from .events import PlanUpdated
+
+            event = PlanUpdated(
+                run_id=run_id,
+                plan_version=snap["plan_version"],
+                scope_version=snap["scope_version"],
+                permission_preview=updated_preview,
+                todos=snap["todos"],
+                actor="user",
+                action="approve_plan",
+                summary=f"已批准开发计划范围 v{auth.scope_version}（{auth.authorization_id}）",
+                delivery_blocked=bool(snap.get("delivery_blocked")),
+                delivery_block_reason=str(snap.get("delivery_block_reason") or ""),
+                skipped_required_steps=list(snap.get("skipped_required_steps") or []),
+            )
             handle.loop.call_soon_threadsafe(handle.queue.put_nowait, event)
         return True, ""
 

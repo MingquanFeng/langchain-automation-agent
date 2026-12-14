@@ -101,3 +101,11 @@ def test_validation_rejects_duplicate_tool_names():
 def test_validation_rejects_unknown_risk_level():
     with pytest.raises(RuntimeError, match="未知风险等级"):
         validate_tool_risk_levels([_NamedTool("tool")], {"tool": "dangerous"})
+
+
+def test_active_plan_blocks_allow_all_and_plan_auth_enforces_boundary() -> None:
+    """P3.1：有活跃开发计划时 allow_all 不得绕过任务边界；绑定计划授权时须逐次核对。"""
+    assert decide_tool_permission("write_file", allow_write=False, execution_mode="allow_all", has_active_plan=True) == "require_approval"
+    assert decide_tool_permission("run_command", allow_write=False, execution_mode="allow_all", has_active_plan=True) == "require_approval"
+    assert decide_tool_permission("read_file", allow_write=False, execution_mode="allow_all", has_active_plan=True) == "allow"
+    assert decide_tool_permission("write_file", allow_write=True, execution_mode="standard", has_plan_authorization=True) == "require_approval"
