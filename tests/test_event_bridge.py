@@ -460,6 +460,28 @@ def test_write_todos_emits_plan_updated_event():
     assert [t["id"] for t in plan_events[0].todos] == ["s1", "s2"]
 
 
+def test_development_plan_preserves_verifiable_h01_behaviors():
+    """四种独立行为都带数据、操作和预期，并出现在计划事件中。"""
+    from agent.middleware.todos import _invalid_todo_reason
+    from runtime.events import PlanUpdated
+
+    items = [
+        {"id": "H01", "precondition": "alpha 有 53 条失败记录", "action": "选只看失败", "expected": "首屏 50 条且无 beta", "required": True},
+        {"id": "H02", "precondition": "失败记录已显示首屏", "action": "继续加载", "expected": "累计 53 条且不重不漏", "required": True},
+        {"id": "H03", "precondition": "当前只看失败", "action": "恢复全部", "expected": "从首页重载 103 条", "required": True},
+        {"id": "H04", "precondition": "alpha、beta 数据交错", "action": "筛选并翻页", "expected": "无 beta 记录", "required": True},
+    ]
+    todos = [{"id": "accept", "content": "验收历史筛选", "status": "pending", "acceptance_items": items}]
+    assert _invalid_todo_reason(todos) is None
+    call = AIMessage(content="", tool_calls=[{"name": "write_todos", "args": {"todos": todos}, "id": "h01-plan", "type": "tool_call"}])
+    events = _run_agent(FakeModel(messages=iter([call, AIMessage(content="计划已列出")])), thread_id="evt-h01-plan")
+    plans = [event for event in events if isinstance(event, PlanUpdated)]
+    assert len(plans) == 1
+    assert plans[0].todos[0]["acceptance_items"] == items
+    assert _invalid_todo_reason([{**todos[0], "acceptance_items": [items[0], items[0]]}]) is not None
+    assert _invalid_todo_reason([{**todos[0], "acceptance_items": [{**items[0], "expected": ""}]}]) is not None
+
+
 def test_write_todos_blocks_completed_after_rejected_tool_until_acknowledged(tmp_path):
     """写工具被拒绝或失败后，模型不得将对应步骤直接标为 completed。"""
     from langgraph.checkpoint.memory import InMemorySaver

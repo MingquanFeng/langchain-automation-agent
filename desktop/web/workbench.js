@@ -469,10 +469,13 @@ function renderExecutionTodos(todos, planVersion = currentPlanVersion) {
       id: typeof todo.id === "string" ? todo.id : "",
       content: todo.content,
       status: ["pending", "in_progress", "completed", "failed", "skipped"].includes(todo.status) ? todo.status : "pending",
-      dependsOn: Array.isArray(todo.depends_on) ? todo.depends_on.filter((id) => typeof id === "string") : [],
-      expectedResult: typeof todo.expected_result === "string" ? todo.expected_result : "",
-      actualResult: typeof todo.actual_result === "string" ? todo.actual_result : "",
+      dependsOn: Array.isArray(todo.depends_on || todo.dependsOn) ? (todo.depends_on || todo.dependsOn).filter((id) => typeof id === "string") : [],
+      expectedResult: typeof (todo.expected_result ?? todo.expectedResult) === "string" ? (todo.expected_result ?? todo.expectedResult) : "",
+      actualResult: typeof (todo.actual_result ?? todo.actualResult) === "string" ? (todo.actual_result ?? todo.actualResult) : "",
       reason: typeof todo.reason === "string" ? todo.reason : "",
+      acceptanceItems: Array.isArray(todo.acceptance_items || todo.acceptanceItems) ? (todo.acceptance_items || todo.acceptanceItems).filter((item) =>
+        item && typeof item.id === "string" && typeof item.precondition === "string" &&
+        typeof item.action === "string" && typeof item.expected === "string") : [],
     }))
     : [];
   currentPlanTodos = executionTodos;
@@ -517,6 +520,11 @@ function renderExecutionTodos(todos, planVersion = currentPlanVersion) {
       todo.reason ? `原因：${todo.reason}` : "",
     ].filter(Boolean).join(" · ");
     copy.append(content, status);
+    for (const criterion of todo.acceptanceItems) {
+      const detail = document.createElement("small");
+      detail.textContent = `${criterion.id} · ${criterion.required ? "必验" : "可选"} · 前置：${criterion.precondition} · 操作：${criterion.action} · 预期：${criterion.expected}`;
+      copy.append(detail);
+    }
     if (activeRunId && todo.status === "pending" && todo.id) {
       const actions = document.createElement("div");
       actions.className = "execution-todo-actions";

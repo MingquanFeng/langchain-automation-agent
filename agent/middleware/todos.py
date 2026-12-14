@@ -16,6 +16,16 @@ from typing_extensions import NotRequired, TypedDict
 from ..context import AgentContext
 
 
+class AcceptanceCriterion(TypedDict):
+    """单条可复核的业务行为，必验标记由计划明确给出。"""
+
+    id: str
+    precondition: str
+    action: str
+    expected: str
+    required: bool
+
+
 class ExecutionTodo(TypedDict):
     """单次运行的有序步骤；仍存入 LangChain 原有的 `todos` 状态。"""
 
@@ -26,6 +36,7 @@ class ExecutionTodo(TypedDict):
     expected_result: NotRequired[str]
     actual_result: NotRequired[str]
     reason: NotRequired[str]
+    acceptance_items: NotRequired[list[AcceptanceCriterion]]
 
 
 _PLAN_GUIDANCE = """
@@ -33,6 +44,10 @@ _PLAN_GUIDANCE = """
 depends_on 只能引用清单中排在当前步骤之前的 id。
 开始时写 expected_result，完成后写 actual_result；失败或跳过时写 reason，
 不要把失败步骤标成 completed。简单问答直接回答，不创建清单。
+开发任务的行为验收步骤须填写 acceptance_items，每项给稳定 id、前置数据
+precondition、操作 action、预期 expected、必验标记 required。
+例如历史筛选分别核对只看失败、继续加载不重不漏、恢复全部、工作区隔离，
+不能把这四种行为合并成一句笼统的“功能正常”。
 """
 
 
@@ -51,6 +66,25 @@ def _invalid_todo_reason(todos: list[ExecutionTodo]) -> str | None:
                 return f"步骤 {todo_id} 依赖 {dependency}，前置步骤未完成前不能标为 {status}。"
         if status in {"failed", "skipped"} and not todo.get("reason", "").strip():
             return f"步骤 {todo_id} 失败或跳过时必须填写 reason。"
+        criteria = todo.get("acceptance_items", [])
+        if not isinstance(criteria, list):
+            return f"步骤 {todo_id} 的验收项必须是列表。"
+        criterion_ids: set[str] = set()
+        for criterion in criteria:
+            if not isinstance(criterion, dict):
+                return f"步骤 {todo_id} 的验收项格式无效。"
+            criterion_id = criterion.get("id", "")
+            if not isinstance(criterion_id, str):
+                return f"步骤 {todo_id} 的验收项 id 必须是文本。"
+            criterion_id = criterion_id.strip()
+            if not criterion_id or criterion_id in criterion_ids:
+                return f"步骤 {todo_id} 的验收项必须有非空且唯一的 id。"
+            if not all(isinstance(criterion.get(field), str) and criterion[field].strip()
+                       for field in ("precondition", "action", "expected")):
+                return f"验收项 {criterion_id} 缺少前置数据、操作或预期。"
+            if not isinstance(criterion.get("required"), bool):
+                return f"验收项 {criterion_id} 的 required 必须为布尔值。"
+            criterion_ids.add(criterion_id)
         seen[todo_id] = status
     return None
 
