@@ -259,3 +259,18 @@ def test_is_file_write_request_ignores_negated_write_clauses() -> None:
     assert is_file_write_request("读取 note_a.md 并生成报告 summary.md，不要修改原文件。") is True
     assert is_file_write_request("只读定位 main.py，不修改文件。") is False
     assert is_file_write_request("只读定位 main.py，不修改文件，然后生成报告 summary.md。") is True
+    assert is_file_write_request("请只读分析项目，制定修改 app/history.py 的开发计划与权限预览，不要修改任何文件。") is False
+    assert is_file_write_request("先制定开发计划，列出拟修改的文件 records.py 和测试命令，暂不修改代码。") is False
+    assert is_file_write_request("Plan how to modify app/history.py without writing any files.") is False
+
+
+def test_readonly_execution_mode_does_not_fail_write_verification_when_no_writes(tmp_path) -> None:
+    workspace = tmp_path / "ro_ws"
+    workspace.mkdir()
+    verifier = create_output_verifier(
+        str(workspace),
+        "把结果写入 out/result.txt",
+        execution_mode="readonly",
+    )
+    assert isinstance(verifier, GeneralWriteVerifier)
+    assert verifier.verify() is None

@@ -451,8 +451,8 @@ function setTaskState(state, description) {
 }
 
 function sendPlanAdjust(action, extra = {}) {
-  if (!activeRunId || !ws || ws.readyState !== WebSocket.OPEN) return;
-  ws.send(JSON.stringify({
+  if (!activeRunId || !socket || socket.readyState !== WebSocket.OPEN) return;
+  socket.send(JSON.stringify({
     type: "plan.adjust",
     run_id: activeRunId,
     base_version: currentPlanVersion,
@@ -572,19 +572,22 @@ function renderExecutionTodos(todos, planVersion = currentPlanVersion) {
       detail.textContent = `${criterion.id} · ${criterion.required ? "必验" : "可选"} · 前置：${criterion.precondition} · 操作：${criterion.action} · 预期：${criterion.expected}`;
       copy.append(detail);
     }
-    if (activeRunId && todo.status === "pending" && todo.id) {
+    if (activeRunId && (todo.status === "pending" || todo.status === "in_progress") && todo.id) {
       const actions = document.createElement("div");
       actions.className = "execution-todo-actions";
-      const editBtn = document.createElement("button");
-      editBtn.type = "button";
-      editBtn.className = "execution-todo-btn";
-      editBtn.textContent = "调整";
-      editBtn.addEventListener("click", () => {
-        const nextText = window.prompt(`调整步骤 ${todo.id} 内容：`, todo.content);
-        if (nextText && nextText.trim() && nextText.trim() !== todo.content) {
-          sendPlanAdjust("edit_step", { step_id: todo.id, content: nextText.trim() });
-        }
-      });
+      if (todo.status === "pending") {
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "execution-todo-btn";
+        editBtn.textContent = "调整";
+        editBtn.addEventListener("click", () => {
+          const nextText = window.prompt(`调整步骤 ${todo.id} 内容：`, todo.content);
+          if (nextText && nextText.trim() && nextText.trim() !== todo.content) {
+            sendPlanAdjust("edit_step", { step_id: todo.id, content: nextText.trim() });
+          }
+        });
+        actions.append(editBtn);
+      }
       const skipBtn = document.createElement("button");
       skipBtn.type = "button";
       skipBtn.className = "execution-todo-btn";
@@ -592,7 +595,7 @@ function renderExecutionTodos(todos, planVersion = currentPlanVersion) {
       skipBtn.addEventListener("click", () => {
         sendPlanAdjust("skip_step", { step_id: todo.id, reason: "用户跳过此步骤" });
       });
-      actions.append(editBtn, skipBtn);
+      actions.append(skipBtn);
       copy.append(actions);
     }
     item.append(mark, copy);
@@ -2209,7 +2212,9 @@ function showEvent(event) {
     if (card?.executionTodo || event.name === "write_todos") {
       toolCards.delete(event.call_id);
       if (event.type === "tool.end" && card?.executionTodo) {
-        renderExecutionTodos(card.todos);
+        if (currentPlanVersion === 0) {
+          renderExecutionTodos(card.todos);
+        }
       } else if (event.type === "tool.error") {
         executionTodoCard.dataset.state = "error";
         executionTodoSummary.textContent = "同步失败";

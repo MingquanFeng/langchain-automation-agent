@@ -231,6 +231,7 @@ class StreamConsumer:
                     ctx.workspace,
                     instruction,
                     has_repair_session=ctx.repair_session is not None,
+                    execution_mode=ctx.execution_mode,
                 )
             stream = self.agent.stream(
                 None if resume else {"messages": [HumanMessage(content=instruction)]},

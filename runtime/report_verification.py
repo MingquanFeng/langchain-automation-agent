@@ -45,9 +45,34 @@ def is_csv_report_request(instruction: str) -> bool:
 
 
 _NEGATED_WRITE_RE = re.compile(
-    r"(?:不要|不用|无需|不必|切勿|禁止|不能|不可|别|勿|不|do\s+not|don't|without)\s*"
-    r"(?:再)?\s*(?:写入|保存|生成|创建|新建|修改|编辑|追加|删除|移动|复制|导出|write|save|create|edit|append|delete|move|copy)"
+    r"(?:不要|不用|无需|不必|切勿|禁止|不能|不可|别|勿|暂不|先不|不|do\s+not|don't|without)\s*"
+    r"(?:再)?\s*(?:写入|保存|生成|创建|新建|修改|编辑|改动|变更|追加|删除|移动|复制|导出|write|save|create|edit|modify|append|delete|move|copy)"
     r"[^，。；,.!?\n]*",
+    re.I,
+)
+
+# 仅描述“计划/规划中拟修改什么”的子句属于只读规划，不代表要求本轮立即写入磁盘。
+_PLAN_ONLY_CLAUSE_RE = re.compile(
+    r"(?:(?:计划|规划|方案|设计|说明|列出|梳理|评估|分析)\s*(?:如何|怎样|拟|待|需要|要)?\s*"
+    r"(?:修改|编辑|改动|写入|新建|创建|删除)[^，。；,.!?\n]*)"
+    r"|(?:拟(?:修改|编辑|改动|写入|新建|创建|删除)[^，。；,.!?\n]*)"
+    r"|\b(?:plan|outline|propose)\s+(?:how\s+to\s+)?(?:modify|edit|write|create|update|delete)\b[^,.;!?\n]*",
+    re.I,
+)
+
+# 明确要求全程只读或仅输出计划（不要求在后续步骤生成磁盘文件）的指令。
+_READONLY_PLAN_GUARD_RE = re.compile(
+    r"(?:全程|仅|只|保持)\s*只读"
+    r"|(?:不要|不用|无需|不必|切勿|禁止|不能|不可|别|勿|暂不|先不)\s*(?:写入|保存|创建|新建|修改|编辑|改动|变更|触碰)\s*(?:任何|任意|磁盘|工作区|项目|代码|本地)\s*(?:文件|代码|内容|磁盘)?"
+    r"|(?:暂不|先不)\s*(?:修改|改动|编辑|写入|执行)\s*(?:代码|文件|磁盘)?"
+    r"|(?:只|仅|先)\s*(?:做|输出|生成|制定|给出)\s*(?:只读)?(?:分析|定位|规划|开发计划|执行计划|计划|权限预览)"
+    r"|\b(?:read[- ]?only|plan[- ]?only)\b"
+    r"|\b(?:do\s+not|don't|without)\s+(?:write|edit|modify|change|touch)\s+any\s+files?\b",
+    re.I,
+)
+
+_SEQUENTIAL_FILE_OUTPUT_RE = re.compile(
+    r"(?:然后|接着|随后|最后)\s*(?:再)?\s*(?:写入|保存|生成|创建|输出|导出)[^，。；,.!?\n]*[\w./-]+\.(?:md|txt|json|csv|py|js|ts|html|css|ya?ml|toml|xml|log)\b",
     re.I,
 )
 
@@ -66,7 +91,10 @@ _EXPLICIT_FILE_TARGET_RE = re.compile(
 
 def is_file_write_request(instruction: str) -> bool:
     """判断指令是否明确要求在工作区创建、修改、移动或删除文件/目录。"""
-    cleaned = _NEGATED_WRITE_RE.sub("", instruction).strip()
+    if _READONLY_PLAN_GUARD_RE.search(instruction) and not _SEQUENTIAL_FILE_OUTPUT_RE.search(instruction):
+        return False
+    cleaned = _NEGATED_WRITE_RE.sub("", instruction)
+    cleaned = _PLAN_ONLY_CLAUSE_RE.sub("", cleaned).strip()
     if _WRITE_QUESTION_RE.search(cleaned) and not _EXPLICIT_FILE_TARGET_RE.search(cleaned):
         return False
     if re.search(
@@ -324,9 +352,17 @@ class CsvReportVerifier:
 class GeneralWriteVerifier:
     """一般文件写入成果核验：只在明确要求写入或实际发生写工具调用时启用。"""
 
-    def __init__(self, workspace: str, instruction: str = "") -> None:
+    def __init__(
+        self,
+        workspace: str,
+        instruction: str = "",
+        *,
+        explicit_request: bool | None = None,
+    ) -> None:
         self.root = Path(workspace).resolve()
-        self.explicit_request = is_file_write_request(instruction)
+        self.explicit_request = (
+            is_file_write_request(instruction) if explicit_request is None else bool(explicit_request)
+        )
         self.started: dict[str, tuple[str, dict[str, Any]]] = {}
         self.attempted_writes = 0
         self.succeeded_ops: list[tuple[str, dict[str, Any]]] = []
@@ -446,9 +482,15 @@ class GeneralWriteVerifier:
 
 
 def create_output_verifier(
-    workspace: str, instruction: str, *, has_repair_session: bool = False,
+    workspace: str,
+    instruction: str,
+    *,
+    has_repair_session: bool = False,
+    execution_mode: str = "standard",
 ) -> MarkdownReportVerifier | CsvReportVerifier | GeneralWriteVerifier | None:
-    """按任务类型选择最小客观结果核验器。"""
+    """按任务类型选择最小客观结果核验器；只读模式不把未写入判为失败。"""
+    if execution_mode == "readonly":
+        return None if has_repair_session else GeneralWriteVerifier(workspace, instruction, explicit_request=False)
     if is_markdown_report_request(instruction):
         return MarkdownReportVerifier(workspace)
     if is_csv_report_request(instruction):
