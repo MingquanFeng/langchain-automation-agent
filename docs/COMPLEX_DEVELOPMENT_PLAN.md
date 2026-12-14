@@ -1,6 +1,6 @@
 # 阿序复杂开发实施路线图与验收清单（P0～P9）
 
-**规划日期** 2026-12-12 · **状态** P2 进行中（已完成 11/40） · **范围** 10 个阶段，40 项任务
+**规划日期** 2026-12-12 · **状态** P2 已完成（已完成 12/40） · **范围** 10 个阶段，40 项任务
 
 [需求与已确定的行为](COMPLEX_DEVELOPMENT_REQUIREMENTS.md) · [仓库开发实施计划](DEVELOPMENT_PLAN.md)
 
@@ -75,7 +75,7 @@
 - [x] **P2.1 把业务需求拆为可验证的行为。** 以 H01 为例，区分只看失败记录、继续加载不重不漏、重置筛选和工作区隔离。每项对应前置数据、操作、预期和必验标记。
 - [x] **P2.2 给每个步骤关联依赖、候选文件、所需命令、启动目标和验收项。** 确定步骤顺序，阻止循环依赖、缺少前提或未执行便标为完成。信息不足时只询问会改变行为的决定。
 - [x] **P2.3 生成权限预览。** 展示允许写入的范围、测试和构建脚本、验收实例、预算及额外审批项。现有 `plan.adjust` 调整步骤后核对版本，旧版批准不得覆盖新版范围。普通进度变化无需反复申请。单独保存授权范围版本。`PlanState` 每次更新进度也会增加 `plan_version`，两种版本不能混用。
-- [ ] **P2.4 持久化任务与计划版本。** 为旧库提供增量升级，旧会话仍可读取。用户跳过必验步骤后保留记录并阻止交付，除非用户明确修改需求并重新确认。新计划不得扩大原授权。
+- [x] **P2.4 持久化任务与计划版本。** 为旧库提供增量升级，旧会话仍可读取。用户跳过必验步骤后保留记录并阻止交付，除非用户明确修改需求并重新确认。新计划不得扩大原授权。
 
 **回归与退出条件。** 扩展 `tests/test_event_bridge.py`、`test_ws.py`、`test_storage_entities.py`、`test_pause_takeover.py`。退出条件为工作台可预览完整计划，过期调整被拒绝，重连不重复步骤，批准前无副作用。
 
@@ -84,6 +84,10 @@
 **P2.2 验证记录（2026-12-14）。** `write_todos` 现可为每个步骤记录候选文件、检查命令（argv/cwd）、启动目标和验收项 ID，保留既有步骤依赖。校验拒绝缺失验收项引用、非法候选路径、无效命令及循环或逆序依赖。`PlanState` 只在匹配的 `run_command` 成功回执存在时允许把对应检查步骤标为完成。桌面执行清单显示这些关联信息，更新计划后重复渲染仍保留字段。事件回归、全量 Python 测试、桌面脚本检查和打包构建通过。打包 App 在 `~/Documents/AXU` 隔离样本中真实生成 6 步计划、5 条必验项；只读步骤完成，开发与验证步骤保持待执行，运行正常结束。9 次工具调用仅涉及只读分析与 `write_todos`，未修改样本。P2.3～P2.4 尚未实现。
 
 **P2.3 验证记录（2026-12-14）。** 计划事件带独立 `scope_version` 和只读权限预览，列出候选写入路径、测试与构建命令、验收目标、验收项、有效预算及额外审批条件。范围内容或用户跳过步骤时版本递增；仅进度、结果变化时版本保持。旧范围的待处理工具审批在回复及执行前双重校验，范围改变后拒绝；已有计划仍保留逐次审批。全量 Python 回归、事件与 WebSocket 定向回归、桌面脚本检查和打包构建通过。打包 App 在 `~/Documents/AXU` 隔离项目中生成权限预览，展开后显示上述字段及“待授权”；只读任务正常结束，样本文件未修改并已清理。P2.4 持久化范围版本尚未实现。
+
+**P2.4 验证记录（2026-12-14）。** 在 [storage.py](../runtime/storage.py) 新增 `dev_tasks` 与 `plan_versions` 表，并为 `agent_runs.dev_task_id` 与 `task_items` 扩展列提供幂等 `ALTER TABLE` 增量升级与级联删除，旧库与旧会话完整可读；[context.py](../agent/context.py) 与 [todos.py](../agent/middleware/todos.py) 将频繁变化的 `plan_version` 与授权边界 `scope_version` 严格分开持久化，保留用户跳过必验步骤记录并设置 `delivery_blocked` 阻止交付（模型无法清除，仅用户通过 `reconfirm_requirement` 或人工接管显式修改需求并重新确认后解除并递增 `scope_version`），并拦截新计划扩大原授权范围（路径、命令、验收目标）；[events.py](../runtime/events.py)、[runs.py](../runtime/runs.py)、[ws.py](../runtime/ws.py)、[consumer.py](../runtime/consumer.py)、[routes_history.py](../runtime/routes_history.py) 与 [workbench.js](../desktop/web/workbench.js) 同步支持持久化恢复、交付阻塞提示与工作台展示。扩展 [test_storage_entities.py](../tests/test_storage_entities.py)、[test_event_bridge.py](../tests/test_event_bridge.py)、[test_ws.py](../tests/test_ws.py)、[test_pause_takeover.py](../tests/test_pause_takeover.py) 新增 5 项测试（定向 70/70 通过），全量 Python 回归 628 项通过，桌面端语法检查与 Markdown 测试 5/5 通过，并已执行 `cd desktop && npm run build` 重建更新桌面 `阿序 · Axu.app`。说明：当前环境无 Codex 原生 Computer Use 工具且按要求未使用 `cua-driver`，打包 App 在 `~/Documents/AXU` 隔离目录中的桌面 GUI 实测未执行，需在支持环境下补验。P2 全部 4 项任务代码与回归已完成。
+
+**P2.4 桌面补验（2026-12-14）。** 在打包 App 的 `~/Documents/AXU` 现有测试目录中，实测生成含必验项的两步计划、权限预览和逐次 `run_command` 审批；拒绝审批后命令未执行。发现重新打开历史会话时右侧清单显示“未创建”，原因是 `/threads/messages` 只返回消息，工作台清空清单后没有读取计划快照。现已让接口返回当前工作区最新计划，并在工作台恢复清单与权限预览；重建 App 后重开会话，确认 `v1 · 1/2 已完成`、范围 `v1` 和必验项均显示，且没有重复步骤。新增历史恢复回归测试；定向 Python、全量 Python、桌面脚本检查与 Markdown 5/5 均通过。必验步骤的 GUI 跳过操作尚未覆盖；其持久化与阻止交付逻辑由已有自动化测试覆盖。另发现只读生成计划的指令被通用文件写入核验误判为需要写入，导致首轮运行显示“文件写入核验未通过”；该通用判定问题待单独修复。
 
 ## P3 任务级授权与隔离副本
 

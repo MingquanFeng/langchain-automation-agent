@@ -242,6 +242,7 @@ class RunManager:
         ctx.cancel_event = handle.cancel_event
         ctx.pause_event = handle.pause_event
         ctx.run_id = run_id
+        ctx.thread_id = resolved_thread_id
 
         timeout_sec = (
             ctx.max_run_duration_seconds
@@ -426,6 +427,12 @@ class RunManager:
         )
         if error or payload is None:
             return False, error or "计划调整失败"
+        if hasattr(handle.ctx, "persist_plan_version"):
+            handle.ctx.persist_plan_version(
+                actor="user",
+                action=action,
+                summary=payload.get("summary", ""),
+            )
         payload["permission_preview"] = handle.ctx.plan_permission_preview()
         if handle.queue is not None and handle.loop is not None:
             from .events import PlanUpdated

@@ -242,7 +242,7 @@ class RuntimeStore:
                 ):
                     if name not in run_columns:
                         connection.execute(f"ALTER TABLE agent_runs ADD COLUMN {name} INTEGER")
-                for name in ("model_provider", "model_name", "context_debug_json"):
+                for name in ("model_provider", "model_name", "context_debug_json", "dev_task_id"):
                     if name not in run_columns:
                         connection.execute(f"ALTER TABLE agent_runs ADD COLUMN {name} TEXT")
                 connection.execute(
@@ -444,12 +444,88 @@ class RuntimeStore:
                         expected_result TEXT,
                         actual_result TEXT,
                         reason TEXT,
+                        adjusted_by TEXT,
+                        acceptance_items_json TEXT NOT NULL DEFAULT '[]',
+                        candidate_files_json TEXT NOT NULL DEFAULT '[]',
+                        required_commands_json TEXT NOT NULL DEFAULT '[]',
+                        launch_target TEXT NOT NULL DEFAULT '',
+                        acceptance_ids_json TEXT NOT NULL DEFAULT '[]',
                         updated_at REAL NOT NULL,
                         PRIMARY KEY (run_id, item_id)
                     )"""
                 )
+                task_item_columns = {
+                    row["name"] for row in connection.execute("PRAGMA table_info(task_items)")
+                }
+                for name, definition in (
+                    ("adjusted_by", "TEXT"),
+                    ("acceptance_items_json", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("candidate_files_json", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("required_commands_json", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("launch_target", "TEXT NOT NULL DEFAULT ''"),
+                    ("acceptance_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ):
+                    if name not in task_item_columns:
+                        connection.execute(f"ALTER TABLE task_items ADD COLUMN {name} {definition}")
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS idx_task_items_run ON task_items(run_id, position)"
+                )
+                # 持久化开发任务（跨多次 run_id 归属同一 thread_id 与 workspace），
+                # 单独记录 plan_version 与 scope_version，以及必验跳过阻止交付状态。
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS dev_tasks (
+                        task_id TEXT PRIMARY KEY,
+                        thread_id TEXT NOT NULL,
+                        workspace TEXT NOT NULL DEFAULT '',
+                        title TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'planning',
+                        latest_run_id TEXT,
+                        plan_version INTEGER NOT NULL DEFAULT 0,
+                        scope_version INTEGER NOT NULL DEFAULT 0,
+                        authorized_scope_version INTEGER NOT NULL DEFAULT 0,
+                        authorized_scope_json TEXT,
+                        delivery_blocked INTEGER NOT NULL DEFAULT 0,
+                        delivery_block_reason TEXT NOT NULL DEFAULT '',
+                        skipped_required_json TEXT NOT NULL DEFAULT '[]',
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    )"""
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_dev_tasks_thread_ws "
+                    "ON dev_tasks(thread_id, workspace, updated_at DESC)"
+                )
+                # 持久化每一次计划版本快照；plan_version 随进度频繁递增，scope_version 仅在范围变更时递增。
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS plan_versions (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        task_id TEXT NOT NULL,
+                        run_id TEXT NOT NULL,
+                        plan_version INTEGER NOT NULL,
+                        scope_version INTEGER NOT NULL,
+                        actor TEXT NOT NULL,
+                        action TEXT NOT NULL,
+                        summary TEXT NOT NULL DEFAULT '',
+                        todos_json TEXT NOT NULL,
+                        permission_preview_json TEXT NOT NULL DEFAULT '{}',
+                        skipped_required_json TEXT NOT NULL DEFAULT '[]',
+                        delivery_blocked INTEGER NOT NULL DEFAULT 0,
+                        delivery_block_reason TEXT NOT NULL DEFAULT '',
+                        created_at REAL NOT NULL,
+                        UNIQUE(task_id, plan_version)
+                    )"""
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_plan_versions_task "
+                    "ON plan_versions(task_id, plan_version DESC)"
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_plan_versions_run "
+                    "ON plan_versions(run_id, plan_version DESC)"
+                )
+                connection.execute(
+                    "INSERT INTO runtime_metadata(key, value) VALUES ('schema_version', '2.4') "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
                 )
                 connection.execute(
                     """CREATE TABLE IF NOT EXISTS artifacts (
@@ -579,6 +655,7 @@ class RuntimeStore:
         repair_source_run_id: str | None = None,
         repair_source_call_id: str | None = None,
         resume_source_run_id: str | None = None,
+        dev_task_id: str | None = None,
         model_provider: str | None = None,
         model_name: str | None = None,
     ) -> None:
@@ -627,17 +704,23 @@ class RuntimeStore:
                 """
                 INSERT INTO agent_runs(
                     run_id, thread_id, task_name, trigger_source, instruction,
-                    status, started_at, resume_source_run_id, model_provider, model_name
-                ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)
+                    status, started_at, resume_source_run_id, dev_task_id, model_provider, model_name
+                ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id, thread_id, redact_sensitive_text(task_name), trigger,
                     redact_sensitive_text(instruction),
                     started_at if started_at is not None else time.time(), resume_source_run_id,
+                    dev_task_id,
                     redact_sensitive_text(model_provider) if model_provider is not None else None,
                     redact_sensitive_text(model_name) if model_name is not None else None,
                 ),
             )
+            if dev_task_id:
+                connection.execute(
+                    "UPDATE dev_tasks SET latest_run_id = ?, updated_at = ? WHERE task_id = ?",
+                    (run_id, started_at if started_at is not None else time.time(), dev_task_id),
+                )
             if repair_source_run_id and repair_source_call_id:
                 connection.execute(
                     "INSERT INTO repair_sessions(repair_run_id, source_run_id, source_call_id, thread_id, workspace, started_at) "
@@ -1276,7 +1359,7 @@ class RuntimeStore:
     _RUN_SELECT_COLUMNS = (
         "run_id, thread_id, task_name, trigger_source, instruction, "
         "status, output, error, started_at, finished_at, "
-        "duration_ms, message_count, resume_source_run_id, "
+        "duration_ms, message_count, resume_source_run_id, dev_task_id, "
         "model_calls, model_errors, model_duration_ms, input_tokens, "
         "output_tokens, total_tokens, tool_calls, tool_errors, tool_duration_ms, "
         "model_provider, model_name"
@@ -1519,6 +1602,14 @@ class RuntimeStore:
                 f"DELETE FROM task_items WHERE run_id IN ({placeholders})", batch,
             )
             connection.execute(
+                f"DELETE FROM plan_versions WHERE run_id IN ({placeholders})", batch,
+            )
+            connection.execute(
+                f"DELETE FROM dev_tasks WHERE latest_run_id IN ({placeholders}) "
+                f"AND task_id NOT IN (SELECT DISTINCT task_id FROM plan_versions)",
+                batch,
+            )
+            connection.execute(
                 f"DELETE FROM artifacts WHERE run_id IN ({placeholders})", batch,
             )
             connection.execute(
@@ -1590,6 +1681,11 @@ class RuntimeStore:
             )]
             if run_ids:
                 self._delete_run_children(connection, run_ids)
+            connection.execute(
+                "DELETE FROM plan_versions WHERE task_id IN (SELECT task_id FROM dev_tasks WHERE thread_id = ?)",
+                (thread_id,),
+            )
+            connection.execute("DELETE FROM dev_tasks WHERE thread_id = ?", (thread_id,))
             connection.execute("DELETE FROM thread_workspaces WHERE thread_id = ?", (thread_id,))
             connection.execute("DELETE FROM thread_index WHERE thread_id = ?", (thread_id,))
             cursor = connection.execute(
@@ -1792,7 +1888,7 @@ class RuntimeStore:
         return {"total": total, "limit": limit, "offset": offset, "items": page}
 
     def replace_task_items(self, run_id: str, items: list[dict[str, Any]]) -> None:
-        """同步保存指定运行的子任务列表。"""
+        """同步保存指定运行的子任务列表（含 P2 验收项、候选文件、命令与跳过标记）。"""
         self.initialize()
         now = time.time()
         with self._connect() as connection:
@@ -1801,6 +1897,10 @@ class RuntimeStore:
             for pos, item in enumerate(items):
                 item_id = str(item.get("id") or f"item_{pos + 1}")
                 depends_on = item.get("depends_on") or []
+                acceptance_items = item.get("acceptance_items") or []
+                candidate_files = item.get("candidate_files") or []
+                required_commands = item.get("required_commands") or []
+                acceptance_ids = item.get("acceptance_ids") or []
                 rows.append((
                     run_id,
                     item_id,
@@ -1811,6 +1911,12 @@ class RuntimeStore:
                     item.get("expected_result"),
                     item.get("actual_result"),
                     item.get("reason"),
+                    item.get("adjusted_by"),
+                    json.dumps(acceptance_items, ensure_ascii=False),
+                    json.dumps(candidate_files, ensure_ascii=False),
+                    json.dumps(required_commands, ensure_ascii=False),
+                    str(item.get("launch_target") or ""),
+                    json.dumps(acceptance_ids, ensure_ascii=False),
                     now,
                 ))
             if rows:
@@ -1818,14 +1924,16 @@ class RuntimeStore:
                     """
                     INSERT INTO task_items(
                         run_id, item_id, position, content, status,
-                        depends_on_json, expected_result, actual_result, reason, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        depends_on_json, expected_result, actual_result, reason,
+                        adjusted_by, acceptance_items_json, candidate_files_json,
+                        required_commands_json, launch_target, acceptance_ids_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     rows,
                 )
 
     def list_task_items(self, run_id: str, *, workspace: str | None = None) -> list[dict[str, Any]]:
-        """读取指定运行的子任务列表（受工作区作用域过滤）。"""
+        """读取指定运行的子任务列表（受工作区作用域过滤；兼容旧库记录）。"""
         self.initialize()
         if self.get_run(run_id, workspace=workspace) is None:
             return []
@@ -1833,7 +1941,9 @@ class RuntimeStore:
             rows = connection.execute(
                 """
                 SELECT run_id, item_id, position, content, status,
-                       depends_on_json, expected_result, actual_result, reason, updated_at
+                       depends_on_json, expected_result, actual_result, reason,
+                       adjusted_by, acceptance_items_json, candidate_files_json,
+                       required_commands_json, launch_target, acceptance_ids_json, updated_at
                 FROM task_items
                 WHERE run_id = ?
                 ORDER BY position ASC
@@ -1842,22 +1952,361 @@ class RuntimeStore:
             ).fetchall()
         result: list[dict[str, Any]] = []
         for row in rows:
-            try:
-                depends = json.loads(row["depends_on_json"] or "[]")
-            except ValueError:
-                depends = []
-            result.append({
+            def _load_list(raw: str | None) -> list[Any]:
+                try:
+                    parsed = json.loads(raw or "[]")
+                    return parsed if isinstance(parsed, list) else []
+                except ValueError:
+                    return []
+
+            item: dict[str, Any] = {
                 "id": row["item_id"],
                 "position": row["position"],
                 "content": row["content"],
                 "status": row["status"],
-                "depends_on": depends if isinstance(depends, list) else [],
+                "depends_on": _load_list(row["depends_on_json"]),
                 "expected_result": row["expected_result"],
                 "actual_result": row["actual_result"],
                 "reason": row["reason"],
+                "acceptance_items": _load_list(row["acceptance_items_json"]),
+                "candidate_files": _load_list(row["candidate_files_json"]),
+                "required_commands": _load_list(row["required_commands_json"]),
+                "launch_target": row["launch_target"] or "",
+                "acceptance_ids": _load_list(row["acceptance_ids_json"]),
                 "updated_at": row["updated_at"],
-            })
+            }
+            if row["adjusted_by"]:
+                item["adjusted_by"] = row["adjusted_by"]
+            result.append(item)
         return result
+
+    @staticmethod
+    def _serialize_dev_task(row: sqlite3.Row) -> dict[str, Any]:
+        """反序列化持久化开发任务记录。"""
+        def _load_json(raw: str | None, fallback: Any) -> Any:
+            if not raw:
+                return fallback
+            try:
+                return json.loads(raw)
+            except ValueError:
+                return fallback
+
+        return {
+            "task_id": row["task_id"],
+            "thread_id": row["thread_id"],
+            "workspace": row["workspace"],
+            "title": row["title"],
+            "status": row["status"],
+            "latest_run_id": row["latest_run_id"],
+            "plan_version": row["plan_version"],
+            "scope_version": row["scope_version"],
+            "authorized_scope_version": row["authorized_scope_version"],
+            "authorized_scope": _load_json(row["authorized_scope_json"], None),
+            "delivery_blocked": bool(row["delivery_blocked"]),
+            "delivery_block_reason": row["delivery_block_reason"] or "",
+            "skipped_required_steps": _load_json(row["skipped_required_json"], []),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    @staticmethod
+    def _serialize_plan_version(row: sqlite3.Row) -> dict[str, Any]:
+        """反序列化单条计划版本快照。"""
+        def _load_json(raw: str | None, fallback: Any) -> Any:
+            if not raw:
+                return fallback
+            try:
+                return json.loads(raw)
+            except ValueError:
+                return fallback
+
+        return {
+            "task_id": row["task_id"],
+            "run_id": row["run_id"],
+            "plan_version": row["plan_version"],
+            "scope_version": row["scope_version"],
+            "actor": row["actor"],
+            "action": row["action"],
+            "summary": row["summary"] or "",
+            "todos": _load_json(row["todos_json"], []),
+            "permission_preview": _load_json(row["permission_preview_json"], {}),
+            "skipped_required_steps": _load_json(row["skipped_required_json"], []),
+            "delivery_blocked": bool(row["delivery_blocked"]),
+            "delivery_block_reason": row["delivery_block_reason"] or "",
+            "created_at": row["created_at"],
+        }
+
+    def record_plan_version(
+        self,
+        *,
+        run_id: str,
+        thread_id: str,
+        workspace: str = "",
+        title: str = "开发任务",
+        plan_version: int,
+        scope_version: int,
+        actor: str,
+        action: str,
+        summary: str = "",
+        todos: list[dict[str, Any]],
+        permission_preview: dict[str, Any] | None = None,
+        skipped_required_steps: list[dict[str, Any]] | None = None,
+        delivery_blocked: bool = False,
+        delivery_block_reason: str = "",
+        authorized_scope_version: int = 0,
+        authorized_scope: dict[str, Any] | None = None,
+        task_id: str | None = None,
+        status: str | None = None,
+    ) -> str:
+        """持久化任务与单次计划版本快照；严格分开保存 plan_version 与 scope_version。"""
+        self.initialize()
+        now = time.time()
+        ws = workspace or ""
+        with self._connect() as connection:
+            resolved_task_id = task_id
+            if not resolved_task_id and run_id:
+                run_row = connection.execute(
+                    "SELECT dev_task_id, thread_id FROM agent_runs WHERE run_id = ?",
+                    (run_id,),
+                ).fetchone()
+                if run_row is not None:
+                    if run_row["dev_task_id"]:
+                        resolved_task_id = run_row["dev_task_id"]
+                    if not thread_id:
+                        thread_id = run_row["thread_id"]
+            if not resolved_task_id and thread_id:
+                existing = connection.execute(
+                    "SELECT task_id FROM dev_tasks WHERE thread_id = ? AND workspace = ? "
+                    "ORDER BY updated_at DESC LIMIT 1",
+                    (thread_id, ws),
+                ).fetchone()
+                if existing is not None:
+                    resolved_task_id = existing["task_id"]
+            if not resolved_task_id:
+                resolved_task_id = f"task-{uuid.uuid4().hex[:8]}"
+
+            task_status = status or ("blocked" if delivery_blocked else "planning")
+            auth_scope_json = (
+                json.dumps(authorized_scope, ensure_ascii=False, sort_keys=True)
+                if authorized_scope is not None
+                else None
+            )
+            skipped_json = json.dumps(skipped_required_steps or [], ensure_ascii=False)
+            connection.execute(
+                """
+                INSERT INTO dev_tasks(
+                    task_id, thread_id, workspace, title, status, latest_run_id,
+                    plan_version, scope_version, authorized_scope_version, authorized_scope_json,
+                    delivery_blocked, delivery_block_reason, skipped_required_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE dev_tasks.title END,
+                    status = excluded.status,
+                    latest_run_id = excluded.latest_run_id,
+                    plan_version = excluded.plan_version,
+                    scope_version = excluded.scope_version,
+                    authorized_scope_version = CASE
+                        WHEN excluded.authorized_scope_version > 0 THEN excluded.authorized_scope_version
+                        ELSE dev_tasks.authorized_scope_version
+                    END,
+                    authorized_scope_json = COALESCE(excluded.authorized_scope_json, dev_tasks.authorized_scope_json),
+                    delivery_blocked = excluded.delivery_blocked,
+                    delivery_block_reason = excluded.delivery_block_reason,
+                    skipped_required_json = excluded.skipped_required_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    resolved_task_id,
+                    thread_id,
+                    ws,
+                    redact_sensitive_text(title or "开发任务"),
+                    task_status,
+                    run_id,
+                    plan_version,
+                    scope_version,
+                    authorized_scope_version,
+                    auth_scope_json,
+                    int(bool(delivery_blocked)),
+                    delivery_block_reason or "",
+                    skipped_json,
+                    now,
+                    now,
+                ),
+            )
+            connection.execute(
+                """
+                INSERT INTO plan_versions(
+                    task_id, run_id, plan_version, scope_version, actor, action, summary,
+                    todos_json, permission_preview_json, skipped_required_json,
+                    delivery_blocked, delivery_block_reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id, plan_version) DO UPDATE SET
+                    run_id = excluded.run_id,
+                    scope_version = excluded.scope_version,
+                    actor = excluded.actor,
+                    action = excluded.action,
+                    summary = excluded.summary,
+                    todos_json = excluded.todos_json,
+                    permission_preview_json = excluded.permission_preview_json,
+                    skipped_required_json = excluded.skipped_required_json,
+                    delivery_blocked = excluded.delivery_blocked,
+                    delivery_block_reason = excluded.delivery_block_reason,
+                    created_at = excluded.created_at
+                """,
+                (
+                    resolved_task_id,
+                    run_id,
+                    plan_version,
+                    scope_version,
+                    actor,
+                    action,
+                    redact_sensitive_text(summary or ""),
+                    json.dumps(todos, ensure_ascii=False),
+                    json.dumps(permission_preview or {}, ensure_ascii=False),
+                    skipped_json,
+                    int(bool(delivery_blocked)),
+                    delivery_block_reason or "",
+                    now,
+                ),
+            )
+            if run_id:
+                connection.execute(
+                    "UPDATE agent_runs SET dev_task_id = ? WHERE run_id = ?",
+                    (resolved_task_id, run_id),
+                )
+        return resolved_task_id
+
+    def update_dev_task_status(
+        self,
+        task_id: str,
+        *,
+        status: str,
+        delivery_blocked: bool | None = None,
+        delivery_block_reason: str | None = None,
+    ) -> None:
+        """更新持久化开发任务的状态（交付阻塞时不允许覆盖为可交付终态）。"""
+        if not task_id:
+            return
+        self.initialize()
+        with self._connect() as connection:
+            if delivery_blocked is None:
+                connection.execute(
+                    "UPDATE dev_tasks SET status = ?, updated_at = ? WHERE task_id = ?",
+                    (status, time.time(), task_id),
+                )
+            else:
+                connection.execute(
+                    "UPDATE dev_tasks SET status = ?, delivery_blocked = ?, "
+                    "delivery_block_reason = ?, updated_at = ? WHERE task_id = ?",
+                    (
+                        status,
+                        int(bool(delivery_blocked)),
+                        delivery_block_reason or "",
+                        time.time(),
+                        task_id,
+                    ),
+                )
+
+    def get_dev_task(self, task_id: str, *, workspace: str | None = None) -> dict[str, Any] | None:
+        """按 task_id 读取持久化开发任务（支持工作区隔离）。"""
+        self.initialize()
+        with self._connect() as connection:
+            if workspace is not None:
+                row = connection.execute(
+                    "SELECT * FROM dev_tasks WHERE task_id = ? AND workspace = ?",
+                    (task_id, workspace),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT * FROM dev_tasks WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+        return self._serialize_dev_task(row) if row is not None else None
+
+    def get_dev_task_for_run(self, run_id: str, *, workspace: str | None = None) -> dict[str, Any] | None:
+        """按 run_id 读取关联的持久化开发任务（旧运行无关联时返回 None）。"""
+        self.initialize()
+        run = self.get_run(run_id, workspace=workspace)
+        if run is None:
+            return None
+        task_id = run.get("dev_task_id")
+        if task_id:
+            return self.get_dev_task(task_id, workspace=workspace)
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT task_id FROM plan_versions WHERE run_id = ? ORDER BY plan_version DESC LIMIT 1",
+                (run_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return self.get_dev_task(row["task_id"], workspace=workspace)
+
+    def get_latest_plan_version(
+        self,
+        *,
+        task_id: str | None = None,
+        run_id: str | None = None,
+        thread_id: str | None = None,
+        workspace: str | None = None,
+    ) -> dict[str, Any] | None:
+        """读取最新持久化的计划版本快照；未命中返回 None（旧会话可平滑降级）。"""
+        self.initialize()
+        resolved_task_id = task_id
+        if not resolved_task_id and run_id:
+            task = self.get_dev_task_for_run(run_id, workspace=workspace)
+            if task is not None:
+                resolved_task_id = task["task_id"]
+        if not resolved_task_id and thread_id:
+            with self._connect() as connection:
+                if workspace is not None:
+                    row = connection.execute(
+                        "SELECT task_id FROM dev_tasks WHERE thread_id = ? AND workspace = ? "
+                        "ORDER BY updated_at DESC LIMIT 1",
+                        (thread_id, workspace),
+                    ).fetchone()
+                else:
+                    row = connection.execute(
+                        "SELECT task_id FROM dev_tasks WHERE thread_id = ? ORDER BY updated_at DESC LIMIT 1",
+                        (thread_id,),
+                    ).fetchone()
+                if row is not None:
+                    resolved_task_id = row["task_id"]
+        if not resolved_task_id:
+            return None
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM plan_versions WHERE task_id = ? ORDER BY plan_version DESC LIMIT 1",
+                (resolved_task_id,),
+            ).fetchone()
+        return self._serialize_plan_version(row) if row is not None else None
+
+    def list_plan_versions(
+        self,
+        *,
+        task_id: str | None = None,
+        run_id: str | None = None,
+        workspace: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """按 plan_version 升序返回任务或运行的全部持久化计划版本。"""
+        self.initialize()
+        resolved_task_id = task_id
+        if not resolved_task_id and run_id:
+            task = self.get_dev_task_for_run(run_id, workspace=workspace)
+            if task is None:
+                return []
+            resolved_task_id = task["task_id"]
+        elif resolved_task_id and workspace is not None:
+            if self.get_dev_task(resolved_task_id, workspace=workspace) is None:
+                return []
+        if not resolved_task_id:
+            return []
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM plan_versions WHERE task_id = ? ORDER BY plan_version ASC",
+                (resolved_task_id,),
+            ).fetchall()
+        return [self._serialize_plan_version(row) for row in rows]
 
     def record_artifact(
         self,

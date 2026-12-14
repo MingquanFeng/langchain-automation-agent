@@ -16,6 +16,8 @@ UI 不直接依赖 LangChain 或 LangGraph 的原始输出格式，而是消费�
 | run.end | Agent 循环结束；不单独代表用户目标达成 |
 | run.error | 任务异常 |
 | run.cancelled | 任务取消 |
+| run.paused | 任务在安全边界暂停，附带当前计划版本、范围版本与交付阻塞状态 |
+| plan.updated | 执行计划更新（模型写入或用户调整），附带独立的 `plan_version`、`scope_version`、只读权限预览、必验跳过记录及 `delivery_blocked` |
 | model.text | 模型文本增量 |
 | tool.start | 工具开始执行 |
 | tool.end | 工具执行结束 |

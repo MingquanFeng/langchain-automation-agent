@@ -20,7 +20,7 @@
 |---|---|---|
 | GET | `/health` | 服务健康状态与托管 sidecar 就绪校验 |
 | WS | `/ws` | 任务启动、取消、逐次审批及实时事件 |
-| GET | `/threads`、`/threads/messages` | 会话列表与检查点消息 |
+| GET | `/threads`、`/threads/messages` | 会话列表与检查点消息；消息响应包含当前工作区最新持久化计划快照 `plan`（旧会话为 `null`） |
 | DELETE | `/threads` | 删除会话及关联运行记录 |
 | GET | `/runs`、`/runs/{run_id}/checks`、`/runs/{run_id}/approvals` | 运行历史、开发检查与审批执行记录 |
 | GET | `/runs/{run_id}/calls`、`/runs/{run_id}/trace` | 逐次模型/工具调用；同一运行的汇总、调用与审批 JSON 导出 |

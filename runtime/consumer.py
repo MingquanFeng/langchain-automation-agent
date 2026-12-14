@@ -318,7 +318,11 @@ class StreamConsumer:
                     run_id=self.run_id,
                     reason="已在安全边界暂停；已完成的操作已保留，可补充信息、调整计划或继续执行。",
                     plan_version=plan["plan_version"] if plan["todos"] else None,
+                    scope_version=plan["scope_version"] if plan["todos"] else None,
                     todos=plan["todos"],
+                    delivery_blocked=plan["delivery_blocked"],
+                    delivery_block_reason=plan["delivery_block_reason"],
+                    skipped_required_steps=plan["skipped_required_steps"],
                 ))
                 return
             # 模型调用失败（API 401、重试耗尽）等异常逃出消费循环。
@@ -359,6 +363,9 @@ class StreamConsumer:
         if verification is not None:
             path_note = f"\n文件：{verification.path}" if verification.path else ""
             output += f"\n\n[系统核验] {verification.message}{path_note}"
+        plan = ctx.plan_state.snapshot()
+        if plan["delivery_blocked"] and plan["delivery_block_reason"]:
+            output += f"\n\n[交付受阻] {plan['delivery_block_reason']}"
         repair = ctx.repair_session
         self._emit_terminal(RunEnd(
             run_id=self.run_id,
@@ -368,6 +375,8 @@ class StreamConsumer:
             repair_status=repair.terminal_status or None if repair else None,
             repair_message=repair.terminal_message or None if repair else None,
             report_verification=verification,
+            delivery_blocked=plan["delivery_blocked"],
+            delivery_block_reason=plan["delivery_block_reason"],
         ))
 
     @staticmethod

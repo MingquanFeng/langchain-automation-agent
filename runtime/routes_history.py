@@ -120,14 +120,39 @@ def get_agent_run(run_id: str, scope: HistoryScope = "current") -> dict:
 
 @router.get("/runs/{run_id}/tasks")
 def list_run_task_items(run_id: str, scope: str = Query(default="workspace")) -> dict:
-    """获取指定运行持久化的子任务清单（task_items）。"""
+    """获取指定运行持久化的子任务清单与计划版本历史（兼容旧库无版本记录的会话）。"""
     from runtime import server as server_mod
 
     store = server_mod.app.state.runtime_store
     ws = _history_workspace(scope)
     if store.get_run(run_id, workspace=ws) is None:
         raise HTTPException(status_code=404, detail="此范围内没有该运行记录")
-    return {"run_id": run_id, "items": store.list_task_items(run_id, workspace=ws)}
+    items = store.list_task_items(run_id, workspace=ws)
+    dev_task = store.get_dev_task_for_run(run_id, workspace=ws)
+    versions = store.list_plan_versions(run_id=run_id, workspace=ws)
+    latest = versions[-1] if versions else None
+    return {
+        "run_id": run_id,
+        "task_id": dev_task["task_id"] if dev_task else None,
+        "plan_version": latest["plan_version"] if latest else (dev_task["plan_version"] if dev_task else 0),
+        "scope_version": latest["scope_version"] if latest else (dev_task["scope_version"] if dev_task else 0),
+        "delivery_blocked": bool(dev_task["delivery_blocked"]) if dev_task else False,
+        "delivery_block_reason": dev_task["delivery_block_reason"] if dev_task else "",
+        "skipped_required_steps": dev_task["skipped_required_steps"] if dev_task else [],
+        "items": items,
+        "plan_versions": [
+            {
+                "plan_version": v["plan_version"],
+                "scope_version": v["scope_version"],
+                "actor": v["actor"],
+                "action": v["action"],
+                "summary": v["summary"],
+                "delivery_blocked": v["delivery_blocked"],
+                "created_at": v["created_at"],
+            }
+            for v in versions
+        ],
+    }
 
 
 @router.get("/artifacts")
@@ -486,15 +511,21 @@ def get_run_takeover(run_id: str, scope: HistoryScope = "current") -> dict:
     checks = store.get_run_checks(run_id, workspace=workspace) or []
     calls = store.get_run_calls(run_id, workspace=workspace) or []
     baseline_warnings = store.get_run_baseline_warnings(run_id, workspace=workspace)
+    dev_task = store.get_dev_task_for_run(run_id, workspace=workspace)
+    latest_plan = store.get_latest_plan_version(run_id=run_id, workspace=workspace)
 
-    todos: list[dict] = []
+    todos: list[dict] = (
+        [dict(item) for item in latest_plan["todos"] if isinstance(item, dict)]
+        if latest_plan and isinstance(latest_plan.get("todos"), list)
+        else []
+    )
     checkpoint_auto_error: str | None = None
     checkpoint_takeover_error: str | None = None
     try:
         agent = server_mod.get_agent()
         snapshot = agent.get_state({"configurable": {"thread_id": run["thread_id"]}})
         values = getattr(snapshot, "values", None) or {}
-        if isinstance(values.get("todos"), list):
+        if not todos and isinstance(values.get("todos"), list):
             todos = [dict(item) for item in values["todos"] if isinstance(item, dict)]
         checkpoint_auto_error = _resume_checkpoint_error(agent, run["thread_id"], run["finished_at"])
         checkpoint_takeover_error = _resume_checkpoint_error(
@@ -529,6 +560,13 @@ def get_run_takeover(run_id: str, scope: HistoryScope = "current") -> dict:
 
     return {
         "run": run,
+        "task_id": dev_task["task_id"] if dev_task else None,
+        "plan_version": latest_plan["plan_version"] if latest_plan else (dev_task["plan_version"] if dev_task else 0),
+        "scope_version": latest_plan["scope_version"] if latest_plan else (dev_task["scope_version"] if dev_task else 0),
+        "delivery_blocked": bool(dev_task["delivery_blocked"]) if dev_task else False,
+        "delivery_block_reason": dev_task["delivery_block_reason"] if dev_task else "",
+        "skipped_required_steps": dev_task["skipped_required_steps"] if dev_task else [],
+        "permission_preview": latest_plan["permission_preview"] if latest_plan else None,
         "approvals": approvals,
         "checks": checks,
         "calls": calls,
@@ -873,9 +911,15 @@ def get_thread_messages(
     thread_id: str = Query(..., min_length=1, max_length=256),
     scope: HistoryScope = "current",
 ) -> dict:
-    """从 Checkpointer 读取会话对话；与运行历史列表分开返回。"""
+    """从 Checkpointer 读取会话对话，并恢复当前工作区的最新计划快照。"""
     _check_thread_scope(thread_id, scope)
-    return _serialize_checkpoint_messages(thread_id)
+    from runtime import server as server_mod
+
+    snapshot = _serialize_checkpoint_messages(thread_id)
+    snapshot["plan"] = server_mod.app.state.runtime_store.get_latest_plan_version(
+        thread_id=thread_id, workspace=_history_workspace(scope),
+    )
+    return snapshot
 
 
 @router.delete("/runs/{run_id}")

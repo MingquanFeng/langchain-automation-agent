@@ -640,3 +640,131 @@ def test_write_todos_rejects_completed_when_dependency_is_not_completed():
     ]
     assert len(error_msgs) == 1
     assert "前置步骤未完成" in str(error_msgs[0].content)
+
+
+def test_plan_state_blocks_delivery_on_skipped_required_step_until_reconfirmed():
+    """用户跳过必验步骤后保留记录并阻止交付，模型无法清除；仅用户明确修改需求并重新确认后解除。"""
+    from agent.context import PlanState
+
+    state = PlanState()
+    todos = [
+        {
+            "id": "s1",
+            "content": "实现失败筛选",
+            "status": "completed",
+            "candidate_files": ["app/history.py"],
+            "acceptance_items": [{
+                "id": "H01",
+                "precondition": "含成功与失败记录",
+                "action": "筛选失败记录",
+                "expected": "仅返回失败记录",
+                "required": True,
+            }],
+        },
+        {
+            "id": "s2",
+            "content": "验证筛选行为",
+            "status": "pending",
+            "depends_on": ["s1"],
+            "acceptance_ids": ["H01"],
+        },
+    ]
+    v1, err = state.apply_model_todos(todos)
+    assert err is None and v1 == 1
+    assert state.scope_version == 1
+
+    # 仅进度变化：plan_version 递增，scope_version 不变
+    todos_progress = [todos[0], {**todos[1], "status": "in_progress"}]
+    v2, err = state.apply_model_todos(todos_progress)
+    assert err is None and v2 == 2
+    assert state.scope_version == 1
+
+    # 用户跳过必验步骤 s2 -> 保留记录并阻止交付，scope_version 递增
+    payload, err = state.apply_user_adjustment(
+        base_version=2, action="skip_step", step_id="s2", reason="暂不验证"
+    )
+    assert err is None and payload is not None
+    assert payload["plan_version"] == 3
+    assert payload["scope_version"] == 2
+    assert payload["delivery_blocked"] is True
+    assert payload["skipped_required_steps"][0]["step_id"] == "s2"
+    assert payload["skipped_required_steps"][0]["acceptance_ids"] == ["H01"]
+
+    # 模型即使重新提交不包含 s2 的计划，也不能消除跳过记录或解除交付阻止
+    v4, err = state.apply_model_todos([todos[0]])
+    assert err is None and v4 == 4
+    snap = state.snapshot()
+    assert snap["delivery_blocked"] is True
+    assert len(snap["skipped_required_steps"]) == 1
+    assert "交付已阻止" in state.consume_prompt_guidance()
+
+    # 空说明不能重新确认
+    _, empty_err = state.apply_user_adjustment(
+        base_version=4, action="reconfirm_requirement", content=""
+    )
+    assert empty_err is not None and state.snapshot()["delivery_blocked"] is True
+
+    # 用户明确修改需求并重新确认后，解除交付阻止、递增 scope_version，并保留历史跳过审计记录
+    reconfirm, err = state.apply_user_adjustment(
+        base_version=4,
+        action="reconfirm_requirement",
+        content="需求改为仅交付后端实现，H01 由人工验收",
+    )
+    assert err is None and reconfirm is not None
+    assert reconfirm["delivery_blocked"] is False
+    assert reconfirm["scope_version"] > snap["scope_version"]
+    assert reconfirm["skipped_required_steps"][0]["reconfirmed_at_version"] == reconfirm["plan_version"]
+
+
+def test_plan_state_prevents_scope_expansion_beyond_authorized_scope():
+    """绑定原授权范围后，新计划不得新增写入路径、命令或验收目标，进度变化仍正常放行。"""
+    from agent.context import PlanState
+
+    state = PlanState()
+    base_todos = [{
+        "id": "s1",
+        "content": "修改历史筛选",
+        "status": "pending",
+        "candidate_files": ["app/history.py"],
+        "required_commands": [{"argv": ["pytest", "tests/test_history.py"], "cwd": "."}],
+        "launch_target": "http://127.0.0.1:8000",
+    }]
+    v1, err = state.apply_model_todos(base_todos)
+    assert err is None and v1 == 1
+    state.bind_authorized_scope()
+    assert state.authorized_scope_version == 1
+
+    # 1. 仅更新进度：允许，且 scope_version 不变
+    v2, err = state.apply_model_todos([{**base_todos[0], "status": "in_progress"}])
+    assert err is None and v2 == 2
+    assert state.scope_version == 1
+
+    # 2. 新增写入路径 -> 拒绝，版本号不推进
+    expanded_file = [{**base_todos[0], "candidate_files": ["app/history.py", "app/other.py"]}]
+    v_rej, err = state.apply_model_todos(expanded_file)
+    assert v_rej == 2 and err is not None and "新增写入路径" in err
+
+    # 3. 新增命令 -> 拒绝
+    expanded_cmd = [{
+        **base_todos[0],
+        "required_commands": [
+            {"argv": ["pytest", "tests/test_history.py"], "cwd": "."},
+            {"argv": ["npm", "run", "build"], "cwd": "web"},
+        ],
+    }]
+    v_rej, err = state.apply_model_todos(expanded_cmd)
+    assert v_rej == 2 and err is not None and "新增命令" in err
+
+    # 4. 新增验收目标 -> 拒绝
+    expanded_target = [
+        base_todos[0],
+        {"id": "s2", "content": "额外目标", "status": "pending", "launch_target": "http://127.0.0.1:9000"},
+    ]
+    v_rej, err = state.apply_model_todos(expanded_target)
+    assert v_rej == 2 and err is not None and "新增验收目标" in err
+
+    # 5. 缩小范围 -> 允许，但 scope_version 递增（旧范围授权不自动覆盖）
+    shrunk = [{**base_todos[0], "launch_target": ""}]
+    v3, err = state.apply_model_todos(shrunk)
+    assert err is None and v3 == 3
+    assert state.scope_version == 2

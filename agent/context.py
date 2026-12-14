@@ -146,6 +146,11 @@ class PlanState:
     revisions: list[dict[str, Any]] = field(default_factory=list)
     pending_user_override: bool = False
     terminated_by_user: bool = False
+    skipped_required_steps: list[dict[str, Any]] = field(default_factory=list)
+    delivery_blocked: bool = False
+    delivery_block_reason: str = ""
+    authorized_scope_version: int = 0
+    authorized_scope: dict[str, Any] | None = None
     unresolved_failures: dict[str, str] = field(default_factory=dict)
     successful_commands: set[tuple[tuple[str, ...], str]] = field(default_factory=set)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
@@ -159,6 +164,166 @@ class PlanState:
         scope = [{**{key: item.get(key, [] if key in empty_lists else "") for key in fields},
                   "skipped": item.get("status") == "skipped"} for item in todos]
         return hashlib.sha256(json.dumps(scope, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+    @staticmethod
+    def scope_summary(todos: list[dict[str, Any]]) -> dict[str, Any]:
+        """提取用于授权边界核对的最小规范化范围摘要。"""
+        paths = sorted({
+            path for item in todos
+            for path in item.get("candidate_files", [])
+            if isinstance(path, str) and path.strip()
+        })
+        commands = sorted({
+            (tuple(cmd["argv"]), cmd["cwd"])
+            for item in todos
+            for cmd in item.get("required_commands", [])
+            if isinstance(cmd, dict) and isinstance(cmd.get("argv"), list) and isinstance(cmd.get("cwd"), str)
+        })
+        targets = sorted({
+            item["launch_target"]
+            for item in todos
+            if isinstance(item.get("launch_target"), str) and item["launch_target"].strip()
+        })
+        return {
+            "write_paths": paths,
+            "required_commands": [{"argv": list(argv), "cwd": cwd} for argv, cwd in commands],
+            "acceptance_targets": targets,
+        }
+
+    @classmethod
+    def check_scope_expansion(
+        cls,
+        authorized_scope: dict[str, Any] | None,
+        todos: list[dict[str, Any]],
+    ) -> str | None:
+        """校验新计划是否超出了原授权范围；禁止通过更新计划静默扩大授权。"""
+        if not authorized_scope:
+            return None
+        current = cls.scope_summary(todos)
+        allowed_paths = set(authorized_scope.get("write_paths") or [])
+        added_paths = sorted(set(current["write_paths"]) - allowed_paths)
+        allowed_cmds = {
+            (tuple(cmd.get("argv") or ()), str(cmd.get("cwd") or ""))
+            for cmd in (authorized_scope.get("required_commands") or [])
+            if isinstance(cmd, dict)
+        }
+        added_cmds = sorted({
+            (tuple(cmd["argv"]), cmd["cwd"])
+            for cmd in current["required_commands"]
+        } - allowed_cmds)
+        allowed_targets = set(authorized_scope.get("acceptance_targets") or [])
+        added_targets = sorted(set(current["acceptance_targets"]) - allowed_targets)
+
+        details: list[str] = []
+        if added_paths:
+            details.append(f"新增写入路径：{', '.join(added_paths)}")
+        if added_cmds:
+            formatted = "；".join(f"{' '.join(argv)} ({cwd})" for argv, cwd in added_cmds)
+            details.append(f"新增命令：{formatted}")
+        if added_targets:
+            details.append(f"新增验收目标：{', '.join(added_targets)}")
+        if not details:
+            return None
+        return f"新计划不得扩大原授权范围（{'；'.join(details)}）；请保持在原授权范围内，或重新确认授权。"
+
+    @staticmethod
+    def _required_acceptance_ids_for_step(
+        step: dict[str, Any],
+        todos: list[dict[str, Any]],
+    ) -> list[str]:
+        """收集某个步骤包含或引用的全部必验验收项 ID。"""
+        all_required = {
+            str(criterion.get("id") or "").strip()
+            for item in todos
+            for criterion in (item.get("acceptance_items") or [])
+            if isinstance(criterion, dict) and criterion.get("required") is True
+            and str(criterion.get("id") or "").strip()
+        }
+        own_required = {
+            str(criterion.get("id") or "").strip()
+            for criterion in (step.get("acceptance_items") or [])
+            if isinstance(criterion, dict) and criterion.get("required") is True
+            and str(criterion.get("id") or "").strip()
+        }
+        linked_required = {
+            str(acc_id).strip()
+            for acc_id in (step.get("acceptance_ids") or [])
+            if str(acc_id).strip() in all_required
+        }
+        return sorted(own_required | linked_required)
+
+    def _refresh_delivery_block_reason(self) -> None:
+        active = [item for item in self.skipped_required_steps if not item.get("reconfirmed_at_version")]
+        if not active:
+            self.delivery_blocked = False
+            self.delivery_block_reason = ""
+            return
+        self.delivery_blocked = True
+        parts = []
+        for item in active:
+            step_id = item.get("step_id") or ""
+            acc_ids = item.get("acceptance_ids") or []
+            suffix = f"（必验项：{', '.join(acc_ids)}）" if acc_ids else ""
+            parts.append(f"{step_id}{suffix}")
+        self.delivery_block_reason = (
+            f"用户跳过了必验步骤：{'、'.join(parts)}；当前计划禁止交付，需用户明确修改需求并重新确认后才可解除。"
+        )
+
+    def _record_skipped_required(
+        self,
+        step: dict[str, Any],
+        all_todos: list[dict[str, Any]],
+        *,
+        reason: str,
+        plan_version: int,
+        scope_version: int,
+    ) -> bool:
+        """若被跳过步骤关联必验项，保留记录并阻止交付。"""
+        required_ids = self._required_acceptance_ids_for_step(step, all_todos)
+        if not required_ids:
+            return False
+        step_id = str(step.get("id") or "")
+        record = {
+            "step_id": step_id,
+            "content": str(step.get("content") or ""),
+            "acceptance_ids": required_ids,
+            "reason": reason or "用户跳过必验步骤",
+            "plan_version": plan_version,
+            "scope_version": scope_version,
+        }
+        replaced = False
+        for idx, existing in enumerate(self.skipped_required_steps):
+            if existing.get("step_id") == step_id and not existing.get("reconfirmed_at_version"):
+                self.skipped_required_steps[idx] = record
+                replaced = True
+                break
+        if not replaced:
+            self.skipped_required_steps.append(record)
+        self._refresh_delivery_block_reason()
+        return True
+
+    def bind_authorized_scope(
+        self,
+        scope: dict[str, Any] | None = None,
+        *,
+        scope_version: int | None = None,
+    ) -> dict[str, Any]:
+        """绑定当前任务的已授权范围，供后续计划更新校验不得扩权。"""
+        with self._lock:
+            bound = dict(scope) if scope is not None else self.scope_summary(self.todos)
+            self.authorized_scope = {
+                "write_paths": list(bound.get("write_paths") or []),
+                "required_commands": [
+                    {"argv": list(cmd["argv"]), "cwd": str(cmd["cwd"])}
+                    for cmd in (bound.get("required_commands") or [])
+                    if isinstance(cmd, dict) and isinstance(cmd.get("argv"), list)
+                ],
+                "acceptance_targets": list(bound.get("acceptance_targets") or []),
+            }
+            self.authorized_scope_version = (
+                max(scope_version, 0) if scope_version is not None else self.scope_version
+            )
+            return dict(self.authorized_scope)
 
     def _update_scope_version(self, todos: list[dict[str, Any]]) -> None:
         fingerprint = self._scope_fingerprint(todos)
@@ -189,9 +354,13 @@ class PlanState:
                 extra.append("执行命令前须审批完整参数、执行目录及脚本内容")
             if targets:
                 extra.append("启动验收实例前须审批目标与启动方式")
+            if self.delivery_blocked:
+                extra.append("已跳过必验步骤：交付已阻止，须用户明确修改需求并重新确认")
             extra.append("超出预览范围的文件、命令或外部操作须另行审批")
             return {
+                "plan_version": self.version,
                 "scope_version": self.scope_version,
+                "authorized_scope_version": self.authorized_scope_version,
                 "write_paths": paths,
                 "test_scripts": [cmd for cmd in scripts if any("test" in arg or "pytest" in arg for arg in cmd["argv"])],
                 "build_scripts": [cmd for cmd in scripts if any("build" in arg for arg in cmd["argv"])],
@@ -203,6 +372,9 @@ class PlanState:
                            "max_run_duration_seconds": max_run_duration_seconds},
                 "additional_approvals": extra,
                 "approved": False,
+                "delivery_blocked": self.delivery_blocked,
+                "delivery_block_reason": self.delivery_block_reason,
+                "skipped_required_steps": [dict(item) for item in self.skipped_required_steps],
             }
 
     def record_tool_receipt(self, tool_name: str, *, ok: bool, message: str = "",
@@ -263,11 +435,15 @@ class PlanState:
                     acknowledged_failure = True
             if acknowledged_failure:
                 self.unresolved_failures.clear()
+            expansion_error = self.check_scope_expansion(self.authorized_scope, todos)
+            if expansion_error:
+                return self.version, expansion_error
             self._update_scope_version(todos)
             self.version += 1
             self.todos = [dict(item) for item in todos]
             self.revisions.append({
                 "version": self.version,
+                "scope_version": self.scope_version,
                 "actor": "model",
                 "action": "write_todos",
                 "adopted_version": self.version,
@@ -279,12 +455,12 @@ class PlanState:
         self,
         *,
         base_version: int,
-        action: Literal["skip_step", "edit_step", "terminate_remaining"],
+        action: Literal["skip_step", "edit_step", "terminate_remaining", "reconfirm_requirement"],
         step_id: str | None = None,
         content: str | None = None,
         reason: str | None = None,
     ) -> tuple[dict[str, Any] | None, str | None]:
-        """在版本一致前提下应用用户的跳过、调整或终止操作。"""
+        """在版本一致前提下应用用户的跳过、调整、终止或需求变更重新确认操作。"""
         with self._lock:
             if base_version != self.version:
                 return None, f"计划版本已变更为 v{self.version}，请刷新后再操作。"
@@ -293,15 +469,19 @@ class PlanState:
 
             updated = [dict(item) for item in self.todos]
             summary = ""
+            skipped_targets: list[tuple[dict[str, Any], str]] = []
+            reconfirmed_note = ""
             if action == "skip_step":
                 target = next((item for item in updated if item.get("id") == step_id), None)
                 if target is None:
                     return None, f"未找到步骤 {step_id}。"
                 if target.get("status") not in {"pending", "in_progress"}:
                     return None, "仅待执行或进行中的步骤可跳过；已完成结果保留。"
+                skip_reason = reason or "用户跳过此步骤"
                 target["status"] = "skipped"
-                target["reason"] = reason or "用户跳过此步骤"
+                target["reason"] = skip_reason
                 target["adjusted_by"] = "user"
+                skipped_targets.append((target, skip_reason))
                 summary = f"用户跳过步骤 {step_id}"
             elif action == "edit_step":
                 target = next((item for item in updated if item.get("id") == step_id), None)
@@ -316,27 +496,58 @@ class PlanState:
                 summary = f"用户调整步骤 {step_id}"
             elif action == "terminate_remaining":
                 changed = 0
+                term_reason = reason or "用户终止后续步骤"
                 for item in updated:
                     if item.get("status") == "pending":
                         item["status"] = "skipped"
-                        item["reason"] = reason or "用户终止后续步骤"
+                        item["reason"] = term_reason
                         item["adjusted_by"] = "user"
+                        skipped_targets.append((item, term_reason))
                         changed += 1
                 self.terminated_by_user = True
                 summary = f"用户终止剩余 {changed} 个待执行步骤"
+            elif action == "reconfirm_requirement":
+                reconfirmed_note = (content or reason or "").strip()
+                if not reconfirmed_note:
+                    return None, "重新确认交付前必须明确填写修改后的需求说明。"
+                summary = f"用户修改需求并重新确认：{reconfirmed_note}"
             else:
                 return None, "不支持的计划调整动作。"
 
-            self._update_scope_version(updated)
+            if action == "reconfirm_requirement":
+                # 需求已变更：强制递增范围版本，使旧授权立即失效，并保留历史跳过审计记录。
+                self.scope_version += 1
+                self._scope_signature = self._scope_fingerprint(updated)
+            else:
+                self._update_scope_version(updated)
+
             self.version += 1
+            if skipped_targets:
+                for target, skip_reason in skipped_targets:
+                    if self._record_skipped_required(
+                        target,
+                        updated,
+                        reason=skip_reason,
+                        plan_version=self.version,
+                        scope_version=self.scope_version,
+                    ):
+                        summary += "（已记录必验步骤跳过并阻止交付）"
+            elif action == "reconfirm_requirement":
+                for item in self.skipped_required_steps:
+                    if not item.get("reconfirmed_at_version"):
+                        item["reconfirmed_at_version"] = self.version
+                        item["reconfirm_note"] = reconfirmed_note
+                self._refresh_delivery_block_reason()
+
             self.todos = updated
             self.pending_user_override = True
             self.revisions.append({
                 "version": self.version,
+                "scope_version": self.scope_version,
                 "actor": "user",
                 "action": action,
                 "step_id": step_id,
-                "reason": reason or "",
+                "reason": reconfirmed_note if action == "reconfirm_requirement" else (reason or ""),
                 "adopted_version": None,
             })
             return {
@@ -346,30 +557,73 @@ class PlanState:
                 "actor": "user",
                 "action": action,
                 "summary": summary,
+                "delivery_blocked": self.delivery_blocked,
+                "delivery_block_reason": self.delivery_block_reason,
+                "skipped_required_steps": [dict(item) for item in self.skipped_required_steps],
             }, None
 
     def snapshot(self) -> dict[str, Any]:
-        """返回当前计划版本与步骤副本，供暂停/接管事件使用。"""
+        """返回当前计划版本与步骤副本，供暂停/接管事件与持久化使用。"""
         with self._lock:
             return {
                 "plan_version": self.version,
                 "scope_version": self.scope_version,
+                "authorized_scope_version": self.authorized_scope_version,
+                "authorized_scope": dict(self.authorized_scope) if self.authorized_scope else None,
                 "todos": [dict(item) for item in self.todos],
                 "terminated_by_user": self.terminated_by_user,
+                "delivery_blocked": self.delivery_blocked,
+                "delivery_block_reason": self.delivery_block_reason,
+                "skipped_required_steps": [dict(item) for item in self.skipped_required_steps],
             }
 
-    def restore(self, todos: list[dict[str, Any]], *, version: int = 0) -> None:
-        """从检查点或接管调整恢复计划状态。"""
+    def restore(
+        self,
+        todos: list[dict[str, Any]],
+        *,
+        version: int = 0,
+        scope_version: int | None = None,
+        skipped_required_steps: list[dict[str, Any]] | None = None,
+        delivery_blocked: bool = False,
+        delivery_block_reason: str = "",
+        authorized_scope: dict[str, Any] | None = None,
+        authorized_scope_version: int = 0,
+    ) -> None:
+        """从持久化计划版本、检查点或接管调整恢复计划状态。"""
         with self._lock:
             self.version = max(version, 0)
             self.todos = [dict(item) for item in todos]
             self._scope_signature = self._scope_fingerprint(self.todos)
-            self.scope_version = max(1, version) if self.todos else 0
+            if scope_version is not None:
+                self.scope_version = max(scope_version, 0)
+            else:
+                # 仅在旧调用未显式传 scope_version 时兜底为 1，不把 plan_version 混作 scope_version。
+                self.scope_version = 1 if self.todos else 0
             self.pending_user_override = any(
                 item.get("adjusted_by") == "user" for item in self.todos
             )
             self.terminated_by_user = False
             self.unresolved_failures.clear()
+            self.authorized_scope = dict(authorized_scope) if authorized_scope else None
+            self.authorized_scope_version = max(authorized_scope_version, 0)
+            self.skipped_required_steps = [
+                dict(item) for item in (skipped_required_steps or []) if isinstance(item, dict)
+            ]
+            if not self.skipped_required_steps:
+                for item in self.todos:
+                    if item.get("status") == "skipped" and item.get("adjusted_by") == "user":
+                        self._record_skipped_required(
+                            item,
+                            self.todos,
+                            reason=str(item.get("reason") or "用户跳过必验步骤"),
+                            plan_version=self.version,
+                            scope_version=self.scope_version,
+                        )
+            if self.skipped_required_steps:
+                self._refresh_delivery_block_reason()
+            else:
+                self.delivery_blocked = bool(delivery_blocked)
+                self.delivery_block_reason = delivery_block_reason if self.delivery_blocked else ""
 
     def consume_prompt_guidance(self) -> str:
         """在下一次模型调用边界生成最新计划约束，并标记用户修改已被采用。"""
@@ -382,13 +636,15 @@ class PlanState:
                     if rev.get("actor") == "user" and rev.get("adopted_version") is None:
                         rev["adopted_version"] = self.version
                 self.pending_user_override = False
-            lines = [f"\n\n[当前执行计划 v{self.version}]"]
+            lines = [f"\n\n[当前执行计划 v{self.version}]", f"（授权范围版本 v{self.scope_version}）"]
             for item in self.todos:
                 step_id = item.get("id", "")
                 status = item.get("status", "pending")
                 text = item.get("content", "")
                 extra = f"（原因：{item['reason']}）" if item.get("reason") else ""
                 lines.append(f"- [{status}] {step_id}: {text}{extra}")
+            if self.delivery_blocked and self.delivery_block_reason:
+                lines.append(f"交付已阻止：{self.delivery_block_reason}不得宣称任务可交付。")
             if self.terminated_by_user:
                 lines.append("用户已终止后续步骤：不得再调用写操作、命令或外部通知，请立即汇总已完成内容。")
             elif had_override:
@@ -577,6 +833,8 @@ class AgentContext:
     # 本次执行的短生命周期标识。命令工具用它把审计记录关联到运行历史；
     # 不属于会话状态，不能写入 Checkpointer。
     run_id: str = field(default="", repr=False, compare=False)
+    thread_id: str = field(default="", repr=False, compare=False)
+    dev_task_id: str = field(default="", repr=False, compare=False)
     metrics: RunMetrics = field(default_factory=RunMetrics, repr=False, compare=False)
     # 托管入口用此回调即时保存最小调用轨迹；不进入 Checkpointer 或模型上下文。
     on_call_record: Callable[[dict[str, Any]], None] | None = field(
@@ -648,6 +906,40 @@ class AgentContext:
             max_run_duration_seconds=(self.max_run_duration_seconds if self.max_run_duration_seconds is not None
                                       else RUNTIME.max_run_duration_seconds),
         )
+
+    def persist_plan_version(self, *, actor: str, action: str, summary: str = "") -> str | None:
+        """将当前计划版本与任务状态持久化到 runtime_store（若已注入）。"""
+        store = self.runtime_store
+        if store is None or not self.run_id or not hasattr(store, "record_plan_version"):
+            return None
+        snap = self.plan_state.snapshot()
+        if snap["plan_version"] <= 0:
+            return None
+        preview = self.plan_permission_preview()
+        task_id = store.record_plan_version(
+            task_id=self.dev_task_id or None,
+            run_id=self.run_id,
+            thread_id=self.thread_id,
+            workspace=str(self.workspace) if self.workspace else "",
+            title=self.task_name or "开发任务",
+            plan_version=snap["plan_version"],
+            scope_version=snap["scope_version"],
+            actor=actor,
+            action=action,
+            summary=summary,
+            todos=snap["todos"],
+            permission_preview=preview,
+            skipped_required_steps=snap["skipped_required_steps"],
+            delivery_blocked=snap["delivery_blocked"],
+            delivery_block_reason=snap["delivery_block_reason"],
+            authorized_scope_version=snap["authorized_scope_version"],
+            authorized_scope=snap["authorized_scope"],
+        )
+        if task_id:
+            self.dev_task_id = task_id
+        if hasattr(store, "replace_task_items") and snap["todos"]:
+            store.replace_task_items(self.run_id, snap["todos"])
+        return task_id
 
     def sync_observation_workspace(self, workspace: Path | str | None) -> bool:
         """校验当前工作区是否切换；跨工作区时清空旧文件摘要与约束，禁止复用旧内容。"""

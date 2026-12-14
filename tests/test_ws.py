@@ -1267,3 +1267,118 @@ def test_ws_event_sequence_persistence_replay_and_capabilities(client, monkeypat
     missed = client.get("/jobs/missed")
     assert missed.status_code == 200
     assert isinstance(missed.json(), list)
+
+
+def test_ws_skip_required_step_blocks_delivery_and_persists_plan_versions(client, monkeypatch):
+    """WS 跳过必验步骤应持久化计划版本与阻塞状态，拒绝过期调整，并在需求重新确认前阻止交付。"""
+    from agent.graph import build_agent
+    from agent.tools.files import SANDBOX
+    from fakes import FakeModel
+    from langchain_core.messages import AIMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.store.memory import InMemoryStore
+
+    relative = f"plan-p24-{uuid.uuid4().hex[:8]}.txt"
+    target = SANDBOX / relative
+    target.unlink(missing_ok=True)
+    responses = iter([
+        AIMessage(content="", tool_calls=[{
+            "name": "write_todos",
+            "args": {"todos": [
+                {
+                    "id": "s1",
+                    "content": "写入草稿",
+                    "status": "in_progress",
+                    "candidate_files": [relative],
+                    "acceptance_items": [{
+                        "id": "H01",
+                        "precondition": "含失败记录",
+                        "action": "筛选失败记录",
+                        "expected": "仅展示失败记录",
+                        "required": True,
+                    }],
+                },
+                {
+                    "id": "s2",
+                    "content": "执行必验校验",
+                    "status": "pending",
+                    "depends_on": ["s1"],
+                    "acceptance_ids": ["H01"],
+                },
+            ]},
+            "id": "todo-p24-1",
+            "type": "tool_call",
+        }]),
+        AIMessage(content="", tool_calls=[{
+            "name": "write_file",
+            "args": {"path": relative, "content": "ok"},
+            "id": "write-p24-1",
+            "type": "tool_call",
+        }]),
+        AIMessage(content="本轮对话结束"),
+    ])
+    fake_agent = build_agent(model=FakeModel(messages=responses), checkpointer=InMemorySaver(), store=InMemoryStore())
+    monkeypatch.setattr(server_mod, "get_agent", lambda: fake_agent)
+
+    try:
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({"type": "run.start", "instruction": "执行含必验步骤的计划"})
+            before_approval = _drain_until(ws, {"approval.request", "run.end", "run.error"})
+            assert before_approval[-1]["type"] == "approval.request"
+            approval = before_approval[-1]
+            run_id = approval["run_id"]
+
+            # 跳过必验步骤 s2
+            ws.send_json({
+                "type": "plan.adjust",
+                "run_id": run_id,
+                "base_version": 1,
+                "action": "skip_step",
+                "step_id": "s2",
+                "reason": "先跳过验收",
+            })
+            after_skip = _drain_until(ws, {"plan.updated", "run.error"})
+            assert after_skip[-1]["type"] == "plan.updated"
+            plan_v2 = after_skip[-1]
+            assert plan_v2["plan_version"] == 2
+            assert plan_v2["scope_version"] == 2
+            assert plan_v2["delivery_blocked"] is True
+            assert plan_v2["permission_preview"]["delivery_blocked"] is True
+            assert plan_v2["skipped_required_steps"][0]["step_id"] == "s2"
+
+            # 过期 base_version 调整被拒绝
+            ws.send_json({
+                "type": "plan.adjust",
+                "run_id": run_id,
+                "base_version": 1,
+                "action": "edit_step",
+                "step_id": "s2",
+                "content": "过期编辑",
+            })
+            stale_resp = _drain_until(ws, {"run.error"})
+            assert stale_resp[-1]["type"] == "run.error"
+            assert "v2" in stale_resp[-1]["message"]
+
+            # 拒绝旧审批并结束本轮，RunEnd 仍标示 delivery_blocked=True 且未写入文件
+            ws.send_json({
+                "type": "approval.respond",
+                "run_id": run_id,
+                "call_id": approval["call_id"],
+                "approved": False,
+            })
+            tail = _drain_until(ws, {"run.end", "run.error"})
+            assert tail[-1]["type"] == "run.end"
+            assert tail[-1]["delivery_blocked"] is True
+            assert not target.exists()
+
+        tasks_resp = client.get(f"/runs/{run_id}/tasks", params={"scope": "all"})
+        assert tasks_resp.status_code == 200
+        body = tasks_resp.json()
+        assert body["task_id"] is not None
+        assert body["plan_version"] == 2
+        assert body["scope_version"] == 2
+        assert body["delivery_blocked"] is True
+        assert body["skipped_required_steps"][0]["step_id"] == "s2"
+        assert [(v["plan_version"], v["scope_version"]) for v in body["plan_versions"]] == [(1, 1), (2, 2)]
+    finally:
+        target.unlink(missing_ok=True)

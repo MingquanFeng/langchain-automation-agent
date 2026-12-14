@@ -15,7 +15,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 
 from agent.config import MODEL, RUNTIME
-from agent.context import AgentContext, RepairSession
+from agent.context import AgentContext, PlanState, RepairSession
 from agent.tools.risk import TOOL_RISK_LEVELS
 from agent.workspace import workspace_scope
 
@@ -70,6 +70,8 @@ class ResumeCommand(WSCommand):
     takeover: bool = False
     plan_todos: list[dict] | None = None
     plan_version: int | None = None
+    scope_version: int | None = None
+    reconfirm_requirement: bool = False
 
 
 class ApprovalCommand(WSCommand):
@@ -85,7 +87,7 @@ class PlanAdjustCommand(WSCommand):
     type: Literal["plan.adjust"]
     run_id: Annotated[str, StringConstraints(min_length=1, max_length=256)]
     base_version: int
-    action: Literal["skip_step", "edit_step", "terminate_remaining"]
+    action: Literal["skip_step", "edit_step", "terminate_remaining", "reconfirm_requirement"]
     step_id: Annotated[str, StringConstraints(min_length=1, max_length=128)] | None = None
     content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)] | None = None
     reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)] | None = None
@@ -266,8 +268,15 @@ async def _launch_ws_run(
     repair_session: RepairSession | None = None,
     resume_source_run_id: str | None = None,
     resume: bool = False,
+    dev_task_id: str | None = None,
     plan_todos: list[dict] | None = None,
     plan_version: int | None = None,
+    scope_version: int | None = None,
+    skipped_required_steps: list[dict] | None = None,
+    delivery_blocked: bool = False,
+    delivery_block_reason: str = "",
+    authorized_scope: dict[str, Any] | None = None,
+    authorized_scope_version: int = 0,
 ) -> None:
     """统一组装 WebSocket run 的上下文、审计回调并启动执行。"""
     ctx = AgentContext(
@@ -281,9 +290,20 @@ async def _launch_ws_run(
         verify_after_edit=True,
         on_call_record=store.record_run_call,
         runtime_store=store,
+        thread_id=thread_id or "",
+        dev_task_id=dev_task_id or "",
     )
     if plan_todos:
-        ctx.plan_state.restore(plan_todos, version=plan_version or 0)
+        ctx.plan_state.restore(
+            plan_todos,
+            version=plan_version or 0,
+            scope_version=scope_version,
+            skipped_required_steps=skipped_required_steps,
+            delivery_blocked=delivery_blocked,
+            delivery_block_reason=delivery_block_reason,
+            authorized_scope=authorized_scope,
+            authorized_scope_version=authorized_scope_version,
+        )
     try:
         handle = manager.start(
             owner=conn_id,
@@ -308,6 +328,7 @@ async def _launch_ws_run(
                 repair_source_run_id=repair_session.source_run_id if repair_session else None,
                 repair_source_call_id=repair_session.source_call_id if repair_session else None,
                 resume_source_run_id=resume_source_run_id,
+                dev_task_id=dev_task_id,
             ),
             on_terminal=lambda event: _record_terminal_event(store, event, ctx),
             on_approval=lambda run_id, call_id, name, outcome, decided_at: (
@@ -521,7 +542,53 @@ async def _handle_run_resume(
         if store.has_repair_session(command.source_run_id) or has_report_verification_request(source["instruction"]):
             await queue.put(RunError(run_id="", message="该任务含修复或成果核验状态，不能从旧检查点自动续跑；请核对结果后人工接管或重新发起。"))
             return
+    dev_task = store.get_dev_task_for_run(command.source_run_id, workspace=workspace)
+    latest_plan = store.get_latest_plan_version(run_id=command.source_run_id, workspace=workspace)
+    dev_task_id = dev_task["task_id"] if dev_task else None
+    authorized_scope = dev_task["authorized_scope"] if dev_task else None
+    authorized_scope_version = dev_task["authorized_scope_version"] if dev_task else 0
+    saved_skipped = list(dev_task["skipped_required_steps"]) if dev_task else []
+    saved_blocked = bool(dev_task["delivery_blocked"]) if dev_task else False
+    saved_block_reason = dev_task["delivery_block_reason"] if dev_task else ""
+
+    if command.reconfirm_requirement and (not takeover or not command.instruction):
+        await queue.put(RunError(
+            run_id="",
+            message="重新确认交付前必须通过人工接管明确修改需求并提供说明。",
+        ))
+        return
+
     plan_todos = command.plan_todos
+    if plan_todos and authorized_scope:
+        expansion_error = PlanState.check_scope_expansion(authorized_scope, plan_todos)
+        if expansion_error:
+            await queue.put(RunError(run_id="", message=expansion_error))
+            return
+
+    resolved_plan_version = (
+        command.plan_version
+        if command.plan_version is not None
+        else (latest_plan["plan_version"] if latest_plan else (dev_task["plan_version"] if dev_task else None))
+    )
+    resolved_scope_version = (
+        command.scope_version
+        if command.scope_version is not None
+        else (latest_plan["scope_version"] if latest_plan else (dev_task["scope_version"] if dev_task else None))
+    )
+    if command.reconfirm_requirement:
+        resolved_scope_version = (resolved_scope_version or 0) + 1
+        next_plan_version = (resolved_plan_version or 0) + 1
+        for item in saved_skipped:
+            if not item.get("reconfirmed_at_version"):
+                item["reconfirmed_at_version"] = next_plan_version
+                item["reconfirm_note"] = command.instruction or ""
+        saved_blocked = False
+        saved_block_reason = ""
+        resolved_plan_version = next_plan_version
+
+    if not plan_todos and latest_plan and latest_plan.get("todos"):
+        plan_todos = [dict(item) for item in latest_plan["todos"] if isinstance(item, dict)]
+
     try:
         agent = await asyncio.to_thread(server_mod.get_agent)
         error = await asyncio.to_thread(
@@ -561,8 +628,15 @@ async def _handle_run_resume(
         allow_write=False,
         resume_source_run_id=command.source_run_id,
         resume=not takeover,
+        dev_task_id=dev_task_id,
         plan_todos=plan_todos,
-        plan_version=command.plan_version,
+        plan_version=resolved_plan_version,
+        scope_version=resolved_scope_version,
+        skipped_required_steps=saved_skipped,
+        delivery_blocked=saved_blocked,
+        delivery_block_reason=saved_block_reason,
+        authorized_scope=authorized_scope,
+        authorized_scope_version=authorized_scope_version,
     )
 
 
@@ -623,9 +697,20 @@ def _record_terminal_event(store, event: BaseEvent, ctx: AgentContext | None = N
             context_debug=ctx.context_debug if ctx is not None and ctx.context_debug else None,
         )
         if ctx is not None:
-            todos = ctx.plan_state.snapshot().get("todos") or []
+            plan_snap = ctx.plan_state.snapshot()
+            todos = plan_snap.get("todos") or []
             if todos:
                 store.replace_task_items(event.run_id, todos)
+                if plan_snap.get("plan_version", 0) > 0 and not ctx.dev_task_id:
+                    ctx.persist_plan_version(actor="model", action="run_terminal", summary="运行结束同步计划")
+            if ctx.dev_task_id:
+                task_status = "blocked" if plan_snap.get("delivery_blocked") else status
+                store.update_dev_task_status(
+                    ctx.dev_task_id,
+                    status=task_status,
+                    delivery_blocked=bool(plan_snap.get("delivery_blocked")),
+                    delivery_block_reason=str(plan_snap.get("delivery_block_reason") or ""),
+                )
         if verification is not None and verification.status == "passed" and verification.path and ctx is not None:
             ws_root = Path(ctx.workspace).resolve() if ctx.workspace else None
             art_path = Path(verification.path).resolve()

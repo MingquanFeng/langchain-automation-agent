@@ -188,15 +188,21 @@ class ObservableTodoListMiddleware(TodoListMiddleware):
             return ToolMessage(content=conflict, tool_call_id=call_id, status="error")
 
         result = handler(request)
+        snap = ctx.plan_state.snapshot()
+        summary = f"Agent 更新计划至 v{version}"
+        ctx.persist_plan_version(actor="model", action="write_todos", summary=summary)
         self._emit_writer({
             "type": "plan.updated",
             "plan_version": version,
-            "scope_version": ctx.plan_state.snapshot()["scope_version"],
+            "scope_version": snap["scope_version"],
             "permission_preview": ctx.plan_permission_preview(),
-            "todos": [dict(item) for item in ctx.plan_state.todos],
+            "todos": snap["todos"],
             "actor": "model",
             "action": "write_todos",
-            "summary": f"Agent 更新计划至 v{version}",
+            "summary": summary,
+            "delivery_blocked": snap["delivery_blocked"],
+            "delivery_block_reason": snap["delivery_block_reason"],
+            "skipped_required_steps": snap["skipped_required_steps"],
         })
         return result
 

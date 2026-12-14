@@ -250,6 +250,8 @@ class RunEnd(BaseEvent):
     repair_status: str | None = None
     repair_message: str | None = None
     report_verification: ReportVerification | None = None
+    delivery_blocked: bool = False
+    delivery_block_reason: str = ""
 
 
 class RunCancelled(BaseEvent):
@@ -272,7 +274,11 @@ class RunPaused(BaseEvent):
     type: Literal["run.paused"] = "run.paused"
     reason: str = ""
     plan_version: int | None = None
+    scope_version: int | None = None
     todos: list[dict[str, Any]] = Field(default_factory=list)
+    delivery_blocked: bool = False
+    delivery_block_reason: str = ""
+    skipped_required_steps: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class PlanUpdated(BaseEvent):
@@ -286,6 +292,9 @@ class PlanUpdated(BaseEvent):
     actor: Literal["model", "user"] = "model"
     action: str = ""
     summary: str = ""
+    delivery_blocked: bool = False
+    delivery_block_reason: str = ""
+    skipped_required_steps: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class RunError(BaseEvent):

@@ -472,8 +472,10 @@ function renderPlanPermissionPreview(preview) {
   const values = (items) => Array.isArray(items) && items.length ? items.join("、") : "未列明";
   const budget = preview.budget || {};
   const limit = (value, unit = "") => Number(value) > 0 ? `${value}${unit}` : "未设置";
-  planPermissionSummary.textContent = `权限预览 · 范围 v${preview.scope_version} · 待授权`;
-  planPermissionContent.textContent = [
+  planPermissionSummary.textContent = preview.delivery_blocked
+    ? `权限预览 · 范围 v${preview.scope_version} · 禁止交付`
+    : `权限预览 · 范围 v${preview.scope_version} · 待授权`;
+  const lines = [
     `拟写入路径：${values(preview.write_paths)}`,
     `测试脚本：${commands(preview.test_scripts)}`,
     `构建脚本：${commands(preview.build_scripts)}`,
@@ -482,7 +484,11 @@ function renderPlanPermissionPreview(preview) {
     `验收项：${values(preview.acceptance_ids)}`,
     `预算：模型调用 ${limit(budget.max_model_calls)}；Token ${limit(budget.max_run_tokens)}；费用 ${limit(budget.max_run_cost_usd, " USD")}；时长 ${limit(budget.max_run_duration_seconds, " 秒")}`,
     `额外审批：${values(preview.additional_approvals)}`,
-  ].join("\n");
+  ];
+  if (preview.delivery_blocked) {
+    lines.push(`交付状态：已阻止（${preview.delivery_block_reason || "用户跳过了必验步骤，须明确修改需求并重新确认"}）`);
+  }
+  planPermissionContent.textContent = lines.join("\n");
   planPermissionPreview.hidden = false;
 }
 
@@ -1395,6 +1401,11 @@ async function recoverThread(run, scope = "current") {
     if (run.status === "interrupted") addNotice("这次运行在服务重启时中断；当前展示的是已保存内容。已执行操作不会回滚。", true);
     if (run.status === "cancelled") addNotice("这次运行已取消；已执行操作不会回滚，请先核对成果再继续。", true);
     if (run.status === "running") addNotice("历史记录仍标记为执行中；打开会话不会重新启动任务。", true);
+    // 历史消息和计划快照属于同一会话；恢复时只显示最新持久化版本，避免重复追加步骤。
+    if (snapshot.plan && Array.isArray(snapshot.plan.todos)) {
+      renderExecutionTodos(snapshot.plan.todos, snapshot.plan.plan_version);
+      renderPlanPermissionPreview(snapshot.plan.permission_preview);
+    }
     const reportPath = extractVerifiedReportPath(run?.output);
     if (reportPath) {
       const notice = addNotice(`已记录报告成果：${reportPath}`);

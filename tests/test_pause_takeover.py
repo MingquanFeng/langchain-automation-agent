@@ -332,3 +332,133 @@ def test_seal_paused_tool_calls_closes_partial_multi_tool_calls_on_takeover():
     msgs = agent.get_state(config).values["messages"]
     assert _unanswered_tool_calls(msgs) == []
     assert any(isinstance(m, ToolMessage) and m.tool_call_id == "c2" and m.status == "error" for m in msgs)
+
+
+def test_takeover_resume_preserves_plan_versions_delivery_block_and_rejects_scope_expansion(
+    isolated_store, monkeypatch, tmp_path
+):
+    """暂停后接管续跑应恢复独立的 plan_version/scope_version 与必验阻止状态，拒绝扩大原授权，并支持显式重新确认。"""
+    from langchain_core.messages import HumanMessage
+
+    thread_id = "thread-p24-takeover"
+    source_run_id = "run-p24-paused"
+    agent = build_agent(
+        model=FakeModel(messages=iter([
+            AIMessage(content="已按确认后的需求完成收尾。"),
+        ])),
+        checkpointer=InMemorySaver(),
+    )
+    agent.update_state(
+        {"configurable": {"thread_id": thread_id}},
+        {"messages": [HumanMessage(content="实现历史筛选"), AIMessage(content="已完成 s1")]},
+    )
+    isolated_store.start_run(
+        run_id=source_run_id,
+        thread_id=thread_id,
+        task_name="复杂开发任务",
+        trigger="api",
+        instruction="实现历史筛选",
+    )
+    isolated_store.finish_run(source_run_id, status="paused", output="")
+    todos = [
+        {
+            "id": "s1",
+            "content": "实现筛选接口",
+            "status": "completed",
+            "candidate_files": ["app/history.py"],
+            "acceptance_items": [{
+                "id": "H01",
+                "precondition": "含失败记录",
+                "action": "筛选失败",
+                "expected": "仅返回失败记录",
+                "required": True,
+            }],
+        },
+        {
+            "id": "s2",
+            "content": "验收筛选",
+            "status": "skipped",
+            "adjusted_by": "user",
+            "reason": "暂跳过",
+            "acceptance_ids": ["H01"],
+        },
+    ]
+    task_id = isolated_store.record_plan_version(
+        run_id=source_run_id,
+        thread_id=thread_id,
+        title="复杂开发任务",
+        plan_version=4,
+        scope_version=1,
+        actor="user",
+        action="skip_step",
+        summary="跳过必验步骤",
+        todos=todos,
+        skipped_required_steps=[{
+            "step_id": "s2",
+            "content": "验收筛选",
+            "acceptance_ids": ["H01"],
+            "reason": "暂跳过",
+            "plan_version": 4,
+            "scope_version": 1,
+        }],
+        delivery_blocked=True,
+        delivery_block_reason="用户跳过了必验步骤：s2（必验项：H01）",
+        authorized_scope_version=1,
+        authorized_scope={"write_paths": ["app/history.py"], "required_commands": [], "acceptance_targets": []},
+    )
+    monkeypatch.setattr(server_mod, "get_agent", lambda: agent)
+
+    with TestClient(server_mod.app) as client:
+        takeover = client.get(f"/runs/{source_run_id}/takeover").json()
+        assert takeover["task_id"] == task_id
+        assert takeover["plan_version"] == 4
+        assert takeover["scope_version"] == 1
+        assert takeover["delivery_blocked"] is True
+        assert takeover["can_takeover_resume"] is True
+
+        # 1. 传入扩大原授权范围的新计划 -> 被拒绝
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({
+                "type": "run.resume",
+                "source_run_id": source_run_id,
+                "thread_id": thread_id,
+                "takeover": True,
+                "instruction": "顺便改一下别的文件",
+                "plan_todos": [{**todos[0], "candidate_files": ["app/history.py", "app/extra.py"]}],
+            })
+            err_event = ws.receive_json()
+            assert err_event["type"] == "run.error"
+            assert "不得扩大原授权范围" in err_event["message"]
+
+        # 2. 不带 instruction 的 reconfirm_requirement -> 被拒绝
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({
+                "type": "run.resume",
+                "source_run_id": source_run_id,
+                "thread_id": thread_id,
+                "takeover": True,
+                "reconfirm_requirement": True,
+            })
+            err_event = ws.receive_json()
+            assert err_event["type"] == "run.error"
+            assert "明确修改需求" in err_event["message"]
+
+        # 3. 明确修改需求并重新确认 -> 解除阻止、递增 scope_version 并正常续跑
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({
+                "type": "run.resume",
+                "source_run_id": source_run_id,
+                "thread_id": thread_id,
+                "takeover": True,
+                "instruction": "需求变更为仅交付后端接口，H01 改为后续人工验收",
+                "reconfirm_requirement": True,
+            })
+            events = _receive_until(ws, {"run.end", "run.error"})
+            assert events[-1]["type"] == "run.end"
+            assert events[-1]["delivery_blocked"] is False
+            resumed_run_id = events[0]["run_id"]
+
+        resumed_task = isolated_store.get_dev_task_for_run(resumed_run_id)
+        assert resumed_task is not None
+        assert resumed_task["task_id"] == task_id
+        assert resumed_task["delivery_blocked"] is False
