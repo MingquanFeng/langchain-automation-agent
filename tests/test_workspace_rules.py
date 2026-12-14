@@ -190,3 +190,142 @@ def test_workspace_rules_inject_context_and_http_api(tmp_path, monkeypatch):
     assert "禁止访问路径：secrets" in seen_prompts[0]
     assert "只读路径：docs" in seen_prompts[0]
     assert "项目说明：请遵守项目规则。" in seen_prompts[0]
+
+
+def test_p32_isolated_copy_preserves_dirty_tree_filters_sensitive_and_inherits_rules(tmp_path):
+    """P3.2：隔离副本从实际工作树复制（含未提交/未跟踪文件），继承规则、排除密钥/数据/缓存/外部链接并保留原目录与暂存区摘要。"""
+    import os
+    import subprocess
+    from agent.isolated_copy import (
+        cleanup_isolated_workspace_copy,
+        create_isolated_workspace_copy,
+        verify_source_workspace_unchanged,
+    )
+    from agent.context import TaskPlanAuthorization
+    from agent.workspace import WorkspaceRules
+
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("TOP_SECRET_OUTSIDE", encoding="utf-8")
+
+    src = tmp_path / "repo"
+    src.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=src, env=env, check=True, capture_output=True)
+
+    git("init", "-q", "-b", "main")
+    (src / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (src / "staged.py").write_text("s = 1\n", encoding="utf-8")
+    (src / ".env.example").write_text("LLM_API_KEY=example\n", encoding="utf-8")
+    (src / "docs").mkdir()
+    (src / "docs" / "spec.md").write_text("readonly doc\n", encoding="utf-8")
+    git("add", ".")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "init")
+
+    # 制造未提交修改、已暂存修改、未跟踪文件
+    (src / "app.py").write_text("x = 2  # uncommitted\n", encoding="utf-8")
+    (src / "staged.py").write_text("s = 2  # staged\n", encoding="utf-8")
+    git("add", "staged.py")
+    (src / "untracked.py").write_text("u = 3\n", encoding="utf-8")
+
+    # 制造应排除的敏感文件、真实业务库、缓存目录、禁止路径与外部符号链接
+    (src / ".env").write_text("API_KEY=real-secret\n", encoding="utf-8")
+    (src / "private.key").write_text("PRIVATE KEY", encoding="utf-8")
+    (src / "prod.sqlite3").write_bytes(b"SQLite format 3\x00")
+    (src / "__pycache__").mkdir()
+    (src / "__pycache__" / "app.cpython-313.pyc").write_bytes(b"\x00\x01")
+    (src / "blocked_dir").mkdir()
+    (src / "blocked_dir" / "secret.txt").write_text("blocked", encoding="utf-8")
+    (src / "ext_link.txt").symlink_to(outside)
+
+    rules = WorkspaceRules(blocked_paths=("blocked_dir",), read_only_paths=("docs",))
+    copy_base = tmp_path / "copies"
+    copy = create_isolated_workspace_copy(
+        src,
+        task_id="task-p32",
+        authorization_id="auth-p32",
+        rules=rules,
+        copy_base_dir=copy_base,
+    )
+    try:
+        copy_root = Path(copy.copy_root)
+        # 1. 包含实际工作树的未提交修改、暂存修改、未跟踪文件与 .env.example
+        assert (copy_root / "app.py").read_text(encoding="utf-8") == "x = 2  # uncommitted\n"
+        assert (copy_root / "staged.py").read_text(encoding="utf-8") == "s = 2  # staged\n"
+        assert (copy_root / "untracked.py").read_text(encoding="utf-8") == "u = 3\n"
+        assert (copy_root / ".env.example").is_file()
+        assert (copy_root / "docs" / "spec.md").is_file()
+
+        # 2. 排除禁止路径、密钥、业务库、缓存、.git 与外部符号链接
+        assert not (copy_root / ".git").exists()
+        assert not (copy_root / ".env").exists()
+        assert not (copy_root / "private.key").exists()
+        assert not (copy_root / "prod.sqlite3").exists()
+        assert not (copy_root / "__pycache__").exists()
+        assert not (copy_root / "blocked_dir").exists()
+        assert not (copy_root / "ext_link.txt").exists()
+        assert "blocked_dir" in copy.excluded["blocked_rules"]
+        assert ".env" in copy.excluded["secrets"]
+        assert "prod.sqlite3" in copy.excluded["business_data"]
+        assert "__pycache__" in copy.excluded["caches"]
+        assert "ext_link.txt" in copy.excluded["symlinks"]
+
+        # 3. 保留原目录与暂存区摘要
+        assert copy.git_baseline["is_git_repo"] is True
+        assert "staged.py" in copy.git_baseline["staged_files"]
+        assert copy.git_baseline["staged_digest"]
+        assert "app.py" in copy.git_baseline["unstaged_files"]
+        assert "untracked.py" in copy.git_baseline["untracked_files"]
+
+        # 4. 通过 Agent 在隔离副本内执行：允许修改授权文件 app.py，拦截写入只读路径 docs/spec.md，且原目录与暂存区不变
+        todos = [{
+            "id": "s1",
+            "content": "修改 app.py",
+            "status": "in_progress",
+            "candidate_files": ["app.py", "docs/spec.md"],
+        }]
+        auth = TaskPlanAuthorization.from_plan(
+            task_id="task-p32",
+            workspace=str(src),
+            plan_version=1,
+            scope_version=1,
+            todos=todos,
+            budget={},
+        )
+        ctx = AgentContext(
+            task_name="p32-exec",
+            trigger="api",
+            allow_write=False,
+            workspace=str(src),
+        )
+        ctx.plan_state.restore(todos, version=1, scope_version=1)
+        ctx.plan_authorization = auth
+        ctx.isolated_copy = copy
+
+        agent = build_agent(
+            model=FakeModel(messages=iter([
+                AIMessage(content="", tool_calls=[
+                    {"name": "write_file", "args": {"path": "app.py", "content": "x = 99\n"}, "id": "c-app", "type": "tool_call"},
+                    {"name": "write_file", "args": {"path": "docs/spec.md", "content": "hack"}, "id": "c-ro", "type": "tool_call"},
+                ]),
+                AIMessage(content="已完成副本修改"),
+            ])),
+            checkpointer=InMemorySaver(),
+        )
+        agent.invoke(
+            {"messages": [HumanMessage(content="修改副本")]},
+            {"configurable": {"thread_id": "t-p32-exec"}},
+            context=ctx,
+        )
+
+        # 副本内 app.py 已修改；继承的只读规则拦截了 docs/spec.md 写入
+        assert (copy_root / "app.py").read_text(encoding="utf-8") == "x = 99\n"
+        assert (copy_root / "docs" / "spec.md").read_text(encoding="utf-8") == "readonly doc\n"
+        # 原工作树与暂存区完全不变
+        unchanged, diffs = verify_source_workspace_unchanged(copy)
+        assert unchanged is True, diffs
+        assert (src / "app.py").read_text(encoding="utf-8") == "x = 2  # uncommitted\n"
+    finally:
+        assert cleanup_isolated_workspace_copy(copy) is True
+        assert not Path(copy.copy_root).exists()

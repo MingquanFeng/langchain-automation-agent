@@ -1073,6 +1073,7 @@ class AgentContext:
     runtime_store: Any = field(default=None, repr=False, compare=False)
     plan_state: PlanState = field(default_factory=PlanState, repr=False, compare=False)
     plan_authorization: TaskPlanAuthorization | None = field(default=None, repr=False, compare=False)
+    isolated_copy: Any = field(default=None, repr=False, compare=False)
     # 改后验证闸门（Verify-after-Edit）：记录本轮修改过的源码文件，
     # 在 run_command 验证通过前阻止模型直接宣布完成。
     verify_after_edit: bool = field(default=False, repr=False, compare=False)
@@ -1130,6 +1131,8 @@ class AgentContext:
             preview["approved"] = True
             preview["authorization_id"] = auth.authorization_id
             preview["authorized_scope_version"] = auth.scope_version
+            if self.isolated_copy is not None:
+                preview["isolated_copy_root"] = str(getattr(self.isolated_copy, "copy_root", ""))
         return preview
 
     def persist_plan_version(self, *, actor: str, action: str, summary: str = "") -> str | None:

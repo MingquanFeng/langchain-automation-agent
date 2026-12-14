@@ -169,10 +169,16 @@ class TaskGateMiddleware(AgentMiddleware):
                     from ..tools.files import SANDBOX
                     from ..workspace import current_workspace
 
+                    isolated = getattr(ctx, "isolated_copy", None)
+                    auth_ws = (
+                        getattr(ctx, "workspace", None)
+                        or (getattr(isolated, "source_workspace", None) if isolated is not None else None)
+                        or current_workspace(SANDBOX)
+                    )
                     ok, _ = plan_auth.check_tool_call(
                         str(tc.get("name") or ""),
                         tc.get("args") or {},
-                        workspace=getattr(ctx, "workspace", None) or current_workspace(SANDBOX),
+                        workspace=auth_ws,
                         current_scope_version=scope_ver,
                     )
                     if ok:

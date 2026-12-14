@@ -1,0 +1,407 @@
+"""P3.2 任务级隔离工作区副本：基于实际工作树创建隔离副本并保留原目录与暂存区摘要。
+
+主要职责：
+1. 以授权范围内的实际工作树为起点创建副本，包含必要的未跟踪文件和未提交修改
+   （不能只复制 Git 已提交版本）。
+2. 继承原工作区的禁止访问与只读规则（WorkspaceRules）。
+3. 排除密钥/凭证、真实业务数据库、构建/运行缓存及外部/任意符号链接。
+4. 保留原目录文件 SHA-256 摘要与 Git 暂存区摘要，用于后续核对原工作树和暂存区未被改动。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+from typing import Any
+import uuid
+
+from .config import APP_HOME
+from .workspace import WorkspaceRules, load_workspace_rules, match_workspace_rule
+
+
+# ============================================================
+# 1. 安全排除规则（缓存、密钥、真实业务数据）
+# ============================================================
+
+# 始终排除的目录名（版本库元数据、依赖、缓存、构建产物）
+EXCLUDED_DIR_NAMES: frozenset[str] = frozenset({
+    ".git",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".nox",
+    ".venv",
+    "venv",
+    "node_modules",
+    "dist",
+    "build",
+    "target",
+    ".next",
+    ".nuxt",
+    ".cache",
+    ".idea",
+    ".vscode",
+    "htmlcov",
+})
+
+# 明确允许复制的环境变量示例文件（非真实密钥）
+ALLOWED_ENV_EXAMPLES: frozenset[str] = frozenset({
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+})
+
+# 密钥与凭证文件名 / 后缀
+SECRET_FILE_NAMES: frozenset[str] = frozenset({
+    ".env",
+    "id_rsa",
+    "id_ed25519",
+    "id_dsa",
+    "id_ecdsa",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    "credentials.json",
+    "secrets.json",
+    "service-account.json",
+})
+
+SECRET_FILE_SUFFIXES: frozenset[str] = frozenset({
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".jks",
+    ".keystore",
+    ".secret",
+})
+
+# 真实业务数据库与大体积数据转储后缀
+BUSINESS_DATA_SUFFIXES: frozenset[str] = frozenset({
+    ".sqlite",
+    ".sqlite3",
+    ".sqlite-wal",
+    ".sqlite-shm",
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".dump",
+    ".parquet",
+})
+
+# 始终忽略的杂项文件
+EXCLUDED_FILE_NAMES: frozenset[str] = frozenset({
+    ".DS_Store",
+    "Thumbs.db",
+})
+
+EXCLUDED_CACHE_SUFFIXES: frozenset[str] = frozenset({
+    ".pyc",
+    ".pyo",
+})
+
+
+# ============================================================
+# 2. 数据结构
+# ============================================================
+
+@dataclass
+class IsolatedWorkspaceCopy:
+    """一次开发计划授权对应的隔离工作区副本及其原目录基线摘要。"""
+
+    copy_id: str
+    task_id: str
+    authorization_id: str
+    source_workspace: str
+    copy_root: str
+    inherited_rules: WorkspaceRules = field(default_factory=WorkspaceRules)
+    copied_files: dict[str, str] = field(default_factory=dict)
+    excluded: dict[str, list[str]] = field(default_factory=lambda: {
+        "blocked_rules": [],
+        "secrets": [],
+        "business_data": [],
+        "caches": [],
+        "symlinks": [],
+    })
+    git_baseline: dict[str, Any] = field(default_factory=dict)
+    created_at: float = field(default_factory=time.time)
+
+    def baseline_summary(self) -> dict[str, Any]:
+        """返回可序列化的原目录与暂存区基线摘要，供数据库持久化。"""
+        return {
+            "copy_id": self.copy_id,
+            "source_workspace": self.source_workspace,
+            "copy_root": self.copy_root,
+            "copied_file_count": len(self.copied_files),
+            "file_digests": dict(self.copied_files),
+            "inherited_rules": {
+                "blocked_paths": list(self.inherited_rules.blocked_paths),
+                "read_only_paths": list(self.inherited_rules.read_only_paths),
+            },
+            "excluded": {k: list(v) for k, v in self.excluded.items()},
+            "git_baseline": dict(self.git_baseline),
+            "created_at": self.created_at,
+        }
+
+
+# ============================================================
+# 3. 摘要与过滤辅助函数
+# ============================================================
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(65_536):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _classify_exclusion(
+    rel_posix: str,
+    name: str,
+    *,
+    is_dir: bool,
+    target: Path,
+    source_root: Path,
+    rules: WorkspaceRules,
+) -> str | None:
+    """判断路径应否被排除；返回排除类别名，None 表示允许复制到副本。"""
+    if match_workspace_rule(target, source_root, rules) == "blocked":
+        return "blocked_rules"
+
+    lower = name.lower()
+    if is_dir:
+        if name in EXCLUDED_DIR_NAMES or lower in EXCLUDED_DIR_NAMES:
+            return "caches"
+        return None
+
+    if name in EXCLUDED_FILE_NAMES or any(lower.endswith(sfx) for sfx in EXCLUDED_CACHE_SUFFIXES):
+        return "caches"
+
+    if lower in ALLOWED_ENV_EXAMPLES:
+        return None
+    if (
+        lower in SECRET_FILE_NAMES
+        or lower.startswith(".env.")
+        or any(lower.endswith(sfx) for sfx in SECRET_FILE_SUFFIXES)
+        or lower.endswith(".env")
+    ):
+        return "secrets"
+
+    if any(lower.endswith(sfx) for sfx in BUSINESS_DATA_SUFFIXES) or lower.endswith(".sql.gz"):
+        return "business_data"
+
+    return None
+
+
+def capture_git_baseline(source_workspace: Path) -> dict[str, Any]:
+    """只读采集原目录的 Git HEAD、暂存区摘要、未暂存修改与未跟踪文件列表。"""
+    ws = source_workspace.expanduser().resolve()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+    def _run_git(*args: str) -> subprocess.CompletedProcess[bytes] | None:
+        try:
+            return subprocess.run(
+                ["git", *args],
+                cwd=ws,
+                env=env,
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    probe = _run_git("rev-parse", "--is-inside-work-tree")
+    if probe is None or probe.returncode != 0 or probe.stdout.strip() != b"true":
+        return {
+            "is_git_repo": False,
+            "head": "",
+            "staged_files": [],
+            "staged_digest": "",
+            "unstaged_files": [],
+            "untracked_files": [],
+        }
+
+    head_proc = _run_git("rev-parse", "HEAD")
+    head = head_proc.stdout.decode("utf-8", errors="replace").strip() if head_proc and head_proc.returncode == 0 else ""
+
+    staged_diff = _run_git("diff", "--cached", "--binary")
+    staged_bytes = staged_diff.stdout if staged_diff and staged_diff.returncode == 0 else b""
+    staged_digest = hashlib.sha256(staged_bytes).hexdigest()
+
+    status_proc = _run_git("status", "--porcelain=v1", "-z")
+    staged_files: list[str] = []
+    unstaged_files: list[str] = []
+    untracked_files: list[str] = []
+    if status_proc and status_proc.returncode == 0:
+        entries = status_proc.stdout.split(b"\x00")
+        idx = 0
+        while idx < len(entries):
+            raw = entries[idx]
+            idx += 1
+            if len(raw) < 4:
+                continue
+            code = raw[:2].decode("ascii", errors="replace")
+            rel = raw[3:].decode("utf-8", errors="replace")
+            if code[0] in {"R", "C"} and idx < len(entries):
+                # rename/copy 后面跟一条旧路径，跳过它
+                idx += 1
+            if code == "??":
+                untracked_files.append(rel)
+            else:
+                if code[0] != " ":
+                    staged_files.append(rel)
+                if code[1] != " ":
+                    unstaged_files.append(rel)
+
+    return {
+        "is_git_repo": True,
+        "head": head,
+        "staged_files": sorted(set(staged_files)),
+        "staged_digest": staged_digest,
+        "unstaged_files": sorted(set(unstaged_files)),
+        "untracked_files": sorted(set(untracked_files)),
+    }
+
+
+# ============================================================
+# 4. 创建、核对与清理隔离副本
+# ============================================================
+
+def _default_copy_base_dir() -> Path:
+    if APP_HOME is not None:
+        return APP_HOME / "workcopies"
+    return Path(tempfile.gettempdir()) / "axu-workcopies"
+
+
+def create_isolated_workspace_copy(
+    source_workspace: str | Path,
+    *,
+    task_id: str,
+    authorization_id: str,
+    rules: WorkspaceRules | None = None,
+    copy_base_dir: str | Path | None = None,
+) -> IsolatedWorkspaceCopy:
+    """以实际工作树为起点创建隔离副本，继承规则、排除敏感/缓存/符号链接并保留基线摘要。"""
+    source_root = Path(source_workspace).expanduser().resolve(strict=True)
+    if not source_root.is_dir():
+        raise ValueError("原工作目录不存在或不是文件夹。")
+
+    inherited_rules = rules if rules is not None else load_workspace_rules(source_root)
+    base_dir = Path(copy_base_dir).expanduser().resolve() if copy_base_dir else _default_copy_base_dir().resolve()
+    if base_dir.is_relative_to(source_root):
+        raise ValueError("隔离副本根目录不得位于原工作目录内部。")
+    base_dir.mkdir(parents=True, exist_ok=True)
+
+    copy_id = f"copy-{uuid.uuid4().hex[:8]}"
+    copy_root = (base_dir / f"{task_id}-{copy_id}").resolve()
+    copy_root.mkdir(parents=True, exist_ok=False)
+
+    copied_files: dict[str, str] = {}
+    excluded: dict[str, list[str]] = {
+        "blocked_rules": [],
+        "secrets": [],
+        "business_data": [],
+        "caches": [],
+        "symlinks": [],
+    }
+
+    try:
+        for dirpath, dirnames, filenames in os.walk(source_root, topdown=True, followlinks=False):
+            current_dir = Path(dirpath)
+            rel_dir = current_dir.relative_to(source_root)
+
+            # 过滤子目录（原地修改 dirnames 阻止进入被排除目录或符号链接目录）
+            kept_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                child = current_dir / dname
+                rel_posix = (rel_dir / dname).as_posix() if rel_dir != Path(".") else dname
+                if child.is_symlink():
+                    excluded["symlinks"].append(rel_posix)
+                    continue
+                reason = _classify_exclusion(
+                    rel_posix, dname, is_dir=True, target=child, source_root=source_root, rules=inherited_rules,
+                )
+                if reason is not None:
+                    excluded[reason].append(rel_posix)
+                    continue
+                kept_dirs.append(dname)
+                (copy_root / rel_posix).mkdir(parents=True, exist_ok=True)
+            dirnames[:] = kept_dirs
+
+            # 复制常规文件，跳过符号链接及被排除项
+            for fname in sorted(filenames):
+                child = current_dir / fname
+                rel_posix = (rel_dir / fname).as_posix() if rel_dir != Path(".") else fname
+                if child.is_symlink():
+                    excluded["symlinks"].append(rel_posix)
+                    continue
+                if not child.is_file():
+                    continue
+                reason = _classify_exclusion(
+                    rel_posix, fname, is_dir=False, target=child, source_root=source_root, rules=inherited_rules,
+                )
+                if reason is not None:
+                    excluded[reason].append(rel_posix)
+                    continue
+                dest = copy_root / rel_posix
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(child, dest)
+                copied_files[rel_posix] = _sha256_file(child)
+    except Exception:
+        shutil.rmtree(copy_root, ignore_errors=True)
+        raise
+
+    git_baseline = capture_git_baseline(source_root)
+    return IsolatedWorkspaceCopy(
+        copy_id=copy_id,
+        task_id=task_id,
+        authorization_id=authorization_id,
+        source_workspace=str(source_root),
+        copy_root=str(copy_root),
+        inherited_rules=inherited_rules,
+        copied_files=copied_files,
+        excluded=excluded,
+        git_baseline=git_baseline,
+    )
+
+
+def verify_source_workspace_unchanged(copy: IsolatedWorkspaceCopy) -> tuple[bool, list[str]]:
+    """核对原目录已复制文件摘要与 Git 暂存区摘要是否仍与创建副本时完全一致。"""
+    source_root = Path(copy.source_workspace)
+    diffs: list[str] = []
+    for rel_posix, expected_digest in copy.copied_files.items():
+        target = source_root / rel_posix
+        if not target.is_file() or target.is_symlink():
+            diffs.append(f"原文件缺失或变为链接：{rel_posix}")
+            continue
+        if _sha256_file(target) != expected_digest:
+            diffs.append(f"原文件内容已变更：{rel_posix}")
+
+    if copy.git_baseline.get("is_git_repo"):
+        current_git = capture_git_baseline(source_root)
+        if current_git.get("head") != copy.git_baseline.get("head"):
+            diffs.append("原仓库 HEAD 提交已变更")
+        if current_git.get("staged_digest") != copy.git_baseline.get("staged_digest"):
+            diffs.append("原仓库暂存区内容已变更")
+    return not diffs, diffs
+
+
+def cleanup_isolated_workspace_copy(copy: IsolatedWorkspaceCopy | str | Path | None) -> bool:
+    """安全删除隔离副本目录。"""
+    if copy is None:
+        return False
+    target = Path(copy.copy_root) if isinstance(copy, IsolatedWorkspaceCopy) else Path(copy)
+    if not target.exists():
+        return False
+    shutil.rmtree(target, ignore_errors=True)
+    return not target.exists()

@@ -546,17 +546,26 @@ class RuntimeStore:
                         commands_json TEXT NOT NULL DEFAULT '[]',
                         acceptance_targets_json TEXT NOT NULL DEFAULT '[]',
                         budget_json TEXT NOT NULL DEFAULT '{}',
+                        copy_root TEXT NOT NULL DEFAULT '',
+                        source_baseline_json TEXT NOT NULL DEFAULT '{}',
                         status TEXT NOT NULL DEFAULT 'active',
                         approved_at REAL NOT NULL,
                         revoked_at REAL
                     )"""
                 )
+                auth_columns = {
+                    row["name"] for row in connection.execute("PRAGMA table_info(plan_authorizations)")
+                }
+                if "copy_root" not in auth_columns:
+                    connection.execute("ALTER TABLE plan_authorizations ADD COLUMN copy_root TEXT NOT NULL DEFAULT ''")
+                if "source_baseline_json" not in auth_columns:
+                    connection.execute("ALTER TABLE plan_authorizations ADD COLUMN source_baseline_json TEXT NOT NULL DEFAULT '{}'")
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS idx_plan_authorizations_task "
                     "ON plan_authorizations(task_id, approved_at DESC)"
                 )
                 connection.execute(
-                    "INSERT INTO runtime_metadata(key, value) VALUES ('schema_version', '3.1') "
+                    "INSERT INTO runtime_metadata(key, value) VALUES ('schema_version', '3.2') "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
                 )
                 connection.execute(
@@ -2362,9 +2371,11 @@ class RuntimeStore:
         commands: list[dict[str, Any]],
         acceptance_targets: list[str],
         budget: dict[str, Any],
+        copy_root: str = "",
+        source_baseline: dict[str, Any] | None = None,
         approved_at: float | None = None,
     ) -> dict[str, Any]:
-        """持久化一次开发计划授权，并同步更新 dev_tasks 的已授权范围摘要。"""
+        """持久化一次开发计划授权（含隔离副本路径与原目录基线摘要），并同步更新 dev_tasks。"""
         self.initialize()
         now = approved_at if approved_at is not None else time.time()
         auth_scope = {
@@ -2382,8 +2393,9 @@ class RuntimeStore:
                 INSERT INTO plan_authorizations(
                     authorization_id, task_id, run_id, thread_id, workspace,
                     scope_version, plan_version, write_paths_json, commands_json,
-                    acceptance_targets_json, budget_json, status, approved_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+                    acceptance_targets_json, budget_json, copy_root, source_baseline_json,
+                    status, approved_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
                 """,
                 (
                     authorization_id,
@@ -2397,6 +2409,8 @@ class RuntimeStore:
                     json.dumps(commands, ensure_ascii=False),
                     json.dumps(acceptance_targets, ensure_ascii=False),
                     json.dumps(budget, ensure_ascii=False),
+                    copy_root or "",
+                    json.dumps(source_baseline or {}, ensure_ascii=False),
                     now,
                 ),
             )
@@ -2458,6 +2472,8 @@ class RuntimeStore:
             "commands": _load(row["commands_json"], []),
             "acceptance_targets": _load(row["acceptance_targets_json"], []),
             "budget": _load(row["budget_json"], {}),
+            "copy_root": row["copy_root"] or "",
+            "source_baseline": _load(row["source_baseline_json"], {}),
             "status": row["status"],
             "approved_at": row["approved_at"],
             "revoked_at": row["revoked_at"],

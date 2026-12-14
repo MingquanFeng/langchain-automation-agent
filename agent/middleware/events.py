@@ -216,9 +216,13 @@ class EventBridgeMiddleware(AgentMiddleware):
     """
 
     def wrap_tool_call(self, request, handler):
-        """按当前运行工作区包住完整工具流程，包括审批预览和真正执行。"""
+        """按当前运行工作区（若已创建隔离副本则切换至副本并继承原规则）包住完整工具流程。"""
         runtime = getattr(request, "runtime", None)
         context = getattr(runtime, "context", None)
+        isolated = getattr(context, "isolated_copy", None)
+        if isolated is not None and getattr(isolated, "copy_root", None):
+            with workspace_scope(isolated.copy_root, rules=getattr(isolated, "inherited_rules", None)):
+                return self._wrap_tool_call_in_workspace(request, handler)
         with workspace_scope(getattr(context, "workspace", None)):
             return self._wrap_tool_call_in_workspace(request, handler)
 
@@ -457,10 +461,16 @@ class EventBridgeMiddleware(AgentMiddleware):
             from ..tools.files import SANDBOX
             from ..workspace import current_workspace
 
+            isolated = getattr(ctx, "isolated_copy", None)
+            auth_ws = (
+                getattr(ctx, "workspace", None)
+                or (getattr(isolated, "source_workspace", None) if isolated is not None else None)
+                or current_workspace(SANDBOX)
+            )
             in_scope, detail = plan_auth.check_tool_call(
                 name,
                 raw_args if raw_args is not None else event_args,
-                workspace=getattr(ctx, "workspace", None) or current_workspace(SANDBOX),
+                workspace=auth_ws,
                 current_scope_version=current_scope,
             )
             if in_scope:

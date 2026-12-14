@@ -1,6 +1,6 @@
 # 阿序复杂开发实施路线图与验收清单（P0～P9）
 
-**规划日期** 2026-12-12 · **状态** P3 进行中（已完成 13/40） · **范围** 10 个阶段，40 项任务
+**规划日期** 2026-12-12 · **状态** P3 进行中（已完成 14/40） · **范围** 10 个阶段，40 项任务
 
 [需求与已确定的行为](COMPLEX_DEVELOPMENT_REQUIREMENTS.md) · [仓库开发实施计划](DEVELOPMENT_PLAN.md)
 
@@ -94,13 +94,15 @@
 依赖 P2。`runtime/ws.py` 的桌面入口拒绝旧整轮写入开关，`runtime/approvals.py` 支持逐次与部分会话授权。新增独立任务授权，复用 `runtime/runs.py`、`agent/tools/risk.py`、`agent/middleware/events.py`、`agent/workspace.py`、`runtime/workspaces.py` 和 `agent/sandbox.py`。
 
 - [x] **P3.1 批准一次开发计划。** 绑定任务、原工作区、范围版本、读写路径、命令参数与执行目录、脚本内容、目标实例和预算。运行时逐次检查并记录批准依据。更换脚本或目标时重新申请，不得复用旧会话允许或完全允许绕过任务边界。
-- [ ] **P3.2 创建隔离副本。** 以授权范围内的实际工作树为起点，包含必要的未跟踪文件和未提交修改。继承禁止访问和只读规则，排除密钥、真实业务数据、缓存与外部链接。保留原目录与暂存区摘要。不能只复制 Git 提交版本。
+- [x] **P3.2 创建隔离副本。** 以授权范围内的实际工作树为起点，包含必要的未跟踪文件和未提交修改。继承禁止访问和只读规则，排除密钥、真实业务数据、缓存与外部链接。保留原目录与暂存区摘要。不能只复制 Git 提交版本。
 - [ ] **P3.3 准备可运行环境。** 复用可信工具链和锁定依赖，准备独立测试库与配置。安装依赖、删除文件、关键配置变更及 Git 写入单独审批。沙箱必须限制脚本对原目录的写入，无法可靠隔离时暂停说明原因。
 - [ ] **P3.4 支持撤销、暂停和取消。** 批准拒绝、超时或失效时禁止后续写入，停止本次进程并记录现场。工作台展示权限差异与撤销入口。切换工作区、旧连接或重复答复不得继承授权。
 
 **回归与退出条件。** 扩展 `tests/test_approvals.py`、`test_execution_mode.py`、`test_tool_risk.py`、`test_sandbox_isolation.py`、`test_workspace_rules.py`。退出条件为范围内编辑和检查连续执行，越界、换脚本、符号链接、撤销及重启样本均被阻断，原工作树和暂存区不变。
 
 **P3.1 验证记录（2026-12-14）。** 在 [context.py](../agent/context.py) 新增 `TaskPlanAuthorization` 与脚本摘要计算 `compute_command_script_digests`，批准计划时锁定任务 ID、规范化原工作区、范围版本、候选写路径、命令参数与执行目录、脚本/配置内容 SHA-256 摘要、验收目标与预算；在 [risk.py](../agent/tools/risk.py)、[custom.py](../agent/middleware/custom.py)、[events.py](../agent/middleware/events.py) 与 [approvals.py](../runtime/approvals.py) 强制执行任务边界（活跃开发计划下禁用 `session` 会话级放行并阻断 `allow_all` 绕过，范围内写入与命令按计划授权自动放行并在 `approval_decisions` 记录 `approval_basis` 与 `scope_version`，越界、换脚本、换工作区、变更范围版本或计划外高风险操作退回逐次审批）；在 [storage.py](../runtime/storage.py) 新增 `plan_authorizations` 表及 `approval_decisions` 增量升级列；在 [runs.py](../runtime/runs.py)、[ws.py](../runtime/ws.py) 与 [workbench.js](../desktop/web/workbench.js) 接入 `plan.approve` 命令与「批准范围 vN」交互入口。扩展 [test_tool_risk.py](../tests/test_tool_risk.py)、[test_execution_mode.py](../tests/test_execution_mode.py)、[test_approvals.py](../tests/test_approvals.py)、[test_ws.py](../tests/test_ws.py) 定向 94 项通过，全量 Python 回归 634 项通过，桌面检查与 Markdown 测试 5/5 通过，并已重建更新桌面 `阿序 · Axu.app`。使用 `cua-driver` 后台模式在 `~/Documents/AXU/project-acceptance-20261211` 隔离目录中对打包 App 完成真实模型 GUI 复验：展开「权限预览 · 范围 v1 · 待授权」后出现「批准范围 v1」按钮，点击后界面实时切换为「权限预览 · 范围 v1 · 已授权」，`runtime.sqlite3` 持久化 `plan_authorizations(authorization_id=auth-4a17cb98, scope_version=1, plan_version=1, status=active)`，拒绝旧审批后运行正常结束且原目录未修改。P3.2～P3.4 尚未实现。
+
+**P3.2 验证记录（2026-12-14）。** 新增 [isolated_copy.py](../agent/isolated_copy.py) 实现 `IsolatedWorkspaceCopy`、`create_isolated_workspace_copy`、`capture_git_baseline`、`verify_source_workspace_unchanged` 与 `cleanup_isolated_workspace_copy`：以原工作区实际工作树为起点复制（包含未跟踪文件、未提交与已暂存修改，不依赖 Git 提交版本），继承原工作区的禁止访问与只读规则，排除密钥（`.env`、`*.key` 等，保留 `.env.example`）、真实业务数据库（`*.sqlite3`/`*.db`）、构建/运行缓存（`.git`、`__pycache__`、`node_modules`、`.venv` 等）与符号链接，并保留原目录文件 SHA-256 及 Git 暂存区摘要。在 [context.py](../agent/context.py)、[events.py](../agent/middleware/events.py)、[runs.py](../runtime/runs.py) 与 [storage.py](../runtime/storage.py) 接入隔离副本：批准开发计划后自动创建并持久化副本路径与基线摘要，工具执行切换至隔离副本并继承原规则，原目录与暂存区保持不变。扩展 [test_workspace_rules.py](../tests/test_workspace_rules.py) 与 [test_ws.py](../tests/test_ws.py) 定向 41 项通过，全量 Python 回归 635 项通过，桌面检查与 Markdown 测试 5/5 通过，并已重建更新桌面 `阿序 · Axu.app`。P3.3～P3.4 尚未实现。
 
 ## P4 跨模块实现与变更核对
 

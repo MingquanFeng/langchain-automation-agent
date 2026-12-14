@@ -476,6 +476,7 @@ class RunManager:
             task_id = f"task-{run_id}"
             ctx.dev_task_id = task_id
 
+        from agent.isolated_copy import create_isolated_workspace_copy
         from agent.tools.files import SANDBOX
         from agent.workspace import current_workspace
 
@@ -488,7 +489,18 @@ class RunManager:
             todos=snap["todos"],
             budget=preview.get("budget") or {},
         )
+        isolated_copy = None
+        if effective_ws and Path(effective_ws).is_dir():
+            try:
+                isolated_copy = create_isolated_workspace_copy(
+                    effective_ws,
+                    task_id=auth.task_id,
+                    authorization_id=auth.authorization_id,
+                )
+            except Exception as exc:
+                return False, f"创建隔离工作区副本失败：{exc}"
         ctx.plan_authorization = auth
+        ctx.isolated_copy = isolated_copy
         plan_state.bind_authorized_scope(scope_version=auth.scope_version)
 
         store = getattr(ctx, "runtime_store", None)
@@ -505,6 +517,8 @@ class RunManager:
                 commands=list(auth.allowed_commands),
                 acceptance_targets=list(auth.acceptance_targets),
                 budget=auth.budget,
+                copy_root=isolated_copy.copy_root if isolated_copy is not None else "",
+                source_baseline=isolated_copy.baseline_summary() if isolated_copy is not None else {},
                 approved_at=auth.approved_at,
             )
 

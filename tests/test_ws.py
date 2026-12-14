@@ -1429,6 +1429,7 @@ def test_ws_plan_approve_authorizes_scope_and_rejects_stale_or_out_of_scope(clie
     fake_agent = build_agent(model=FakeModel(messages=responses), checkpointer=InMemorySaver(), store=InMemoryStore())
     monkeypatch.setattr(server_mod, "get_agent", lambda: fake_agent)
 
+    saved_copy_root = ""
     try:
         with client.websocket_connect("/ws") as ws:
             ws.send_json({"type": "run.start", "instruction": "按计划写入文件"})
@@ -1444,30 +1445,39 @@ def test_ws_plan_approve_authorizes_scope_and_rejects_stale_or_out_of_scope(clie
             err_ev = _drain_until(ws, {"run.error"})[-1]
             assert "不能批准旧范围" in err_ev["message"]
 
-            # 2. 批准当前 scope_version=1 -> 推送已授权 plan.updated
+            # 2. 批准当前 scope_version=1 -> 推送已授权 plan.updated 并创建隔离副本
             ws.send_json({"type": "plan.approve", "run_id": run_id, "scope_version": 1})
             approved_ev = _drain_until(ws, {"plan.updated", "run.error"})[-1]
             assert approved_ev["type"] == "plan.updated"
             assert approved_ev["permission_preview"]["approved"] is True
             auth_id = approved_ev["permission_preview"]["authorization_id"]
             assert auth_id.startswith("auth-")
+            saved_copy_root = approved_ev["permission_preview"].get("isolated_copy_root", "")
+            assert saved_copy_root and Path(saved_copy_root).is_dir()
 
-            # 3. 拒绝范围外的 write-p31-oob；随后的范围内 write-p31-in 应由计划授权自动放行
+            # 3. 拒绝范围外的 write-p31-oob；随后的范围内 write-p31-in 应由计划授权自动放行并写入隔离副本
             ws.send_json({"type": "approval.respond", "run_id": run_id, "call_id": approval["call_id"], "approved": False})
             tail = _drain_until(ws, {"run.end", "run.error"})
             assert tail[-1]["type"] == "run.end"
 
+        # 原工作目录保持未修改，写入全部落在隔离副本内
         assert not oob_file.exists()
-        assert in_scope_file.read_text(encoding="utf-8") == "authorized-by-plan"
+        assert not in_scope_file.exists()
+        assert (Path(saved_copy_root) / in_scope_rel).read_text(encoding="utf-8") == "authorized-by-plan"
         store = server_mod.app.state.runtime_store
         saved_auth = store.get_plan_authorization(auth_id)
         assert saved_auth is not None
         assert saved_auth["scope_version"] == 1
+        assert saved_auth["copy_root"] == saved_copy_root
         assert in_scope_rel in saved_auth["write_paths"]
         approvals = store.get_run_approvals(run_id)
         in_scope_rec = next(a for a in approvals if a["call_id"] == "write-p31-in")
         assert in_scope_rec["outcome"] == "approved"
         assert in_scope_rec["approval_basis"] == f"plan_authorization:{auth_id}:scope_v1"
     finally:
+        from agent.isolated_copy import cleanup_isolated_workspace_copy
+
+        if saved_copy_root:
+            cleanup_isolated_workspace_copy(saved_copy_root)
         in_scope_file.unlink(missing_ok=True)
         oob_file.unlink(missing_ok=True)
