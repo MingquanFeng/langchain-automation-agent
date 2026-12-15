@@ -14,9 +14,11 @@ import { fileURLToPath } from "node:url";
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const jsFiles = [
   "scripts/move_app_to_desktop.mjs",
+  "scripts/build_test_app.mjs",
   "scripts/check.mjs",
   "web/shared.js",
   "web/markdown.js",
+  "web/history_date_filter.mjs",
   "web/workbench.js",
 ];
 const htmlFiles = ["web/index.html", "web/workbench.html"];

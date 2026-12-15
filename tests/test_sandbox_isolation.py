@@ -513,3 +513,49 @@ def test_p33_unreliable_sandbox_isolation_pauses_with_clear_reason(tmp_path, mon
     assert "沙箱" in run_ctx.pause_reason
     assert run_ctx.plan_authorization is None
     assert run_ctx.isolated_copy is None
+
+
+def test_p61_loopback_only_sandbox_profile_and_bwrap_args(tmp_path, monkeypatch):
+    """P6.1：回环受控模式仅开放 localhost 回环连接，不放开通用网络权限。"""
+    from agent.acceptance_runner import verify_loopback_sandbox_connection
+
+    ws = tmp_path / "ws"
+    sb_tmp = tmp_path / "sb_tmp"
+    ws.mkdir()
+    sb_tmp.mkdir()
+
+    profile = sandbox_mod.build_macos_sandbox_profile(
+        workspace=ws,
+        temp_dir=sb_tmp,
+        allow_network=False,
+        allow_loopback_only=True,
+    )
+    assert "(deny network*)" in profile
+    assert '(allow network-bind (local ip "localhost:*"))' in profile
+    assert '(allow network-outbound (remote ip "localhost:*"))' in profile
+
+    monkeypatch.setattr(sandbox_mod.sys, "platform", "linux")
+    monkeypatch.setattr(sandbox_mod.shutil, "which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+    bwrap_loop = sandbox_mod.build_linux_bwrap_args(
+        ["python3", "-V"],
+        workspace=ws,
+        temp_dir=sb_tmp,
+        allow_network=False,
+        allow_loopback_only=True,
+    )
+    assert "--unshare-net" not in bwrap_loop
+    assert "--die-with-parent" in bwrap_loop
+
+    bwrap_isolated = sandbox_mod.build_linux_bwrap_args(
+        ["python3", "-V"],
+        workspace=ws,
+        temp_dir=sb_tmp,
+        allow_network=False,
+        allow_loopback_only=False,
+    )
+    assert "--unshare-net" in bwrap_isolated
+    monkeypatch.undo()
+
+    if sandbox_mod.is_os_sandbox_supported():
+        ok, reason = verify_loopback_sandbox_connection(workspace=ws)
+        assert ok is True, reason

@@ -353,3 +353,40 @@ def test_run_end_event_carries_output():
         assert "3 个文件" in events[-1].output
 
     asyncio.run(scenario())
+
+
+def test_p64_run_manager_cancel_aborts_registered_acceptance_resource():
+    """P6.4：RunManager.cancel() 必须触发已登记的本地验收资源清理回调并发出 run.cancelled。"""
+    entered = threading.Event()
+    aborted = threading.Event()
+
+    class _WaitForAbortAgent:
+        def stream(self, *args, **kwargs):
+            entered.set()
+            aborted.wait(3)
+            yield "values", {"messages": []}
+
+    async def scenario():
+        mgr = RunManager()
+        queue = asyncio.Queue(maxsize=32)
+        loop = asyncio.get_running_loop()
+        ctx = _ctx()
+        ctx.register_abort(lambda: aborted.set())
+        handle = mgr.start(
+            owner="conn-p6",
+            instruction="运行本地验收",
+            task_name="p6-cancel",
+            thread_id="p6-cancel-thread",
+            agent=_WaitForAbortAgent(),
+            queue=queue,
+            loop=loop,
+            ctx=ctx,
+        )
+        assert await asyncio.to_thread(entered.wait, 2)
+        assert mgr.cancel(handle.run_id) is True
+        events = await _drain(queue)
+        assert events[-1].type == "run.cancelled"
+        assert aborted.is_set()
+        await handle.task
+
+    asyncio.run(scenario())

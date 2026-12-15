@@ -116,13 +116,20 @@ def build_macos_sandbox_profile(
     workspace: Path | None,
     temp_dir: Path,
     allow_network: bool = False,
+    allow_loopback_only: bool = False,
     deny_read_paths: Iterable[Path] = (),
     deny_write_paths: Iterable[Path] = (),
 ) -> str:
-    """构造 macOS sandbox-exec SBPL 策略：限工作区/临时目录写、禁写原目录、禁读敏感目录、按需禁网。"""
+    """构造 macOS sandbox-exec SBPL 策略：限工作区/临时目录写、禁写原目录、禁读敏感目录、按需禁网或仅放行回环。"""
     lines = ["(version 1)", "(allow default)"]
     if not allow_network:
         lines.append("(deny network*)")
+        if allow_loopback_only:
+            lines.extend([
+                '(allow network-bind (local ip "localhost:*"))',
+                '(allow network-inbound (local ip "localhost:*"))',
+                '(allow network-outbound (remote ip "localhost:*"))',
+            ])
 
     # 显式收紧全盘写权限，仅开放当前工作区、本次专用临时目录及基础设备节点。
     lines.append('(deny file-write* (subpath "/"))')
@@ -170,6 +177,7 @@ def build_linux_bwrap_args(
     workspace: Path | None,
     temp_dir: Path,
     allow_network: bool = False,
+    allow_loopback_only: bool = False,
     deny_read_paths: Iterable[Path] = (),
     deny_write_paths: Iterable[Path] = (),
     bwrap_bin: str | None = None,
@@ -206,7 +214,7 @@ def build_linux_bwrap_args(
     for path in masked:
         args.extend(["--tmpfs", str(path)])
 
-    if not allow_network:
+    if not allow_network and not allow_loopback_only:
         args.append("--unshare-net")
     args.extend(["--die-with-parent", "--", *argv])
     return args
@@ -218,6 +226,7 @@ def wrap_command_for_sandbox(
     workspace: Path | None,
     temp_dir: Path,
     allow_network: bool = False,
+    allow_loopback_only: bool = False,
     deny_read_paths: Iterable[Path] = (),
     deny_write_paths: Iterable[Path] = (),
 ) -> tuple[list[str], bool]:
@@ -230,6 +239,7 @@ def wrap_command_for_sandbox(
             workspace=workspace,
             temp_dir=temp_dir,
             allow_network=allow_network,
+            allow_loopback_only=allow_loopback_only,
             deny_read_paths=deny_read_paths,
             deny_write_paths=deny_write_paths,
         )
@@ -240,6 +250,7 @@ def wrap_command_for_sandbox(
             workspace=workspace,
             temp_dir=temp_dir,
             allow_network=allow_network,
+            allow_loopback_only=allow_loopback_only,
             deny_read_paths=deny_read_paths,
             deny_write_paths=deny_write_paths,
         ), True

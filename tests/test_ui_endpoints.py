@@ -80,3 +80,79 @@ def test_workspace_upload_validates_filename_and_conflicts(isolated_ui_ws):
             "/workspace/upload",
             json={"filename": "../escape.txt", "content_base64": payload_b64},
         ).status_code == 400
+
+
+def test_p7_dev_task_report_screenshot_and_sync_endpoints(isolated_ui_ws, tmp_path, monkeypatch):
+    from agent.task_delivery import archive_acceptance_screenshots, build_and_archive_task_report
+    from agent.verification import compute_code_and_config_digest
+    from runtime.storage import RuntimeStore
+
+    ws = isolated_ui_ws
+    (ws / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    copy_root = tmp_path / "copy"
+    copy_root.mkdir()
+    (copy_root / "mod.py").write_text("X = 2\n", encoding="utf-8")
+    shot_dir = copy_root / ".axu-env"
+    shot_dir.mkdir(parents=True)
+    shot_file = shot_dir / "ok.png"
+    shot_file.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x01" * 16)
+
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    store.initialize()
+    monkeypatch.setattr(server_mod, "get_runtime_store", lambda: store)
+    server_mod.app.state.runtime_store = store
+
+    ws_str = str(ws.resolve())
+    store.start_run(run_id="r1", thread_id="t1", task_name="报告测试", trigger="api", instruction="改 X", started_at=1.0, workspace=ws_str)
+    task_id = store.record_plan_version(
+        run_id="r1", thread_id="t1", workspace=ws_str, title="报告测试",
+        plan_version=1, scope_version=1, actor="model", action="write_todos",
+        todos=[{"id": "s1", "content": "改 mod.py", "status": "completed", "candidate_files": ["mod.py"],
+                "acceptance_items": [{"id": "A1", "precondition": "X=1", "action": "读取", "expected": "X=2", "required": True}]}],
+        authorized_scope_version=1,
+        authorized_scope={"write_paths": ["mod.py"], "required_commands": [], "acceptance_targets": []},
+    )
+    import hashlib
+    old_sha = hashlib.sha256(b"X = 1\n").hexdigest()
+    new_sha = hashlib.sha256(b"X = 2\n").hexdigest()
+    store.record_plan_authorization(
+        authorization_id="auth-1", task_id=task_id, run_id="r1", thread_id="t1",
+        workspace=ws_str, scope_version=1, plan_version=1, write_paths=["mod.py"],
+        commands=[], acceptance_targets=[], budget={}, copy_root=str(copy_root.resolve()),
+        source_baseline={"file_hashes": {"mod.py": old_sha}},
+    )
+    store.record_dev_file_change(
+        task_id=task_id, run_id="r1", call_id="c1", tool_name="edit_file",
+        path="mod.py", kind="modified", before_sha256=old_sha, after_sha256=new_sha,
+        baseline_sha256=old_sha, classification="expected", step_ids=["s1"], acceptance_ids=["A1"], diff="-1\n+2",
+    )
+    digest, _ = compute_code_and_config_digest(copy_root)
+    store.record_acceptance_check(
+        task_id=task_id, run_id="r1", acceptance_id="A1", step_id="s1", required=True,
+        code_digest=digest, cwd=".", argv=["pytest"], exit_code=0, status="passed", summary="ok",
+    )
+    shots = archive_acceptance_screenshots(
+        store, task_id=task_id, run_id="r1", workspace=ws_str,
+        acceptance_report={"phase": "verify", "web_result": {"checks": {"ok": {"passed": True}}, "screenshots": {"ok": str(shot_file)}}},
+        acceptance_id="A1",
+    )
+    build_and_archive_task_report(store, task_id=task_id, workspace=ws_str)
+
+    with TestClient(server_mod.app) as client:
+        tasks_resp = client.get("/dev-tasks")
+        assert tasks_resp.status_code == 200
+        assert tasks_resp.json()["items"][0]["task_id"] == task_id
+
+        rep_resp = client.get(f"/dev-tasks/{task_id}/report")
+        assert rep_resp.status_code == 200
+        assert rep_resp.json()["sync_state"] == "acceptance_passed"
+
+        shot_resp = client.get(f"/dev-tasks/{task_id}/screenshots/{shots[0]['shot_id']}")
+        assert shot_resp.status_code == 200
+        assert shot_resp.content.startswith(b"\x89PNG")
+
+        sync_resp = client.post(f"/dev-tasks/{task_id}/sync")
+        assert sync_resp.status_code == 200
+        assert sync_resp.json()["ok"] is True
+        assert sync_resp.json()["sync_state"] == "delivered"
+        assert (ws / "mod.py").read_text(encoding="utf-8") == "X = 2\n"

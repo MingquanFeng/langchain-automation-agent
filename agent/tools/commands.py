@@ -676,6 +676,10 @@ def _run_audited_command(
         **extra,
     )
     token = _COMMAND_ALLOW_NETWORK.set(allow_network)
+    from ..verification import classify_check_outcome, compute_code_and_config_digest
+
+    ws_root = files_mod.workspace_root()
+    before_digest, _ = compute_code_and_config_digest(ws_root)
     try:
         status, exit_code, output = _run_process(argv, cwd, timeout_seconds, context)
     except TaskCancelledError:
@@ -684,6 +688,16 @@ def _run_audited_command(
         )
         if track_repair and context is not None:
             context.command_results[call_id] = {"status": "cancelled", "exit_code": None}
+            context.command_check_details[call_id] = {
+                "status": "cancelled",
+                "exit_code": None,
+                "before_digest": before_digest,
+                "after_digest": before_digest,
+                "output": cancel_note,
+                "argv": list(preview["argv"]),
+                "cwd": preview["cwd"],
+                "category": category,
+            }
         raise
     except TaskPausedError as exc:
         audit_store.finish_command_execution(
@@ -691,6 +705,16 @@ def _run_audited_command(
         )
         if track_repair and context is not None:
             context.command_results[call_id] = {"status": "paused", "exit_code": None}
+            context.command_check_details[call_id] = {
+                "status": "paused",
+                "exit_code": None,
+                "before_digest": before_digest,
+                "after_digest": before_digest,
+                "output": str(exc),
+                "argv": list(preview["argv"]),
+                "cwd": preview["cwd"],
+                "category": category,
+            }
         raise
     except OSError as exc:
         message = redact_sensitive_text(f"{error_prefix}：{type(exc).__name__}: {exc}")
@@ -699,16 +723,56 @@ def _run_audited_command(
         )
         if track_repair and context is not None:
             context.command_results[call_id] = {"status": "failed", "exit_code": None}
+            context.command_check_details[call_id] = {
+                "status": "failed",
+                "exit_code": None,
+                "before_digest": before_digest,
+                "after_digest": before_digest,
+                "output": message,
+                "argv": list(preview["argv"]),
+                "cwd": preview["cwd"],
+                "category": category,
+            }
         return message, None, None, ""
     finally:
         _COMMAND_ALLOW_NETWORK.reset(token)
 
+    after_digest, _ = compute_code_and_config_digest(ws_root)
+    classified_status, classified_reason = classify_check_outcome(
+        argv=preview["argv"],
+        raw_status=status,
+        exit_code=exit_code,
+        output=output,
+        before_digest=before_digest,
+        after_digest=after_digest,
+    )
+    audit_status = (
+        "failed" if classified_status in {"skipped_or_empty", "stale"} else status
+    )
+    final_output = f"{output}\n[检查判定] {classified_reason}".strip() if classified_reason else output
     audit_store.finish_command_execution(
-        audit_id, status=status, exit_code=exit_code, output_summary=output,
+        audit_id, status=audit_status, exit_code=exit_code, output_summary=final_output,
     )
     if track_repair and context is not None:
-        context.command_results[call_id] = {"status": status, "exit_code": exit_code}
-    return None, status, exit_code, output
+        compat_status = (
+            classified_status
+            if classified_status in {"skipped_or_empty", "stale"}
+            else status
+        )
+        context.command_results[call_id] = {"status": compat_status, "exit_code": exit_code}
+        context.command_check_details[call_id] = {
+            "status": classified_status,
+            "raw_status": status,
+            "reason": classified_reason,
+            "exit_code": exit_code,
+            "before_digest": before_digest,
+            "after_digest": after_digest,
+            "output": final_output,
+            "argv": list(preview["argv"]),
+            "cwd": preview["cwd"],
+            "category": category,
+        }
+    return None, classified_status, exit_code, final_output
 
 
 _LOG_SUMMARY_LINE_RE = re.compile(
@@ -782,7 +846,14 @@ def run_command(
     if err_message is not None:
         return err_message
 
-    label = {"succeeded": "完成", "failed": "失败", "timed_out": "超时"}[status]
+    label = {
+        "succeeded": "完成",
+        "passed": "完成",
+        "failed": "失败",
+        "timed_out": "超时",
+        "skipped_or_empty": "未通过（跳过或无实际用例）",
+        "stale": "已失效（期间源码或配置变更）",
+    }.get(status, "失败")
     # 模型只看到工具结果，不一定能看到审批预览。把实际执行参数一并返回，
     # 避免它按原始请求解释自动加入 -I 后的模块查找行为。
     execution = json.dumps(preview["argv"], ensure_ascii=False)
@@ -843,7 +914,14 @@ def install_python_dependency(
     if err_message is not None:
         return err_message
 
-    label = {"succeeded": "完成", "failed": "失败", "timed_out": "超时"}[status]
+    label = {
+        "succeeded": "完成",
+        "passed": "完成",
+        "failed": "失败",
+        "timed_out": "超时",
+        "skipped_or_empty": "未通过（跳过或无实际用例）",
+        "stale": "已失效（期间源码或配置变更）",
+    }.get(status, "失败")
     return (
         f"安装{label}（退出码 {exit_code}）：\n"
         f"实际执行参数：{json.dumps(preview['argv'], ensure_ascii=False)}\n"

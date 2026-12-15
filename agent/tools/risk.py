@@ -103,6 +103,7 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     # 也必须在交互式工作台逐次批准。
     "run_command": "workspace_command",
     "install_python_dependency": "workspace_command",
+    "run_local_acceptance": "workspace_command",
 
     # 通知工具：可能向 webhook 接收方投递消息。
     "notify": "external_effect",
@@ -145,6 +146,7 @@ ALWAYS_PER_CALL_APPROVAL_TOOLS: frozenset[str] = frozenset({
     "delete_file",
     "delete_directory",
     "install_python_dependency",
+    "run_local_acceptance",
     "install_skill",
     "configure_mcp_server",
     "git_stage",

@@ -77,6 +77,13 @@ from ..context import (
 from ..redaction import redact_sensitive_text, redact_value
 from ..workspace import workspace_scope
 from ..change_tracking import AUDIT_LOCK, capture_text, record_tool_changes, reconcile_copy, snapshot_copy
+from ..verification import (
+    compute_code_and_config_digest,
+    extract_failed_test_ids,
+    extract_failure_behavior,
+    match_command_to_acceptance_ids,
+    resolve_affected_acceptance_ids,
+)
 
 # 这些工具可直接或间接改变副本。命令也必须纳入扫描，才能发现脚本额外写入。
 _P4_AUDITED_TOOLS = {
@@ -181,7 +188,10 @@ def _repair_error(ctx: object, name: str, args: dict[str, Any]) -> str:
 
 def _command_result(ctx: object, call_id: str, result: Any) -> dict[str, Any] | None:
     """读取命令工具写入的终态；兼容中间件重试包装后丢失上下文的旧路径。"""
+    detail = getattr(ctx, "command_check_details", {}).pop(call_id, None)
     recorded = getattr(ctx, "command_results", {}).pop(call_id, None)
+    if detail is not None:
+        return detail
     if recorded is not None:
         return recorded
     content = _preview(result)
@@ -299,6 +309,32 @@ class EventBridgeMiddleware(AgentMiddleware):
                 self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": msg})
                 return ToolMessage(content=msg, name=name, tool_call_id=call_id, status="error")
 
+        # P5.3：按问题累计 3 轮上限；第 4 轮自动写入前强制拦截并暂停。
+        if ctx is not None and name in {"edit_file", "edit_files", "write_file", "append_file", "restore_file_backup"}:
+            dev_task_id = getattr(ctx, "dev_task_id", "") or ""
+            store = getattr(ctx, "runtime_store", None)
+            if dev_task_id and store is not None and hasattr(store, "begin_task_issue_fix"):
+                edited_paths = _extract_edited_code_paths(name, args)
+                todos_snap = ctx.plan_state.snapshot().get("todos", []) if hasattr(ctx, "plan_state") else []
+                aff_acc, _ = resolve_affected_acceptance_ids(todos_snap, edited_paths)
+                allowed_fix, block_msg, _ = store.begin_task_issue_fix(
+                    dev_task_id, acceptance_ids=aff_acc or None,
+                )
+                if not allowed_fix:
+                    ctx.write_blocked_reason = block_msg
+                    ctx.pause_reason = block_msg
+                    if getattr(ctx, "pause_event", None) is not None:
+                        ctx.pause_event.set()
+                    if plan_auth is not None and not getattr(plan_auth, "revoked", False):
+                        plan_auth.revoke(block_msg)
+                        if hasattr(store, "revoke_plan_authorization"):
+                            store.revoke_plan_authorization(
+                                plan_auth.authorization_id, status="revoked", reason=block_msg,
+                            )
+                    self._record_plan_receipt(ctx, name, ok=False, message=block_msg)
+                    self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": block_msg})
+                    return ToolMessage(content=block_msg, name=name, tool_call_id=call_id, status="error")
+
         try:
             event_args, preview_error = self._prepare_preview(ctx, name, call_id, args)
             if preview_error:
@@ -309,6 +345,11 @@ class EventBridgeMiddleware(AgentMiddleware):
             if decision != "allow":
                 rejected = self._await_approval(ctx, decision, name, call_id, event_args, session, raw_args=args)
                 if rejected is not None:
+                    if name == "run_command":
+                        self._record_command_acceptance_outcome(
+                            ctx, call_id=call_id, args=args,
+                            command_result={"status": "rejected", "exit_code": None, "output": str(rejected.content)},
+                        )
                     self._record_plan_receipt(ctx, name, ok=False, message=str(rejected.content))
                     return rejected
                 modified = getattr(ctx, "approval_modified_args", {}).pop(call_id, None)
@@ -366,6 +407,12 @@ class EventBridgeMiddleware(AgentMiddleware):
                 else:
                     result = handler(request)
             except Exception as exc:
+                if name == "run_command":
+                    cmd_status = "cancelled" if isinstance(exc, TaskCancelledError) else "failed"
+                    self._record_command_acceptance_outcome(
+                        ctx, call_id=call_id, args=args,
+                        command_result={"status": cmd_status, "exit_code": None, "output": f"{type(exc).__name__}: {exc}"},
+                    )
                 if (
                     session is not None
                     and name in {"edit_file", "edit_files", "run_command"}
@@ -407,20 +454,35 @@ class EventBridgeMiddleware(AgentMiddleware):
             })
             return result
 
-        cmd_ok = command_result is None or command_result.get("status") == "succeeded"
+        cmd_status = command_result.get("status") if command_result is not None else None
+        cmd_ok = command_result is None or cmd_status in {"succeeded", "passed"}
         self._reset_tool_failures(ctx)
         if ctx is not None:
-            if name in {"edit_file", "edit_files", "write_file"}:
+            if name in {"edit_file", "edit_files", "write_file", "append_file", "restore_file_backup"}:
                 code_paths = _extract_edited_code_paths(name, args)
+                all_changed = code_paths or ([args.get("path")] if isinstance(args.get("path"), str) else [])
                 if code_paths:
                     ctx.pending_verify_after_edit = True
                     ctx.verify_gate_reminded = False
                     for cp in code_paths:
                         if cp not in ctx.edited_code_files:
                             ctx.edited_code_files.append(cp)
-            elif name == "run_command" and command_result is not None and command_result.get("status") == "succeeded":
-                ctx.pending_verify_after_edit = False
-                ctx.verify_gate_reminded = False
+                if all_changed:
+                    self._invalidate_acceptance_after_change(ctx, [str(p) for p in all_changed if p])
+            elif name == "run_command" and command_result is not None:
+                self._record_command_acceptance_outcome(
+                    ctx, call_id=call_id, args=args, command_result=command_result,
+                )
+                before_d = command_result.get("before_digest") or ""
+                after_d = command_result.get("after_digest") or ""
+                if before_d and after_d and before_d != after_d:
+                    self._invalidate_acceptance_after_change(ctx, [])
+                if cmd_status in {"succeeded", "passed"}:
+                    if not (hasattr(ctx, "plan_state") and ctx.plan_state.blocking_acceptance_reasons(after_d)):
+                        ctx.pending_verify_after_edit = False
+                        ctx.verify_gate_reminded = False
+                else:
+                    ctx.pending_verify_after_edit = True
         self._record_plan_receipt(ctx, name, ok=cmd_ok, args=args)
         self._emit({
             "type": "tool.end",
@@ -675,12 +737,14 @@ class EventBridgeMiddleware(AgentMiddleware):
             session.attempts += 1
             session.edited_since_check = False
             status = command_result["status"]
-            if status == "succeeded":
+            if status in {"succeeded", "passed"}:
                 _close_repair(session, "succeeded", "检查通过，修复完成。")
             elif status == "timed_out":
                 _close_repair(session, "timed_out", "修复已停止：原检查命令超时。")
             elif status == "cancelled":
                 _close_repair(session, "cancelled", "修复已停止：用户取消了原检查。")
+            elif status == "skipped_or_empty":
+                _close_repair(session, "failed", "修复未完成：测试未运行实际用例或全部被跳过。")
             elif session.attempts >= 3:
                 _close_repair(session, "failed", "修复未完成：三次验证后原检查仍失败。")
         if getattr(ctx, "run_id", None):
@@ -693,6 +757,134 @@ class EventBridgeMiddleware(AgentMiddleware):
                 )
             except Exception:
                 logger.exception("无法保存修复检查状态：%s", ctx.run_id)
+
+    @staticmethod
+    def _invalidate_acceptance_after_change(ctx: object | None, changed_paths: list[str]) -> None:
+        """P5.2：代码或关键配置变更后，将相关或全部必验项证据置为待复验。"""
+        if ctx is None or not hasattr(ctx, "plan_state"):
+            return
+        todos = ctx.plan_state.snapshot().get("todos", [])
+        affected_ids, all_required = resolve_affected_acceptance_ids(todos, changed_paths)
+        reason = "源码或关键配置已修改，原验证结果已失效，须重新验证。"
+        ctx.plan_state.mark_acceptance_stale(
+            acceptance_ids=affected_ids or None,
+            all_required=all_required,
+            reason=reason,
+        )
+        dev_task_id = getattr(ctx, "dev_task_id", "") or ""
+        store = getattr(ctx, "runtime_store", None)
+        if dev_task_id and store is not None and hasattr(store, "mark_acceptance_checks_stale"):
+            store.mark_acceptance_checks_stale(
+                dev_task_id,
+                acceptance_ids=affected_ids or None,
+                all_required=all_required,
+                reason=reason,
+            )
+
+    @staticmethod
+    def _record_command_acceptance_outcome(
+        ctx: object | None,
+        *,
+        call_id: str,
+        args: dict[str, Any],
+        command_result: dict[str, Any],
+    ) -> None:
+        """P5.1/P5.2/P5.3：单独记录每项验收检查证据，并同步问题发现与修复轮次。"""
+        if ctx is None or not hasattr(ctx, "plan_state"):
+            return
+        argv = command_result.get("argv") or args.get("argv") or []
+        if not isinstance(argv, list) or not argv:
+            return
+        cwd = str(command_result.get("cwd") or args.get("cwd") or ".")
+        raw_status = str(command_result.get("status") or "failed")
+        norm_status = "passed" if raw_status in {"succeeded", "passed"} else raw_status
+        exit_code = command_result.get("exit_code")
+        output = str(command_result.get("output") or "")
+        code_digest = str(command_result.get("after_digest") or command_result.get("before_digest") or "")
+        if not code_digest:
+            ws = getattr(getattr(ctx, "isolated_copy", None), "copy_root", None) or getattr(ctx, "workspace", None)
+            code_digest, _ = compute_code_and_config_digest(ws)
+        summary = str(command_result.get("reason") or output[:300])
+
+        todos = ctx.plan_state.snapshot().get("todos", [])
+        matches, matched = match_command_to_acceptance_ids(todos, argv, cwd)
+        if not matched:
+            matches = [("general", "", False)]
+
+        dev_task_id = getattr(ctx, "dev_task_id", "") or ""
+        run_id = getattr(ctx, "run_id", "") or ""
+        ws_str = str(getattr(ctx, "workspace", "") or "")
+        store = getattr(ctx, "runtime_store", None)
+
+        for acc_id, step_id, required in matches:
+            ctx.plan_state.record_acceptance_evidence(
+                acceptance_id=acc_id,
+                step_id=step_id,
+                required=required,
+                code_digest=code_digest,
+                cwd=cwd,
+                argv=argv,
+                exit_code=exit_code,
+                status=norm_status,
+                summary=summary,
+            )
+            if dev_task_id and store is not None and hasattr(store, "record_acceptance_check"):
+                store.record_acceptance_check(
+                    task_id=dev_task_id,
+                    run_id=run_id,
+                    call_id=call_id,
+                    acceptance_id=acc_id,
+                    step_id=step_id,
+                    required=required,
+                    code_digest=code_digest,
+                    cwd=cwd,
+                    argv=argv,
+                    exit_code=exit_code,
+                    status=norm_status,
+                    summary=summary,
+                )
+            if dev_task_id and store is not None and hasattr(store, "complete_task_issue_verification"):
+                if norm_status == "passed":
+                    store.complete_task_issue_verification(
+                        dev_task_id, acceptance_id=acc_id, passed=True,
+                    )
+                elif norm_status in {"failed", "timed_out", "skipped_or_empty"}:
+                    test_ids = extract_failed_test_ids(argv, output)
+                    behavior = extract_failure_behavior(
+                        argv, norm_status, str(command_result.get("category") or ""),
+                    )
+                    for tid in test_ids:
+                        store.record_task_issue_discovery(
+                            task_id=dev_task_id,
+                            workspace=ws_str,
+                            acceptance_id=acc_id,
+                            failure_behavior=behavior,
+                            test_id=tid,
+                            error_summary=summary,
+                        )
+                    _, hit_limit = store.complete_task_issue_verification(
+                        dev_task_id,
+                        acceptance_id=acc_id,
+                        passed=False,
+                        failed_test_ids=test_ids,
+                        error_summary=summary,
+                    )
+                    if hit_limit:
+                        msg = (
+                            f"问题（验收项 {acc_id}）已累计 3 轮修复验证仍失败，"
+                            "已暂停任务并禁止第 4 轮自动写入；请人工接管处理。"
+                        )
+                        ctx.write_blocked_reason = msg
+                        ctx.pause_reason = msg
+                        if getattr(ctx, "pause_event", None) is not None:
+                            ctx.pause_event.set()
+                        plan_auth = getattr(ctx, "plan_authorization", None)
+                        if plan_auth is not None and not getattr(plan_auth, "revoked", False):
+                            plan_auth.revoke(msg)
+                            if hasattr(store, "revoke_plan_authorization"):
+                                store.revoke_plan_authorization(
+                                    plan_auth.authorization_id, status="revoked", reason=msg,
+                                )
 
     @staticmethod
     def _record_plan_receipt(ctx: object | None, name: str, *, ok: bool, message: str = "",

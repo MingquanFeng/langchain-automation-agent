@@ -496,10 +496,35 @@ class RuntimeStore:
                         delivery_blocked INTEGER NOT NULL DEFAULT 0,
                         delivery_block_reason TEXT NOT NULL DEFAULT '',
                         skipped_required_json TEXT NOT NULL DEFAULT '[]',
+                        used_model_calls INTEGER NOT NULL DEFAULT 0,
+                        used_tool_calls INTEGER NOT NULL DEFAULT 0,
+                        used_tokens INTEGER,
+                        used_duration_ms INTEGER NOT NULL DEFAULT 0,
+                        used_cost_usd REAL,
+                        cost_known INTEGER NOT NULL DEFAULT 0,
+                        budget_limits_json TEXT NOT NULL DEFAULT '{}',
+                        budget_exhausted INTEGER NOT NULL DEFAULT 0,
+                        budget_exhausted_reason TEXT NOT NULL DEFAULT '',
                         created_at REAL NOT NULL,
                         updated_at REAL NOT NULL
                     )"""
                 )
+                dev_task_columns = {
+                    row["name"] for row in connection.execute("PRAGMA table_info(dev_tasks)")
+                }
+                for name, definition in (
+                    ("used_model_calls", "INTEGER NOT NULL DEFAULT 0"),
+                    ("used_tool_calls", "INTEGER NOT NULL DEFAULT 0"),
+                    ("used_tokens", "INTEGER"),
+                    ("used_duration_ms", "INTEGER NOT NULL DEFAULT 0"),
+                    ("used_cost_usd", "REAL"),
+                    ("cost_known", "INTEGER NOT NULL DEFAULT 0"),
+                    ("budget_limits_json", "TEXT NOT NULL DEFAULT '{}'"),
+                    ("budget_exhausted", "INTEGER NOT NULL DEFAULT 0"),
+                    ("budget_exhausted_reason", "TEXT NOT NULL DEFAULT ''"),
+                ):
+                    if name not in dev_task_columns:
+                        connection.execute(f"ALTER TABLE dev_tasks ADD COLUMN {name} {definition}")
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS idx_dev_tasks_thread_ws "
                     "ON dev_tasks(thread_id, workspace, updated_at DESC)"
@@ -590,8 +615,138 @@ class RuntimeStore:
                     "CREATE INDEX IF NOT EXISTS idx_dev_file_changes_task "
                     "ON dev_file_changes(task_id, id DESC)"
                 )
+                # P5.1 / P5.2：按验收项单独记录每次检查的代码摘要、执行目录、命令、退出码、状态与失效标记。
                 connection.execute(
-                    "INSERT INTO runtime_metadata(key, value) VALUES ('schema_version', '3.2') "
+                    """CREATE TABLE IF NOT EXISTS acceptance_checks (
+                        check_id TEXT PRIMARY KEY,
+                        task_id TEXT NOT NULL,
+                        run_id TEXT NOT NULL,
+                        call_id TEXT NOT NULL DEFAULT '',
+                        acceptance_id TEXT NOT NULL,
+                        step_id TEXT NOT NULL DEFAULT '',
+                        required INTEGER NOT NULL DEFAULT 0,
+                        code_digest TEXT NOT NULL DEFAULT '',
+                        cwd TEXT NOT NULL DEFAULT '.',
+                        argv_json TEXT NOT NULL DEFAULT '[]',
+                        exit_code INTEGER,
+                        status TEXT NOT NULL,
+                        effective_passed INTEGER NOT NULL DEFAULT 0,
+                        summary TEXT NOT NULL DEFAULT '',
+                        checked_at REAL NOT NULL,
+                        UNIQUE(task_id, acceptance_id, cwd, argv_json)
+                    )"""
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_acceptance_checks_task "
+                    "ON acceptance_checks(task_id, checked_at DESC)"
+                )
+                # P5.3：按任务、稳定验收项、失败行为与测试标识持久化问题修复轮次（换报错与重启不重置）。
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS task_issues (
+                        issue_id TEXT PRIMARY KEY,
+                        task_id TEXT NOT NULL,
+                        workspace TEXT NOT NULL DEFAULT '',
+                        acceptance_id TEXT NOT NULL DEFAULT 'general',
+                        failure_behavior TEXT NOT NULL DEFAULT '',
+                        test_id TEXT NOT NULL DEFAULT '',
+                        rounds_used INTEGER NOT NULL DEFAULT 0,
+                        active_round INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL DEFAULT 'open',
+                        last_error_summary TEXT NOT NULL DEFAULT '',
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    )"""
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_task_issues_task "
+                    "ON task_issues(task_id, updated_at DESC)"
+                )
+                # P7.2：归档截图证据（独立于测试副本目录保存，清理副本后仍可回看）。
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS task_screenshots (
+                        shot_id TEXT PRIMARY KEY,
+                        task_id TEXT NOT NULL,
+                        run_id TEXT NOT NULL DEFAULT '',
+                        workspace TEXT NOT NULL DEFAULT '',
+                        acceptance_id TEXT NOT NULL DEFAULT 'general',
+                        phase TEXT NOT NULL DEFAULT 'verify',
+                        label TEXT NOT NULL DEFAULT '',
+                        window_scope TEXT NOT NULL DEFAULT 'target_test_window',
+                        status TEXT NOT NULL DEFAULT 'archived',
+                        needs_recapture INTEGER NOT NULL DEFAULT 0,
+                        sensitive_flagged INTEGER NOT NULL DEFAULT 0,
+                        source_path TEXT NOT NULL DEFAULT '',
+                        archived_path TEXT NOT NULL DEFAULT '',
+                        sha256 TEXT NOT NULL DEFAULT '',
+                        size_bytes INTEGER NOT NULL DEFAULT 0,
+                        created_at REAL NOT NULL
+                    )"""
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_task_screenshots_task "
+                    "ON task_screenshots(task_id, created_at DESC)"
+                )
+                # P7.2 / P7.4：归档交付报告（按原工作区与任务编号访问，区分验收通过、同步受阻和已交付）。
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS task_reports (
+                        task_id TEXT PRIMARY KEY,
+                        workspace TEXT NOT NULL DEFAULT '',
+                        title TEXT NOT NULL DEFAULT '',
+                        plan_version INTEGER NOT NULL DEFAULT 0,
+                        scope_version INTEGER NOT NULL DEFAULT 0,
+                        sync_state TEXT NOT NULL DEFAULT 'not_synced',
+                        sync_block_reason TEXT NOT NULL DEFAULT '',
+                        report_json TEXT NOT NULL DEFAULT '{}',
+                        report_md_path TEXT NOT NULL DEFAULT '',
+                        updated_at REAL NOT NULL
+                    )"""
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_task_reports_ws "
+                    "ON task_reports(workspace, updated_at DESC)"
+                )
+                # P7.3 / P7.4：同步批次与逐文件写入前后状态记录（支持写后核对、中断恢复与补记）。
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS sync_batches (
+                        sync_id TEXT PRIMARY KEY,
+                        task_id TEXT NOT NULL,
+                        workspace TEXT NOT NULL DEFAULT '',
+                        copy_root TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        source_git_before_json TEXT NOT NULL DEFAULT '{}',
+                        source_git_after_json TEXT NOT NULL DEFAULT '{}',
+                        conflicts_json TEXT NOT NULL DEFAULT '[]',
+                        error_message TEXT NOT NULL DEFAULT '',
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    )"""
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_sync_batches_task "
+                    "ON sync_batches(task_id, created_at DESC)"
+                )
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS sync_file_records (
+                        sync_id TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        task_id TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        source_before_sha256 TEXT,
+                        source_before_content TEXT,
+                        target_after_sha256 TEXT,
+                        actual_after_sha256 TEXT,
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        error_message TEXT NOT NULL DEFAULT '',
+                        updated_at REAL NOT NULL,
+                        PRIMARY KEY (sync_id, path)
+                    )"""
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_sync_file_records_task "
+                    "ON sync_file_records(task_id, updated_at DESC)"
+                )
+                connection.execute(
+                    "INSERT INTO runtime_metadata(key, value) VALUES ('schema_version', '3.4') "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
                 )
                 connection.execute(
@@ -1433,28 +1588,41 @@ class RuntimeStore:
         "model_provider, model_name"
     )
 
-    def list_runs(self, *, limit: int = 50, offset: int = 0, workspace: str | None = None) -> list[dict]:
+    def list_runs(
+        self, *, limit: int = 50, offset: int = 0, workspace: str | None = None,
+        started_after: float | None = None, started_before: float | None = None,
+    ) -> list[dict]:
         """按开始时间倒序分页读取运行历史。
 
         参数：
             limit：最多读取多少条；HTTP 层限制在 1 到 100。
-            offset：跳过的最新记录数。
+            offset：跳过日期和工作区筛选后的最新记录数。
+            started_after：可选的 UTC Unix 起点，包含边界。
+            started_before：可选的 UTC Unix 终点，不包含边界。
 
         返回：
             JSON 可序列化的运行记录列表，时间字段使用 UTC ISO 格式。
         """
         self.initialize()
         scope, params = self._run_scope(workspace)
+        conditions = [scope]
+        values: list[Any] = list(params)
+        if started_after is not None:
+            conditions.append("started_at >= ?")
+            values.append(started_after)
+        if started_before is not None:
+            conditions.append("started_at < ?")
+            values.append(started_before)
         with self._connect() as connection:
             rows = connection.execute(
                 f"""
                 SELECT {self._RUN_SELECT_COLUMNS}
                 FROM agent_runs
-                WHERE {scope}
+                WHERE {' AND '.join(conditions)}
                 ORDER BY started_at DESC, rowid DESC
                 LIMIT ? OFFSET ?
                 """,
-                (*params, limit, offset),
+                (*values, limit, offset),
             ).fetchall()
         return [self._serialize_run(row) for row in rows]
 
@@ -1758,6 +1926,14 @@ class RuntimeStore:
             )
             connection.execute(
                 "DELETE FROM plan_authorizations WHERE thread_id = ?",
+                (thread_id,),
+            )
+            connection.execute(
+                "DELETE FROM acceptance_checks WHERE task_id IN (SELECT task_id FROM dev_tasks WHERE thread_id = ?)",
+                (thread_id,),
+            )
+            connection.execute(
+                "DELETE FROM task_issues WHERE task_id IN (SELECT task_id FROM dev_tasks WHERE thread_id = ?)",
                 (thread_id,),
             )
             connection.execute("DELETE FROM dev_tasks WHERE thread_id = ?", (thread_id,))
@@ -2066,6 +2242,9 @@ class RuntimeStore:
             except ValueError:
                 return fallback
 
+        def _opt_col(col: str, default: Any = None) -> Any:
+            return row[col] if col in row.keys() else default
+
         return {
             "task_id": row["task_id"],
             "thread_id": row["thread_id"],
@@ -2080,6 +2259,15 @@ class RuntimeStore:
             "delivery_blocked": bool(row["delivery_blocked"]),
             "delivery_block_reason": row["delivery_block_reason"] or "",
             "skipped_required_steps": _load_json(row["skipped_required_json"], []),
+            "used_model_calls": int(_opt_col("used_model_calls", 0) or 0),
+            "used_tool_calls": int(_opt_col("used_tool_calls", 0) or 0),
+            "used_tokens": _opt_col("used_tokens", None),
+            "used_duration_ms": int(_opt_col("used_duration_ms", 0) or 0),
+            "used_cost_usd": _opt_col("used_cost_usd", None),
+            "cost_known": bool(_opt_col("cost_known", 0)),
+            "budget_limits": _load_json(_opt_col("budget_limits_json", "{}"), {}),
+            "budget_exhausted": bool(_opt_col("budget_exhausted", 0)),
+            "budget_exhausted_reason": _opt_col("budget_exhausted_reason", "") or "",
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -2578,6 +2766,420 @@ class RuntimeStore:
             "acceptance_ids": json.loads(row["acceptance_ids_json"]),
         } for row in rows]
 
+    def record_acceptance_check(
+        self,
+        *,
+        task_id: str,
+        run_id: str,
+        call_id: str = "",
+        acceptance_id: str,
+        step_id: str = "",
+        required: bool = False,
+        code_digest: str = "",
+        cwd: str = ".",
+        argv: list[str],
+        exit_code: int | None,
+        status: str,
+        summary: str = "",
+        checked_at: float | None = None,
+    ) -> dict[str, Any]:
+        """P5.1/P5.2：按验收项保存单次检查证据（含代码摘要、目录、命令、退出码、状态与时间）。"""
+        self.initialize()
+        now = checked_at if checked_at is not None else time.time()
+        norm_cwd = (cwd or ".").strip() or "."
+        argv_json = json.dumps(list(argv), ensure_ascii=False)
+        effective_passed = 1 if status == "passed" else 0
+        check_id = f"chk-{uuid.uuid4().hex[:10]}"
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO acceptance_checks(
+                    check_id, task_id, run_id, call_id, acceptance_id, step_id,
+                    required, code_digest, cwd, argv_json, exit_code, status,
+                    effective_passed, summary, checked_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id, acceptance_id, cwd, argv_json) DO UPDATE SET
+                    run_id = excluded.run_id,
+                    call_id = excluded.call_id,
+                    step_id = excluded.step_id,
+                    required = MAX(acceptance_checks.required, excluded.required),
+                    code_digest = excluded.code_digest,
+                    exit_code = excluded.exit_code,
+                    status = excluded.status,
+                    effective_passed = excluded.effective_passed,
+                    summary = excluded.summary,
+                    checked_at = excluded.checked_at
+                """,
+                (
+                    check_id, task_id, run_id, call_id, acceptance_id, step_id,
+                    int(bool(required)), code_digest, norm_cwd, argv_json, exit_code,
+                    status, effective_passed, redact_sensitive_text(summary or ""), now,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM acceptance_checks WHERE task_id = ? AND acceptance_id = ? AND cwd = ? AND argv_json = ?",
+                (task_id, acceptance_id, norm_cwd, argv_json),
+            ).fetchone()
+        return self._serialize_acceptance_check(row) if row is not None else {}
+
+    def mark_acceptance_checks_stale(
+        self,
+        task_id: str,
+        *,
+        acceptance_ids: list[str] | None = None,
+        all_required: bool = False,
+        reason: str = "源码或关键配置已修改，原验证结果已失效，须重新验证。",
+    ) -> int:
+        """P5.2：代码变更后将相关或全部必验项证据置为待复验（stale）。"""
+        if not task_id:
+            return 0
+        self.initialize()
+        with self._connect() as connection:
+            if all_required or not acceptance_ids:
+                cursor = connection.execute(
+                    """
+                    UPDATE acceptance_checks
+                    SET status = 'stale', effective_passed = 0, summary = ?
+                    WHERE task_id = ? AND status = 'passed'
+                    """,
+                    (redact_sensitive_text(reason), task_id),
+                )
+            else:
+                placeholders = ",".join("?" for _ in acceptance_ids)
+                cursor = connection.execute(
+                    f"""
+                    UPDATE acceptance_checks
+                    SET status = 'stale', effective_passed = 0, summary = ?
+                    WHERE task_id = ? AND acceptance_id IN ({placeholders}) AND status = 'passed'
+                    """,
+                    (redact_sensitive_text(reason), task_id, *acceptance_ids),
+                )
+            return cursor.rowcount
+
+    def list_acceptance_checks(
+        self,
+        task_id: str,
+        *,
+        workspace: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """读取任务下按验收项记录的全部检查证据。"""
+        if not task_id:
+            return []
+        self.initialize()
+        if workspace is not None and self.get_dev_task(task_id, workspace=workspace) is None:
+            return []
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM acceptance_checks WHERE task_id = ? ORDER BY checked_at DESC",
+                (task_id,),
+            ).fetchall()
+        return [self._serialize_acceptance_check(row) for row in rows]
+
+    @staticmethod
+    def _serialize_acceptance_check(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            argv = json.loads(row["argv_json"] or "[]")
+        except ValueError:
+            argv = []
+        return {
+            "check_id": row["check_id"],
+            "task_id": row["task_id"],
+            "run_id": row["run_id"],
+            "call_id": row["call_id"],
+            "acceptance_id": row["acceptance_id"],
+            "step_id": row["step_id"],
+            "required": bool(row["required"]),
+            "code_digest": row["code_digest"],
+            "cwd": row["cwd"],
+            "argv": argv,
+            "exit_code": row["exit_code"],
+            "status": row["status"],
+            "effective_passed": bool(row["effective_passed"]),
+            "summary": row["summary"] or "",
+            "checked_at": row["checked_at"],
+        }
+
+    def record_task_issue_discovery(
+        self,
+        *,
+        task_id: str,
+        workspace: str = "",
+        acceptance_id: str = "general",
+        failure_behavior: str = "check_failure",
+        test_id: str = "unknown",
+        error_summary: str = "",
+    ) -> dict[str, Any]:
+        """P5.3：首次发现问题时登记（不计修复轮次）；若已存在则保留既有轮次，换报错不重置。"""
+        from agent.verification import build_issue_id
+
+        self.initialize()
+        issue_id = build_issue_id(
+            task_id=task_id,
+            acceptance_id=acceptance_id,
+            failure_behavior=failure_behavior,
+            test_id=test_id,
+        )
+        now = time.time()
+        summary = redact_sensitive_text(error_summary or "")[:500]
+        with self._connect() as connection:
+            existing = connection.execute(
+                "SELECT * FROM task_issues WHERE issue_id = ?",
+                (issue_id,),
+            ).fetchone()
+            if existing is None:
+                connection.execute(
+                    """
+                    INSERT INTO task_issues(
+                        issue_id, task_id, workspace, acceptance_id, failure_behavior,
+                        test_id, rounds_used, active_round, status, last_error_summary,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 'open', ?, ?, ?)
+                    """,
+                    (issue_id, task_id, workspace or "", acceptance_id or "general",
+                     failure_behavior or "check_failure", test_id or "unknown", summary, now, now),
+                )
+            else:
+                # 若之前已解决后再次复发，重新打开但保留累计 rounds_used；换报错不重置。
+                next_status = existing["status"]
+                if next_status == "resolved":
+                    next_status = "exhausted" if int(existing["rounds_used"]) >= 3 else "open"
+                connection.execute(
+                    """
+                    UPDATE task_issues
+                    SET status = ?, last_error_summary = ?, updated_at = ?
+                    WHERE issue_id = ?
+                    """,
+                    (next_status, summary, now, issue_id),
+                )
+            row = connection.execute(
+                "SELECT * FROM task_issues WHERE issue_id = ?", (issue_id,),
+            ).fetchone()
+        return dict(row) if row is not None else {}
+
+    def begin_task_issue_fix(
+        self,
+        task_id: str,
+        *,
+        acceptance_ids: list[str] | None = None,
+    ) -> tuple[bool, str, list[dict[str, Any]]]:
+        """P5.3：开始修改时登记修复轮次；若任一关联问题已满 3 轮则禁止第四轮自动写入。"""
+        if not task_id:
+            return True, "", []
+        self.initialize()
+        now = time.time()
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM task_issues WHERE task_id = ? AND status != 'resolved' ORDER BY created_at ASC",
+                (task_id,),
+            ).fetchall()
+            if not rows:
+                return True, "", []
+            targets = rows
+            if acceptance_ids:
+                scoped = [r for r in rows if r["acceptance_id"] in acceptance_ids]
+                if scoped:
+                    targets = scoped
+            exhausted = [
+                r for r in targets
+                if r["status"] == "exhausted" or int(r["rounds_used"]) >= 3
+            ]
+            if exhausted:
+                first = exhausted[0]
+                return (
+                    False,
+                    f"问题（验收项 {first['acceptance_id']} / {first['test_id']}）已累计 3 轮修复仍未通过，"
+                    "已暂停任务并禁止第 4 轮自动写入；请人工接管处理。",
+                    [dict(r) for r in exhausted],
+                )
+            updated: list[dict[str, Any]] = []
+            for row in targets:
+                if row["status"] == "fixing" and int(row["active_round"]) > 0:
+                    updated.append(dict(row))
+                    continue
+                next_round = int(row["rounds_used"]) + 1
+                connection.execute(
+                    """
+                    UPDATE task_issues
+                    SET active_round = ?, status = 'fixing', updated_at = ?
+                    WHERE issue_id = ?
+                    """,
+                    (next_round, now, row["issue_id"]),
+                )
+                refreshed = connection.execute(
+                    "SELECT * FROM task_issues WHERE issue_id = ?", (row["issue_id"],),
+                ).fetchone()
+                if refreshed is not None:
+                    updated.append(dict(refreshed))
+            return True, "", updated
+
+    def complete_task_issue_verification(
+        self,
+        task_id: str,
+        *,
+        acceptance_id: str,
+        passed: bool,
+        failed_test_ids: list[str] | None = None,
+        error_summary: str = "",
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """P5.3：复验使用同一轮；通过则标记 resolved，失败则结算本轮并检查是否达 3 轮上限。
+
+        返回：(更新后的问题列表, 是否有问题达到 3 轮上限需要暂停)。
+        """
+        if not task_id:
+            return [], False
+        self.initialize()
+        now = time.time()
+        summary = redact_sensitive_text(error_summary or "")[:500]
+        hit_limit = False
+        updated: list[dict[str, Any]] = []
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM task_issues WHERE task_id = ? AND acceptance_id = ? AND status != 'resolved'",
+                (task_id, acceptance_id or "general"),
+            ).fetchall()
+            for row in rows:
+                active = int(row["active_round"] or 0)
+                rounds_used = int(row["rounds_used"] or 0)
+                if passed:
+                    final_rounds = max(rounds_used, active)
+                    connection.execute(
+                        """
+                        UPDATE task_issues
+                        SET rounds_used = ?, active_round = 0, status = 'resolved', updated_at = ?
+                        WHERE issue_id = ?
+                        """,
+                        (final_rounds, now, row["issue_id"]),
+                    )
+                else:
+                    # 只有本轮实际开始过修改（active > 0）才结算该轮；首次发现或未修改的失败不额外加轮
+                    if failed_test_ids and row["test_id"] not in failed_test_ids:
+                        continue
+                    final_rounds = max(rounds_used, active) if active > 0 else rounds_used
+                    if final_rounds >= 3:
+                        next_status = "exhausted"
+                        hit_limit = True
+                    elif active > 0:
+                        next_status = "verified_failed"
+                    else:
+                        next_status = row["status"]
+                    connection.execute(
+                        """
+                        UPDATE task_issues
+                        SET rounds_used = ?, active_round = 0, status = ?,
+                            last_error_summary = CASE WHEN ? != '' THEN ? ELSE last_error_summary END,
+                            updated_at = ?
+                        WHERE issue_id = ?
+                        """,
+                        (final_rounds, next_status, summary, summary, now, row["issue_id"]),
+                    )
+                refreshed = connection.execute(
+                    "SELECT * FROM task_issues WHERE issue_id = ?", (row["issue_id"],),
+                ).fetchone()
+                if refreshed is not None:
+                    updated.append(dict(refreshed))
+        return updated, hit_limit
+
+    def list_task_issues(
+        self,
+        task_id: str,
+        *,
+        workspace: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """列出任务下全部问题及其累计修复轮次。"""
+        if not task_id:
+            return []
+        self.initialize()
+        if workspace is not None and self.get_dev_task(task_id, workspace=workspace) is None:
+            return []
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM task_issues WHERE task_id = ? ORDER BY created_at ASC",
+                (task_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def accumulate_dev_task_usage(
+        self,
+        task_id: str,
+        *,
+        model_calls: int = 0,
+        tool_calls: int = 0,
+        tokens: int | None = None,
+        duration_ms: int = 0,
+        cost_usd: float | None = None,
+        cost_known: bool = False,
+        budget_limits: dict[str, Any] | None = None,
+        exhausted: bool = False,
+        exhausted_reason: str = "",
+    ) -> dict[str, Any] | None:
+        """P5.4：跨探索与续跑累计任务级运行时间、模型/工具调用、Token 与费用。"""
+        if not task_id:
+            return None
+        self.initialize()
+        now = time.time()
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM dev_tasks WHERE task_id = ?", (task_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            prev_tokens = row["used_tokens"]
+            if prev_tokens is None and int(row["used_model_calls"] or 0) > 0:
+                next_tokens = None
+            elif tokens is None and model_calls > 0:
+                next_tokens = None
+            else:
+                next_tokens = int(prev_tokens or 0) + int(tokens or 0)
+
+            prev_cost = row["used_cost_usd"]
+            prev_known = bool(row["cost_known"])
+            if int(row["used_model_calls"] or 0) == 0 and prev_cost is None:
+                next_cost = float(cost_usd) if cost_known and cost_usd is not None else None
+                next_known = bool(cost_known and cost_usd is not None)
+            elif prev_known and cost_known and prev_cost is not None and cost_usd is not None:
+                next_cost = float(prev_cost) + float(cost_usd)
+                next_known = True
+            else:
+                next_cost = None
+                next_known = False
+
+            limits_json = (
+                json.dumps(budget_limits, ensure_ascii=False, sort_keys=True)
+                if budget_limits is not None
+                else (row["budget_limits_json"] or "{}")
+            )
+            connection.execute(
+                """
+                UPDATE dev_tasks
+                SET used_model_calls = used_model_calls + ?,
+                    used_tool_calls = used_tool_calls + ?,
+                    used_tokens = ?,
+                    used_duration_ms = used_duration_ms + ?,
+                    used_cost_usd = ?,
+                    cost_known = ?,
+                    budget_limits_json = ?,
+                    budget_exhausted = CASE WHEN ? = 1 THEN 1 ELSE budget_exhausted END,
+                    budget_exhausted_reason = CASE WHEN ? != '' THEN ? ELSE budget_exhausted_reason END,
+                    updated_at = ?
+                WHERE task_id = ?
+                """,
+                (
+                    int(model_calls),
+                    int(tool_calls),
+                    next_tokens,
+                    int(duration_ms),
+                    next_cost,
+                    int(next_known),
+                    limits_json,
+                    int(bool(exhausted)),
+                    exhausted_reason,
+                    exhausted_reason,
+                    now,
+                    task_id,
+                ),
+            )
+        return self.get_dev_task(task_id)
+
     def record_artifact(
         self,
         *,
@@ -2632,6 +3234,489 @@ class RuntimeStore:
                 (workspace, limit, offset),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    # ---------- P7：恢复、归档证据与安全同步存储方法 ----------
+
+    def list_dev_tasks(
+        self,
+        *,
+        workspace: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """按工作区列出开发任务（按更新时间倒序）。"""
+        self.initialize()
+        with self._connect() as connection:
+            if workspace is not None:
+                rows = connection.execute(
+                    "SELECT * FROM dev_tasks WHERE workspace = ? ORDER BY updated_at DESC LIMIT ?",
+                    (workspace, limit),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM dev_tasks ORDER BY updated_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [self._serialize_dev_task(row) for row in rows]
+
+    def get_latest_plan_authorization(
+        self,
+        task_id: str,
+        *,
+        workspace: str | None = None,
+    ) -> dict[str, Any] | None:
+        """读取任务最新一条计划授权记录。"""
+        if not task_id:
+            return None
+        self.initialize()
+        with self._connect() as connection:
+            if workspace is not None:
+                row = connection.execute(
+                    "SELECT * FROM plan_authorizations WHERE task_id = ? AND workspace = ? "
+                    "ORDER BY approved_at DESC LIMIT 1",
+                    (task_id, workspace),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT * FROM plan_authorizations WHERE task_id = ? "
+                    "ORDER BY approved_at DESC LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+        if row is None:
+            return None
+        return self.get_plan_authorization(row["authorization_id"], workspace=workspace)
+
+    def list_commands_for_task(self, task_id: str) -> list[dict[str, Any]]:
+        """读取任务关联的全部命令执行审计记录（按时间升序）。"""
+        if not task_id:
+            return []
+        self.initialize()
+        with self._connect() as connection:
+            run_rows = connection.execute(
+                "SELECT run_id FROM agent_runs WHERE dev_task_id = ?",
+                (task_id,),
+            ).fetchall()
+            run_ids = [r["run_id"] for r in run_rows]
+            if not run_ids:
+                return []
+            placeholders = ",".join("?" for _ in run_ids)
+            rows = connection.execute(
+                f"SELECT * FROM command_executions WHERE run_id IN ({placeholders}) ORDER BY id ASC",
+                tuple(run_ids),
+            ).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                argv = json.loads(row["argv"] or "[]")
+            except ValueError:
+                argv = []
+            result.append({
+                "run_id": row["run_id"],
+                "call_id": row["call_id"],
+                "category": row["category"],
+                "argv": argv,
+                "cwd": row["cwd"],
+                "status": row["status"],
+                "exit_code": row["exit_code"],
+                "output_summary": row["output_summary"] or "",
+                "started_at": row["started_at"],
+                "finished_at": row["finished_at"],
+            })
+        return result
+
+    def record_task_screenshot(
+        self,
+        *,
+        shot_id: str,
+        task_id: str,
+        run_id: str = "",
+        workspace: str = "",
+        acceptance_id: str = "general",
+        phase: str = "verify",
+        label: str = "",
+        window_scope: str = "target_test_window",
+        status: str = "archived",
+        needs_recapture: bool = False,
+        sensitive_flagged: bool = False,
+        source_path: str = "",
+        archived_path: str = "",
+        sha256: str = "",
+        size_bytes: int = 0,
+    ) -> dict[str, Any]:
+        """P7.2：保存或更新归档截图元数据。"""
+        self.initialize()
+        now = time.time()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO task_screenshots(
+                    shot_id, task_id, run_id, workspace, acceptance_id, phase, label,
+                    window_scope, status, needs_recapture, sensitive_flagged,
+                    source_path, archived_path, sha256, size_bytes, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(shot_id) DO UPDATE SET
+                    run_id = excluded.run_id,
+                    acceptance_id = excluded.acceptance_id,
+                    phase = excluded.phase,
+                    label = excluded.label,
+                    window_scope = excluded.window_scope,
+                    status = excluded.status,
+                    needs_recapture = excluded.needs_recapture,
+                    sensitive_flagged = excluded.sensitive_flagged,
+                    source_path = excluded.source_path,
+                    archived_path = excluded.archived_path,
+                    sha256 = excluded.sha256,
+                    size_bytes = excluded.size_bytes,
+                    created_at = excluded.created_at
+                """,
+                (
+                    shot_id, task_id, run_id, workspace or "", acceptance_id or "general",
+                    phase or "verify", redact_sensitive_text(label or ""),
+                    window_scope or "target_test_window", status,
+                    int(bool(needs_recapture)), int(bool(sensitive_flagged)),
+                    source_path, archived_path, sha256, int(size_bytes), now,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM task_screenshots WHERE shot_id = ?", (shot_id,),
+            ).fetchone()
+        return self._serialize_task_screenshot(row) if row is not None else {}
+
+    @staticmethod
+    def _serialize_task_screenshot(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "shot_id": row["shot_id"],
+            "task_id": row["task_id"],
+            "run_id": row["run_id"],
+            "workspace": row["workspace"],
+            "acceptance_id": row["acceptance_id"],
+            "phase": row["phase"],
+            "label": row["label"],
+            "window_scope": row["window_scope"],
+            "status": row["status"],
+            "needs_recapture": bool(row["needs_recapture"]),
+            "sensitive_flagged": bool(row["sensitive_flagged"]),
+            "source_path": row["source_path"],
+            "archived_path": row["archived_path"],
+            "sha256": row["sha256"],
+            "size_bytes": int(row["size_bytes"] or 0),
+            "created_at": row["created_at"],
+        }
+
+    def list_task_screenshots(
+        self,
+        task_id: str,
+        *,
+        workspace: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """按任务列出归档截图（支持工作区隔离）。"""
+        if not task_id:
+            return []
+        self.initialize()
+        if workspace is not None and self.get_dev_task(task_id, workspace=workspace) is None:
+            return []
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM task_screenshots WHERE task_id = ? ORDER BY created_at ASC",
+                (task_id,),
+            ).fetchall()
+        return [self._serialize_task_screenshot(row) for row in rows]
+
+    def get_task_screenshot(
+        self,
+        task_id: str,
+        shot_id: str,
+        *,
+        workspace: str | None = None,
+    ) -> dict[str, Any] | None:
+        """读取单条归档截图元数据。"""
+        self.initialize()
+        if workspace is not None and self.get_dev_task(task_id, workspace=workspace) is None:
+            return None
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM task_screenshots WHERE task_id = ? AND shot_id = ?",
+                (task_id, shot_id),
+            ).fetchone()
+        return self._serialize_task_screenshot(row) if row is not None else None
+
+    def upsert_task_report(
+        self,
+        *,
+        task_id: str,
+        workspace: str,
+        title: str,
+        plan_version: int,
+        scope_version: int,
+        sync_state: str,
+        sync_block_reason: str = "",
+        report: dict[str, Any],
+        report_md_path: str = "",
+    ) -> dict[str, Any]:
+        """P7.2 / P7.4：持久化归档任务报告。"""
+        self.initialize()
+        now = time.time()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO task_reports(
+                    task_id, workspace, title, plan_version, scope_version,
+                    sync_state, sync_block_reason, report_json, report_md_path, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    workspace = excluded.workspace,
+                    title = excluded.title,
+                    plan_version = excluded.plan_version,
+                    scope_version = excluded.scope_version,
+                    sync_state = excluded.sync_state,
+                    sync_block_reason = excluded.sync_block_reason,
+                    report_json = excluded.report_json,
+                    report_md_path = excluded.report_md_path,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    task_id,
+                    workspace or "",
+                    redact_sensitive_text(title or "开发任务"),
+                    int(plan_version),
+                    int(scope_version),
+                    sync_state,
+                    redact_sensitive_text(sync_block_reason or ""),
+                    json.dumps(report, ensure_ascii=False),
+                    report_md_path,
+                    now,
+                ),
+            )
+        return self.get_task_report(task_id, workspace=workspace) or {}
+
+    def get_task_report(
+        self,
+        task_id: str,
+        *,
+        workspace: str | None = None,
+    ) -> dict[str, Any] | None:
+        """按原工作区与任务编号读取归档报告。"""
+        self.initialize()
+        with self._connect() as connection:
+            if workspace is not None:
+                row = connection.execute(
+                    "SELECT * FROM task_reports WHERE task_id = ? AND workspace = ?",
+                    (task_id, workspace),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT * FROM task_reports WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+        if row is None:
+            return None
+        try:
+            report_data = json.loads(row["report_json"] or "{}")
+        except ValueError:
+            report_data = {}
+        return {
+            "task_id": row["task_id"],
+            "workspace": row["workspace"],
+            "title": row["title"],
+            "plan_version": row["plan_version"],
+            "scope_version": row["scope_version"],
+            "sync_state": row["sync_state"],
+            "sync_block_reason": row["sync_block_reason"] or "",
+            "report": report_data,
+            "report_md_path": row["report_md_path"] or "",
+            "updated_at": row["updated_at"],
+        }
+
+    def create_sync_batch(
+        self,
+        *,
+        sync_id: str,
+        task_id: str,
+        workspace: str,
+        copy_root: str,
+        source_git_before: dict[str, Any],
+        files: list[dict[str, Any]],
+        status: str = "applying",
+    ) -> None:
+        """P7.4：创建同步批次并先记录每个文件的写前状态。"""
+        self.initialize()
+        now = time.time()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO sync_batches(
+                    sync_id, task_id, workspace, copy_root, status,
+                    source_git_before_json, source_git_after_json, conflicts_json,
+                    error_message, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, '{}', '[]', '', ?, ?)
+                """,
+                (
+                    sync_id, task_id, workspace or "", copy_root or "", status,
+                    json.dumps(source_git_before, ensure_ascii=False), now, now,
+                ),
+            )
+            for item in files:
+                connection.execute(
+                    """
+                    INSERT INTO sync_file_records(
+                        sync_id, path, task_id, kind, source_before_sha256,
+                        source_before_content, target_after_sha256, actual_after_sha256,
+                        status, error_message, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'pending', '', ?)
+                    """,
+                    (
+                        sync_id,
+                        item["path"],
+                        task_id,
+                        item["kind"],
+                        item.get("source_before_sha256"),
+                        item.get("source_before_content"),
+                        item.get("target_after_sha256"),
+                        now,
+                    ),
+                )
+
+    def update_sync_file_record(
+        self,
+        sync_id: str,
+        path: str,
+        *,
+        status: str,
+        actual_after_sha256: str | None = None,
+        error_message: str = "",
+    ) -> None:
+        """P7.4：更新同步批次中单文件的写入/核对/回滚状态。"""
+        self.initialize()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE sync_file_records
+                SET status = ?,
+                    actual_after_sha256 = COALESCE(?, actual_after_sha256),
+                    error_message = ?,
+                    updated_at = ?
+                WHERE sync_id = ? AND path = ?
+                """,
+                (status, actual_after_sha256, error_message, time.time(), sync_id, path),
+            )
+
+    def update_sync_batch(
+        self,
+        sync_id: str,
+        *,
+        status: str,
+        source_git_after: dict[str, Any] | None = None,
+        conflicts: list[dict[str, Any]] | None = None,
+        error_message: str = "",
+    ) -> None:
+        """P7.4：更新同步批次状态与写后暂存区核对结果。"""
+        self.initialize()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE sync_batches
+                SET status = ?,
+                    source_git_after_json = COALESCE(?, source_git_after_json),
+                    conflicts_json = COALESCE(?, conflicts_json),
+                    error_message = ?,
+                    updated_at = ?
+                WHERE sync_id = ?
+                """,
+                (
+                    status,
+                    json.dumps(source_git_after, ensure_ascii=False) if source_git_after is not None else None,
+                    json.dumps(conflicts, ensure_ascii=False) if conflicts is not None else None,
+                    redact_sensitive_text(error_message or ""),
+                    time.time(),
+                    sync_id,
+                ),
+            )
+
+    def get_sync_batch(self, sync_id: str) -> dict[str, Any] | None:
+        """读取单次同步批次及其全部文件状态。"""
+        self.initialize()
+        with self._connect() as connection:
+            batch = connection.execute(
+                "SELECT * FROM sync_batches WHERE sync_id = ?", (sync_id,),
+            ).fetchone()
+            if batch is None:
+                return None
+            files = connection.execute(
+                "SELECT * FROM sync_file_records WHERE sync_id = ? ORDER BY path ASC",
+                (sync_id,),
+            ).fetchall()
+        return self._serialize_sync_batch(batch, files)
+
+    def list_sync_batches(
+        self,
+        *,
+        task_id: str | None = None,
+        workspace: str | None = None,
+        statuses: tuple[str, ...] | None = None,
+    ) -> list[dict[str, Any]]:
+        """按任务、工作区或状态列出同步批次。"""
+        self.initialize()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if task_id is not None:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if workspace is not None:
+            clauses.append("workspace = ?")
+            params.append(workspace)
+        if statuses:
+            placeholders = ",".join("?" for _ in statuses)
+            clauses.append(f"status IN ({placeholders})")
+            params.extend(statuses)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect() as connection:
+            batches = connection.execute(
+                f"SELECT * FROM sync_batches {where} ORDER BY created_at DESC",
+                tuple(params),
+            ).fetchall()
+            result: list[dict[str, Any]] = []
+            for batch in batches:
+                files = connection.execute(
+                    "SELECT * FROM sync_file_records WHERE sync_id = ? ORDER BY path ASC",
+                    (batch["sync_id"],),
+                ).fetchall()
+                result.append(self._serialize_sync_batch(batch, files))
+        return result
+
+    @staticmethod
+    def _serialize_sync_batch(batch: sqlite3.Row, files: list[sqlite3.Row]) -> dict[str, Any]:
+        def _load(raw: str | None, fallback: Any) -> Any:
+            try:
+                return json.loads(raw) if raw else fallback
+            except ValueError:
+                return fallback
+
+        return {
+            "sync_id": batch["sync_id"],
+            "task_id": batch["task_id"],
+            "workspace": batch["workspace"],
+            "copy_root": batch["copy_root"],
+            "status": batch["status"],
+            "source_git_before": _load(batch["source_git_before_json"], {}),
+            "source_git_after": _load(batch["source_git_after_json"], {}),
+            "conflicts": _load(batch["conflicts_json"], []),
+            "error_message": batch["error_message"] or "",
+            "created_at": batch["created_at"],
+            "updated_at": batch["updated_at"],
+            "files": [
+                {
+                    "path": f["path"],
+                    "kind": f["kind"],
+                    "source_before_sha256": f["source_before_sha256"],
+                    "source_before_content": f["source_before_content"],
+                    "target_after_sha256": f["target_after_sha256"],
+                    "actual_after_sha256": f["actual_after_sha256"],
+                    "status": f["status"],
+                    "error_message": f["error_message"] or "",
+                    "updated_at": f["updated_at"],
+                }
+                for f in files
+            ],
+        }
 
 
 # ============================================================

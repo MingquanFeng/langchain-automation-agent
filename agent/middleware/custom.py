@@ -124,23 +124,29 @@ class TaskGateMiddleware(AgentMiddleware):
                     and not getattr(ctx, "verify_gate_reminded", False)
                 )
             else:
+                blocking_acc = ctx.plan_state.blocking_acceptance_reasons() if hasattr(ctx, "plan_state") else []
                 should_gate = (
                     getattr(ctx, "verify_after_edit", False)
-                    and getattr(ctx, "pending_verify_after_edit", False)
+                    and (getattr(ctx, "pending_verify_after_edit", False) or bool(blocking_acc))
                     and not getattr(ctx, "verify_gate_reminded", False)
                 )
             if exec_mode != "readonly" and can_run_check and should_gate:
                 ctx.verify_gate_reminded = True
-                files_hint = "、".join(getattr(ctx, "edited_code_files", [])[-5:]) or "源码文件"
+                blocking_acc = ctx.plan_state.blocking_acceptance_reasons() if hasattr(ctx, "plan_state") else []
+                if blocking_acc and not getattr(ctx, "pending_verify_after_edit", False):
+                    detail = "；".join(blocking_acc[:3])
+                    gate_msg = (
+                        f"[验收检查未通过/待复验闸门] {detail}。"
+                        "无关命令成功或文件存在不能清除失败，请先运行对应检查并确认实际用例通过后再总结。"
+                    )
+                else:
+                    files_hint = "、".join(getattr(ctx, "edited_code_files", [])[-5:]) or "源码文件"
+                    gate_msg = (
+                        f"[改后验证闸门] 你刚刚修改了 {files_hint}，但尚未运行并观察到检查通过结果。"
+                        "请先调用 `run_command` 运行对应的单元测试或静态检查，确认通过后再总结交付。"
+                    )
                 return {
-                    "messages": [
-                        HumanMessage(
-                            content=(
-                                f"[改后验证闸门] 你刚刚修改了 {files_hint}，但尚未运行并观察到检查通过结果。"
-                                "请先调用 `run_command` 运行对应的单元测试或静态检查，确认通过后再总结交付。"
-                            )
-                        )
-                    ],
+                    "messages": [HumanMessage(content=gate_msg)],
                     "jump_to": "model",
                 }
             return None
@@ -492,6 +498,43 @@ class ContextInjectionMiddleware(AgentMiddleware):
             except Exception:
                 logger.exception("读取工作区知识索引失败，本轮跳过注入")
         extra += ctx.plan_state.consume_prompt_guidance()
+        # P5：注入验收检查状态、问题修复轮次与任务预算剩余量，避免模型盲目重跑或越界写入。
+        if ctx.plan_state.acceptance_checks or getattr(ctx, "dev_task_id", ""):
+            p5_lines: list[str] = []
+            if ctx.plan_state.acceptance_checks:
+                checks_text = "；".join(
+                    f"{ev.get('acceptance_id')}[{ev.get('status')}]"
+                    for ev in list(ctx.plan_state.acceptance_checks.values())[-8:]
+                )
+                p5_lines.append(f"验收检查状态：{checks_text}")
+            store = getattr(ctx, "runtime_store", None)
+            if getattr(ctx, "dev_task_id", "") and store is not None and hasattr(store, "list_task_issues"):
+                issues = [
+                    iss for iss in store.list_task_issues(ctx.dev_task_id)
+                    if iss.get("status") != "resolved"
+                ]
+                if issues:
+                    issue_text = "；".join(
+                        f"{iss['acceptance_id']}/{iss['test_id']}(已用 {iss['rounds_used']}/3 轮, {iss['status']})"
+                        for iss in issues[:5]
+                    )
+                    p5_lines.append(f"待修复问题轮次：{issue_text}")
+            if getattr(ctx, "dev_task_id", "") or ctx.plan_state.todos:
+                b = ctx.task_budget_summary()
+                rem = b["remaining"]
+                cost_label = (
+                    f"已用 ${b['used']['cost_usd']:.4f}"
+                    if b["cost_status"] == "known" and b["used"]["cost_usd"] is not None
+                    else "费用未知"
+                )
+                p5_lines.append(
+                    f"任务总预算剩余：模型 {rem['model_calls']}/{b['max_model_calls']} 次、"
+                    f"工具 {rem['tool_calls']}/{b['max_tool_calls']} 次、"
+                    f"Token {rem['tokens'] if rem['tokens'] is not None else '未知'}/{b['max_run_tokens']}、"
+                    f"时长 {rem['duration_seconds']}s/{b['max_run_duration_seconds']}s（{cost_label}）"
+                )
+            if p5_lines:
+                extra += "\n\n[验证与预算状态]\n" + "\n".join(p5_lines)
         # 工作台批准范围后会在同一轮中切换执行副本。把当前真实状态逐次注入模型，
         # 避免模型沿用批准前的“副本不存在”结论而手工复制或改写原目录。
         isolated_copy = getattr(ctx, "isolated_copy", None)
@@ -618,23 +661,47 @@ class TimingMiddleware(AgentMiddleware):
             logger.exception("无法保存调用轨迹：%s", ctx.run_id)
 
     @staticmethod
-    def _enforce_hard_budget(ctx: AgentContext) -> None:
-        """在模型调用前强制校验 Token 与费用硬预算。"""
+    def _enforce_hard_budget(ctx: AgentContext, *, for_tool: bool = False) -> None:
+        """在模型/工具调用前强制校验单轮硬预算与任务级总预算（P5.4）。"""
         snap = ctx.metrics.snapshot()
-        token_limit = ctx.max_run_tokens if ctx.max_run_tokens is not None else RUNTIME.max_run_tokens
-        total_tokens = snap.get("total_tokens")
-        if token_limit > 0 and isinstance(total_tokens, int) and total_tokens >= token_limit:
-            raise RunBudgetExceededError(f"已达到单轮 Token 硬预算上限（{total_tokens}/{token_limit}）。")
+        if not for_tool:
+            token_limit = ctx.max_run_tokens if ctx.max_run_tokens is not None else RUNTIME.max_run_tokens
+            total_tokens = snap.get("total_tokens")
+            if token_limit > 0 and isinstance(total_tokens, int) and total_tokens >= token_limit:
+                raise RunBudgetExceededError(f"已达到单轮 Token 硬预算上限（{total_tokens}/{token_limit}）。")
 
-        cost_limit = ctx.max_run_cost_usd if ctx.max_run_cost_usd is not None else RUNTIME.max_run_cost_usd
-        in_tok = snap.get("input_tokens")
-        out_tok = snap.get("output_tokens")
-        if cost_limit > 0 and isinstance(in_tok, int) and isinstance(out_tok, int):
-            from runtime.storage import estimate_run_cost
+            cost_limit = ctx.max_run_cost_usd if ctx.max_run_cost_usd is not None else RUNTIME.max_run_cost_usd
+            in_tok = snap.get("input_tokens")
+            out_tok = snap.get("output_tokens")
+            if cost_limit > 0 and isinstance(in_tok, int) and isinstance(out_tok, int):
+                from runtime.storage import estimate_run_cost
 
-            cost = estimate_run_cost(MODEL.provider, MODEL.model, in_tok, out_tok)
-            if cost is not None and cost >= cost_limit:
-                raise RunBudgetExceededError(f"已达到单轮费用硬预算上限（${cost:.6f}/${cost_limit:.6f}）。")
+                cost = estimate_run_cost(
+                    provider=MODEL.provider,
+                    model=MODEL.model,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                )
+                if cost is not None and cost >= cost_limit:
+                    raise RunBudgetExceededError(f"已达到单轮费用硬预算上限（${cost:.6f}/${cost_limit:.6f}）。")
+
+        # 任务级总预算控制（含探索与续跑）：仅在关联开发任务或显式配置了工具上限时启用。
+        if getattr(ctx, "dev_task_id", "") or getattr(ctx, "max_tool_calls", None) is not None:
+            summary = ctx.task_budget_summary()
+            if summary.get("exhausted"):
+                reason = "任务总预算已耗尽：" + "；".join(summary.get("exhausted_reasons") or ["达到上限"])
+                ctx.budget_exhausted_reason = reason
+                ctx.pause_reason = reason
+                if getattr(ctx, "plan_authorization", None) is not None and not ctx.plan_authorization.revoked:
+                    ctx.plan_authorization.revoke(reason)
+                    store = getattr(ctx, "runtime_store", None)
+                    if store is not None and hasattr(store, "revoke_plan_authorization"):
+                        store.revoke_plan_authorization(
+                            ctx.plan_authorization.authorization_id, status="revoked", reason=reason,
+                        )
+                if hasattr(ctx, "persist_plan_version") and ctx.plan_state.version > 0:
+                    ctx.persist_plan_version(actor="model", action="budget_exhausted", summary=reason)
+                raise RunBudgetExceededError(reason)
 
     def wrap_model_call(self, request, handler):
         ctx = _ctx(request.runtime)
@@ -670,6 +737,7 @@ class TimingMiddleware(AgentMiddleware):
     def wrap_tool_call(self, request, handler):
         ctx = _ctx(request.runtime)
         check_paused(ctx)
+        self._enforce_hard_budget(ctx, for_tool=True)
         started = time.perf_counter()
         tool_call = getattr(request, "tool_call", None)
         tool_call = tool_call if isinstance(tool_call, dict) else {}

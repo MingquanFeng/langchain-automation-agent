@@ -76,6 +76,7 @@ from runtime.report_verification import GeneralWriteVerifier, create_output_veri
 # AgentContext：运行时上下文。
 from agent.context import (
     AgentContext,
+    RunBudgetExceededError,
     TaskCancelledError,
     TaskPausedError,
     check_cancelled,
@@ -336,6 +337,24 @@ class StreamConsumer:
                     skipped_required_steps=plan["skipped_required_steps"],
                 ))
                 return
+            if isinstance(exc, RunBudgetExceededError) and (
+                getattr(ctx, "dev_task_id", "") or getattr(ctx, "budget_exhausted_reason", "")
+            ):
+                # P5.4：任务总预算耗尽时保存进度并收敛为可清理的暂停终态。
+                if ctx.plan_state.version > 0 and hasattr(ctx, "persist_plan_version"):
+                    ctx.persist_plan_version(actor="model", action="budget_exhausted", summary=str(exc))
+                plan = ctx.plan_state.snapshot()
+                self._emit_terminal(RunPaused(
+                    run_id=self.run_id,
+                    reason=str(exc),
+                    plan_version=plan["plan_version"] if plan["todos"] else None,
+                    scope_version=plan["scope_version"] if plan["todos"] else None,
+                    todos=plan["todos"],
+                    delivery_blocked=plan["delivery_blocked"],
+                    delivery_block_reason=plan["delivery_block_reason"],
+                    skipped_required_steps=plan["skipped_required_steps"],
+                ))
+                return
             # 模型调用失败（API 401、重试耗尽）等异常逃出消费循环。
             # 异常路径必须发出一条结束事件。
             self._emit_terminal(RunError(
@@ -380,6 +399,25 @@ class StreamConsumer:
             path_note = f"\n文件：{verification.path}" if verification.path else ""
             output += f"\n\n[系统核验] {verification.message}{path_note}"
         plan = ctx.plan_state.snapshot()
+        # P5.1/P5.2：存在未通过或待复验的必验/检查项时，文件存在或无关命令成功均不能解除阻塞。
+        if hasattr(ctx.plan_state, "blocking_acceptance_reasons"):
+            from agent.verification import compute_code_and_config_digest
+
+            ws_for_digest = (
+                getattr(isolated_copy, "copy_root", None)
+                if isolated_copy is not None
+                else ctx.workspace
+            )
+            current_digest, _ = compute_code_and_config_digest(ws_for_digest) if ws_for_digest else ("", {})
+            blocking_reasons = ctx.plan_state.blocking_acceptance_reasons(current_digest)
+            if blocking_reasons:
+                block_summary = "必要验收检查未通过或待复验：" + "；".join(blocking_reasons[:5])
+                plan["delivery_blocked"] = True
+                plan["delivery_block_reason"] = (
+                    f"{plan['delivery_block_reason']}；{block_summary}"
+                    if plan["delivery_block_reason"]
+                    else block_summary
+                )
         if plan["delivery_blocked"] and plan["delivery_block_reason"]:
             output += f"\n\n[交付受阻] {plan['delivery_block_reason']}"
         repair = ctx.repair_session

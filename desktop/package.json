@@ -12,6 +12,7 @@
     "dev": "PATH=\"$HOME/.cargo/bin:$PATH\" tauri dev",
     "prebuild": "npm run build:runtime",
     "build": "PATH=\"$HOME/.cargo/bin:$PATH\" tauri build",
+    "build:test": "node scripts/build_test_app.mjs",
     "postbuild": "node scripts/move_app_to_desktop.mjs",
     "icon": "PATH=\"$HOME/.cargo/bin:$PATH\" tauri icon"
   },

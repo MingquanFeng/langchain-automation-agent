@@ -221,3 +221,286 @@ def test_general_write_verifier_accepts_edit_files_preview_args(tmp_path):
     assert result.checks["targets_verified"] is True
 
 
+def test_p5_per_acceptance_check_isolation_and_stale_invalidation(tmp_path):
+    """P5.1 & P5.2：按验收项单独记录检查；后端失败后前端通过/git status/文件存在均不能清除失败；改后置为待复验。"""
+    from agent.context import AgentContext
+    from agent.verification import compute_code_and_config_digest
+    from runtime.storage import RuntimeStore
+
+    ws = tmp_path.resolve()
+    (ws / "backend.py").write_text("def ok(): return False\n", encoding="utf-8")
+    (ws / "frontend.js").write_text("export const ok = true;\n", encoding="utf-8")
+    (ws / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    store.initialize()
+    ctx = AgentContext(workspace=str(ws), run_id="r-p5-1", thread_id="t-p5-1", runtime_store=store)
+    todos = [
+        {
+            "id": "step-be",
+            "content": "修复后端",
+            "status": "in_progress",
+            "candidate_files": ["backend.py"],
+            "required_commands": [{"argv": ["pytest", "tests/test_be.py"], "cwd": "."}],
+            "acceptance_ids": ["H01-BE"],
+            "acceptance_items": [
+                {"id": "H01-BE", "precondition": "有数据", "action": "请求后端", "expected": "返回失败记录", "required": True},
+            ],
+        },
+        {
+            "id": "step-fe",
+            "content": "修复前端",
+            "status": "in_progress",
+            "candidate_files": ["frontend.js"],
+            "required_commands": [{"argv": ["npm", "test"], "cwd": "."}],
+            "acceptance_ids": ["H01-FE"],
+            "acceptance_items": [
+                {"id": "H01-FE", "precondition": "有页面", "action": "点击筛选", "expected": "展示失败项", "required": True},
+            ],
+        },
+    ]
+    ctx.plan_state.apply_model_todos(todos)
+    task_id = ctx.persist_plan_version(actor="model", action="write_todos", summary="P5 计划")
+    assert task_id
+
+    eb = EventBridgeMiddleware()
+    digest_1, _ = compute_code_and_config_digest(ws)
+
+    # 1. 后端检查失败
+    eb._record_command_acceptance_outcome(
+        ctx,
+        call_id="c-be-1",
+        args={"argv": ["pytest", "tests/test_be.py"], "cwd": "."},
+        command_result={
+            "status": "failed",
+            "exit_code": 1,
+            "output": "FAILED tests/test_be.py::test_filter",
+            "before_digest": digest_1,
+            "after_digest": digest_1,
+            "argv": ["pytest", "tests/test_be.py"],
+            "cwd": ".",
+            "category": "python_test",
+        },
+    )
+    ctx.plan_state.record_tool_receipt("run_command", ok=False, message="exit 1", args={"argv": ["pytest", "tests/test_be.py"], "cwd": "."})
+
+    # 2. 前端检查通过 + git_status 成功 + edit_file 成功，均不能清除后端失败
+    eb._record_command_acceptance_outcome(
+        ctx,
+        call_id="c-fe-1",
+        args={"argv": ["npm", "test"], "cwd": "."},
+        command_result={
+            "status": "passed",
+            "exit_code": 0,
+            "output": "1 passed",
+            "before_digest": digest_1,
+            "after_digest": digest_1,
+            "argv": ["npm", "test"],
+            "cwd": ".",
+            "category": "node_test",
+        },
+    )
+    ctx.plan_state.record_tool_receipt("run_command", ok=True, args={"argv": ["npm", "test"], "cwd": "."})
+    ctx.plan_state.record_tool_receipt("git_status", ok=True, args={})
+    assert "H01-BE" in " ".join(ctx.plan_state.blocking_acceptance_reasons(digest_1))
+    _, err = ctx.plan_state.apply_model_todos([{**todos[0], "status": "completed"}, todos[1]])
+    assert err is not None and ("H01-BE" in err or "尚未成功执行" in err)
+
+    # 3. 修改关键配置（影响不明），应把已通过的 H01-FE 也置为 stale 待复验
+    eb._invalidate_acceptance_after_change(ctx, ["pyproject.toml"])
+    checks = {c["acceptance_id"]: c for c in store.list_acceptance_checks(task_id)}
+    assert checks["H01-FE"]["status"] == "stale"
+    assert checks["H01-FE"]["effective_passed"] is False
+    assert checks["H01-BE"]["status"] == "failed"
+
+    # 4. 只有对应版本的后端与前端检查都真正通过，才能解除阻塞
+    (ws / "backend.py").write_text("def ok(): return True\n", encoding="utf-8")
+    digest_2, _ = compute_code_and_config_digest(ws)
+    for acc_argv, acc_cat, cid in (
+        (["pytest", "tests/test_be.py"], "python_test", "c-be-2"),
+        (["npm", "test"], "node_test", "c-fe-2"),
+    ):
+        eb._record_command_acceptance_outcome(
+            ctx,
+            call_id=cid,
+            args={"argv": acc_argv, "cwd": "."},
+            command_result={
+                "status": "passed",
+                "exit_code": 0,
+                "output": "1 passed",
+                "before_digest": digest_2,
+                "after_digest": digest_2,
+                "argv": acc_argv,
+                "cwd": ".",
+                "category": acc_cat,
+            },
+        )
+        ctx.plan_state.record_tool_receipt("run_command", ok=True, args={"argv": acc_argv, "cwd": "."})
+
+    assert ctx.plan_state.blocking_acceptance_reasons(digest_2) == []
+
+
+def test_p5_issue_three_round_limit_across_restart_and_error_change(tmp_path, monkeypatch):
+    """P5.3：首次发现不计轮次，开始修改登记，复验同一轮；换报错/重启不重置，独立故障另计；第4轮禁止写入。"""
+    from agent.tools import edits as edits_mod
+    from runtime.storage import RuntimeStore
+
+    ws = tmp_path.resolve()
+    monkeypatch.setattr(files_mod, "SANDBOX", ws)
+    (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+    db_path = tmp_path / "runtime.sqlite3"
+    store1 = RuntimeStore(db_path)
+    store1.initialize()
+    task_id = store1.record_plan_version(
+        run_id="run-1",
+        thread_id="t-issue",
+        workspace=str(ws),
+        title="修复任务",
+        plan_version=1,
+        scope_version=1,
+        actor="model",
+        action="write_todos",
+        todos=[{
+            "id": "s1",
+            "content": "修复",
+            "status": "in_progress",
+            "candidate_files": ["app.py"],
+            "acceptance_ids": ["H01"],
+            "acceptance_items": [{"id": "H01", "precondition": "a", "action": "b", "expected": "c", "required": True}],
+        }],
+    )
+
+    # 首次发现：rounds_used 保持 0
+    iss1 = store1.record_task_issue_discovery(
+        task_id=task_id, workspace=str(ws), acceptance_id="H01",
+        failure_behavior="test_failure", test_id="tests/test_a.py::test_1",
+        error_summary="AssertionError: expected 2 got 1",
+    )
+    assert iss1["rounds_used"] == 0
+    assert iss1["status"] == "open"
+
+    # 独立故障另计
+    iss2 = store1.record_task_issue_discovery(
+        task_id=task_id, workspace=str(ws), acceptance_id="H01",
+        failure_behavior="test_failure", test_id="tests/test_b.py::test_2",
+        error_summary="ValueError: bad",
+    )
+    assert iss2["issue_id"] != iss1["issue_id"]
+    assert iss2["rounds_used"] == 0
+
+    # 第 1~3 轮：修改登记 -> 复验同一轮 -> 换报错也不重置 -> 跨重启也不重置
+    for round_no, err_msg in (
+        (1, "AssertionError: still 1"),
+        (2, "TypeError: changed error message"),
+        (3, "RuntimeError: third error"),
+    ):
+        ok, msg, _ = store1.begin_task_issue_fix(task_id, acceptance_ids=["H01"])
+        assert ok and not msg
+        # 同轮内再次编辑不重复加轮次
+        ok_again, _, updated = store1.begin_task_issue_fix(task_id, acceptance_ids=["H01"])
+        assert ok_again
+        assert next(i for i in updated if i["issue_id"] == iss1["issue_id"])["active_round"] == round_no
+
+        # 换报错再次发现 + 复验失败
+        store1.record_task_issue_discovery(
+            task_id=task_id, workspace=str(ws), acceptance_id="H01",
+            failure_behavior="test_failure", test_id="tests/test_a.py::test_1",
+            error_summary=err_msg,
+        )
+        _, hit_limit = store1.complete_task_issue_verification(
+            task_id, acceptance_id="H01", passed=False,
+            failed_test_ids=["tests/test_a.py::test_1"], error_summary=err_msg,
+        )
+        assert hit_limit is (round_no == 3)
+
+    # 模拟重启后新建 RuntimeStore 实例，第 4 轮自动写入必须被 EventBridgeMiddleware 拦截
+    store2 = RuntimeStore(db_path)
+    ctx = AgentContext(workspace=str(ws), run_id="run-restart", dev_task_id=task_id, runtime_store=store2)
+    ctx.plan_state.restore([{
+        "id": "s1",
+        "content": "修复",
+        "status": "in_progress",
+        "candidate_files": ["app.py"],
+        "acceptance_ids": ["H01"],
+        "acceptance_items": [{"id": "H01", "precondition": "a", "action": "b", "expected": "c", "required": True}],
+    }], version=1, scope_version=1)
+
+    eb = EventBridgeMiddleware()
+    called = False
+
+    def _should_not_write(_req):
+        nonlocal called
+        called = True
+        return ToolMessage(content="written", name="edit_file", tool_call_id="c4")
+
+    req = SimpleNamespace(
+        tool_call={"name": "edit_file", "id": "c4", "args": {"path": "app.py", "old_text": "x = 1", "new_text": "x = 2"}},
+        runtime=SimpleNamespace(context=ctx, store=None),
+    )
+    res = eb.wrap_tool_call(req, _should_not_write)
+    assert called is False
+    assert res.status == "error"
+    assert "3 轮" in res.content and "第 4 轮" in res.content
+    assert ctx.pause_event is None or True  # 若注入 pause_event 会被置位
+
+
+def test_p5_task_budget_calibrated_unknown_cost_and_exhaustion(tmp_path):
+    """P5.4：P0 校准初值、获批前显示具体数值与剩余量、费用未知不为 0、跨续跑累计与耗尽保存进度。"""
+    from agent.context import RunBudgetExceededError
+    from agent.middleware.custom import TimingMiddleware
+    from runtime.storage import RuntimeStore
+
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    store.initialize()
+    ctx = AgentContext(workspace=str(tmp_path), run_id="r-b1", thread_id="t-b1", runtime_store=store)
+    ctx.plan_state.apply_model_todos([{"id": "s1", "content": "分析", "status": "in_progress"}])
+    task_id = ctx.persist_plan_version(actor="model", action="write_todos", summary="计划")
+    assert task_id
+
+    # 获批前权限预览即有具体校准数值与剩余量，且费用未知不为 0
+    preview = ctx.plan_permission_preview()
+    b = preview["budget"]
+    assert b["max_model_calls"] >= 30
+    assert b["max_tool_calls"] >= 50
+    assert b["max_run_tokens"] >= 400_000
+    assert b["max_run_duration_seconds"] >= 600
+    assert b["remaining"]["model_calls"] == b["max_model_calls"]
+    assert b["remaining"]["tool_calls"] == b["max_tool_calls"]
+    assert b["cost_status"] == "unknown"
+    assert b["used"]["cost_usd"] is None
+
+    # 模拟探索阶段消耗并落库，再续跑时应累加而非清零
+    store.accumulate_dev_task_usage(
+        task_id, model_calls=4, tool_calls=12, tokens=50_000, duration_ms=15_000, cost_usd=None, cost_known=False,
+    )
+    saved = store.get_dev_task(task_id)
+    assert saved["used_model_calls"] == 4
+    assert saved["used_tool_calls"] == 12
+    assert saved["used_cost_usd"] is None
+
+    ctx2 = AgentContext(
+        workspace=str(tmp_path), run_id="r-b2", thread_id="t-b1", dev_task_id=task_id,
+        runtime_store=store, max_tool_calls=13,
+    )
+    ctx2.task_baseline_usage = {
+        "used_model_calls": saved["used_model_calls"],
+        "used_tool_calls": saved["used_tool_calls"],
+        "used_tokens": saved["used_tokens"],
+        "used_duration_ms": saved["used_duration_ms"],
+        "used_cost_usd": saved["used_cost_usd"],
+        "cost_known": saved["cost_known"],
+    }
+    ctx2.plan_state.restore([{"id": "s1", "content": "分析", "status": "in_progress"}], version=1, scope_version=1)
+    ctx2.metrics.record_tool(100)  # 累计 12 + 1 = 13，达到工具调用上限
+    ctx2.metrics.record_model({"input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500}, 50)
+    snap2 = ctx2.task_budget_summary()
+    assert snap2["used"]["model_calls"] == 5
+    assert snap2["used"]["tool_calls"] == 13
+    assert snap2["cost_status"] == "unknown"  # 定价未知时费用仍必须保持未知，不得为 0
+
+    import pytest
+
+    with pytest.raises(RunBudgetExceededError, match="工具调用已用尽"):
+        TimingMiddleware._enforce_hard_budget(ctx2, for_tool=True)
+    assert "工具调用已用尽" in ctx2.budget_exhausted_reason

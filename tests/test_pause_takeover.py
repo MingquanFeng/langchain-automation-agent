@@ -477,3 +477,63 @@ def test_takeover_resume_preserves_plan_versions_delivery_block_and_rejects_scop
         assert resumed_task is not None
         assert resumed_task["task_id"] == task_id
         assert resumed_task["delivery_blocked"] is False
+
+
+def test_p7_1_takeover_includes_recovery_context_and_reauthorize_resume(isolated_store, tmp_path, monkeypatch):
+    agent = build_agent(
+        model=FakeModel(messages=iter([AIMessage(content="已核实磁盘状态并继续完成。")])),
+        checkpointer=InMemorySaver(),
+    )
+    source = tmp_path / "src"
+    copy_root = tmp_path / "copy"
+    source.mkdir()
+    copy_root.mkdir()
+    (source / "a.py").write_text("v=1\n", encoding="utf-8")
+    (copy_root / "a.py").write_text("v=2\n", encoding="utf-8")
+
+    thread_id = "thread-p7-reauth"
+    source_run_id = "run-p7-reauth"
+    ws = str(source.resolve())
+    agent.update_state({"configurable": {"thread_id": thread_id}}, {"messages": []})
+    isolated_store.start_run(
+        run_id=source_run_id, thread_id=thread_id, task_name="恢复测试",
+        trigger="api", instruction="修改 a.py", started_at=1.0, workspace=ws,
+    )
+    isolated_store.finish_run(source_run_id, status="interrupted", error="服务重启")
+    todos = [{"id": "s1", "content": "修改 a.py", "status": "in_progress", "candidate_files": ["a.py"], "acceptance_ids": ["H01"]}]
+    task_id = isolated_store.record_plan_version(
+        run_id=source_run_id, thread_id=thread_id, workspace=ws, title="恢复测试",
+        plan_version=1, scope_version=1, actor="model", action="write_todos",
+        todos=todos, authorized_scope_version=1,
+        authorized_scope={"write_paths": ["a.py"], "required_commands": [], "acceptance_targets": []},
+    )
+    isolated_store.record_plan_authorization(
+        authorization_id="auth-old", task_id=task_id, run_id=source_run_id,
+        thread_id=thread_id, workspace=ws, scope_version=1, plan_version=1,
+        write_paths=["a.py"], commands=[], acceptance_targets=[], budget={},
+        copy_root=str(copy_root.resolve()), source_baseline={"file_hashes": {}},
+    )
+    isolated_store.revoke_plan_authorization("auth-old", status="revoked", reason="服务重启")
+    monkeypatch.setattr(server_mod, "get_agent", lambda: agent)
+
+    with TestClient(server_mod.app) as client:
+        takeover = client.get(f"/runs/{source_run_id}/takeover").json()
+        assert takeover["recovery_context"]["has_dev_task"] is True
+        assert takeover["recovery_context"]["can_reauthorize"] is True
+
+        with client.websocket_connect("/ws") as ws_conn:
+            ws_conn.send_json({
+                "type": "run.resume",
+                "source_run_id": source_run_id,
+                "thread_id": thread_id,
+                "takeover": True,
+                "reauthorize_plan": True,
+                "instruction": "核对后继续",
+            })
+            events = _receive_until(ws_conn, {"run.end", "run.error"})
+            assert events[-1]["type"] == "run.end"
+
+        latest_auth = isolated_store.get_latest_plan_authorization(task_id, workspace=ws)
+        assert latest_auth is not None
+        assert latest_auth["authorization_id"] != "auth-old"
+        assert latest_auth["status"] == "expired"

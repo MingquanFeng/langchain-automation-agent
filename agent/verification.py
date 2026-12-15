@@ -1,0 +1,480 @@
+"""P5：按验收项验证、失效与漏测判定、按问题累计 3 轮修复与任务总预算控制。
+
+主要职责：
+1. P5.1 单独记录每项检查：保存验收项、代码摘要、执行目录、命令、退出码、结果和时间；
+   只有对应代码版本下的必要检查通过才解除阻塞，无关成功或文件存在均不能清除失败。
+2. P5.2 处理失效与漏测：比较测试前后源码和关键配置；改后将相关或全部必验项置为待复验；
+   严格区分未执行、运行失败、超时、被拒绝、取消、跳过/无实际用例、待复验与已通过。
+3. P5.3 按问题累计 3 轮：以任务、稳定验收项、失败行为与测试标识关联问题；
+   首次发现不计轮次，开始修改时登记，复验使用同一轮；换报错或重启不重置，独立故障另计；
+   三次仍失败暂停，禁止第四轮自动写入。
+4. P5.4 控制任务总预算：基于 P0 基线校准任务级初值，跨探索与续跑累计运行时间、模型调用、
+   工具调用、Token 与费用，显式展示剩余量，费用未知保持 None（不得显示为 0），
+   任一耗尽时保存进度并允许清理。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from pathlib import Path
+import time
+from typing import Any
+
+from .isolated_copy import EXCLUDED_DIR_NAMES, ISOLATED_ENV_DIRNAME
+
+
+# ============================================================
+# 1. P0 校准的任务总预算初值与剩余量计算（P5.4）
+# ============================================================
+
+# 依据 evals/results/complex-baseline-2026-12-13.md 校准：
+# - P0 真实模型 6 次单轮 Token 范围 176,741 ~ 306,711（均值 252,827），桌面实测 247,281；
+# - 桌面端含审批总耗时 128s，模型调用平均 30~45s；
+# - 保留已有安全限额（MAX_MODEL_CALLS=30、ToolCallLimit=50），为开发任务提供显式非零预算初值。
+DEFAULT_TASK_MODEL_CALLS = 30
+DEFAULT_TASK_TOOL_CALLS = 50
+DEFAULT_TASK_TOKENS = 400_000
+DEFAULT_TASK_DURATION_SECONDS = 600
+
+
+def calibrated_task_budget_limits(
+    *,
+    max_model_calls: int | None = None,
+    max_tool_calls: int | None = None,
+    max_run_tokens: int | None = None,
+    max_run_cost_usd: float | None = None,
+    max_run_duration_seconds: int | None = None,
+) -> dict[str, Any]:
+    """生成经 P0 基线校准的任务总预算上限；保留已有正数安全限额，费用未知保持 None。"""
+    from .config import RUNTIME
+
+    model_limit = (
+        max_model_calls
+        if isinstance(max_model_calls, int) and max_model_calls > 0
+        else (RUNTIME.max_model_calls if RUNTIME.max_model_calls > 0 else DEFAULT_TASK_MODEL_CALLS)
+    )
+    tool_limit = (
+        max_tool_calls
+        if isinstance(max_tool_calls, int) and max_tool_calls > 0
+        else DEFAULT_TASK_TOOL_CALLS
+    )
+    cfg_tokens = max_run_tokens if max_run_tokens is not None else RUNTIME.max_run_tokens
+    token_limit = cfg_tokens if isinstance(cfg_tokens, int) and cfg_tokens > 0 else DEFAULT_TASK_TOKENS
+
+    cfg_duration = (
+        max_run_duration_seconds
+        if max_run_duration_seconds is not None
+        else RUNTIME.max_run_duration_seconds
+    )
+    duration_limit = (
+        cfg_duration
+        if isinstance(cfg_duration, int) and cfg_duration > 0
+        else DEFAULT_TASK_DURATION_SECONDS
+    )
+
+    cfg_cost = max_run_cost_usd if max_run_cost_usd is not None else RUNTIME.max_run_cost_usd
+    cost_limit: float | None = (
+        float(cfg_cost) if isinstance(cfg_cost, (int, float)) and float(cfg_cost) > 0 else None
+    )
+
+    return {
+        "max_model_calls": int(model_limit),
+        "max_tool_calls": int(tool_limit),
+        "max_run_tokens": int(token_limit),
+        "max_run_duration_seconds": int(duration_limit),
+        "max_run_cost_usd": cost_limit,
+        "calibrated_from": "p0-baseline-2026-12-13",
+    }
+
+
+def compute_budget_summary(
+    limits: dict[str, Any],
+    *,
+    used_model_calls: int = 0,
+    used_tool_calls: int = 0,
+    used_tokens: int | None = 0,
+    used_duration_ms: int = 0,
+    used_cost_usd: float | None = None,
+    cost_known: bool = False,
+) -> dict[str, Any]:
+    """计算预算上限、已用与显式剩余量；费用未知时绝不伪造为 0。"""
+    max_model = int(limits.get("max_model_calls") or DEFAULT_TASK_MODEL_CALLS)
+    max_tool = int(limits.get("max_tool_calls") or DEFAULT_TASK_TOOL_CALLS)
+    max_tokens = int(limits.get("max_run_tokens") or DEFAULT_TASK_TOKENS)
+    max_duration_sec = int(limits.get("max_run_duration_seconds") or DEFAULT_TASK_DURATION_SECONDS)
+    raw_cost_limit = limits.get("max_run_cost_usd")
+    max_cost: float | None = (
+        float(raw_cost_limit)
+        if isinstance(raw_cost_limit, (int, float)) and float(raw_cost_limit) > 0
+        else None
+    )
+
+    used_dur_sec = round(max(0, int(used_duration_ms)) / 1000.0, 2)
+    rem_dur_sec = round(max(0.0, float(max_duration_sec) - used_dur_sec), 2)
+    rem_tokens = (
+        max(0, max_tokens - int(used_tokens))
+        if isinstance(used_tokens, int) and used_tokens >= 0
+        else None
+    )
+
+    # 只有在明确知道供应商定价且 token 用量完整时，费用才视为已知；否则保持 None（未知）。
+    effective_cost_usd: float | None = (
+        round(float(used_cost_usd), 6)
+        if cost_known and isinstance(used_cost_usd, (int, float))
+        else None
+    )
+    rem_cost_usd: float | None = (
+        round(max(0.0, max_cost - effective_cost_usd), 6)
+        if max_cost is not None and effective_cost_usd is not None
+        else None
+    )
+
+    exhausted_reasons: list[str] = []
+    if used_model_calls >= max_model:
+        exhausted_reasons.append(f"模型调用已用尽（{used_model_calls}/{max_model}）")
+    if used_tool_calls >= max_tool:
+        exhausted_reasons.append(f"工具调用已用尽（{used_tool_calls}/{max_tool}）")
+    if isinstance(used_tokens, int) and used_tokens >= max_tokens:
+        exhausted_reasons.append(f"Token 预算已用尽（{used_tokens}/{max_tokens}）")
+    if used_dur_sec >= max_duration_sec:
+        exhausted_reasons.append(f"运行时长预算已用尽（{used_dur_sec:.1f}s/{max_duration_sec}s）")
+    if max_cost is not None and effective_cost_usd is not None and effective_cost_usd >= max_cost:
+        exhausted_reasons.append(f"费用预算已用尽（${effective_cost_usd:.6f}/${max_cost:.6f}）")
+
+    return {
+        "max_model_calls": max_model,
+        "max_tool_calls": max_tool,
+        "max_run_tokens": max_tokens,
+        "max_run_duration_seconds": max_duration_sec,
+        "max_run_cost_usd": max_cost,
+        "calibrated_from": limits.get("calibrated_from") or "p0-baseline-2026-12-13",
+        "used": {
+            "model_calls": int(used_model_calls),
+            "tool_calls": int(used_tool_calls),
+            "tokens": used_tokens if isinstance(used_tokens, int) else None,
+            "duration_seconds": used_dur_sec,
+            "cost_usd": effective_cost_usd,
+        },
+        "remaining": {
+            "model_calls": max(0, max_model - int(used_model_calls)),
+            "tool_calls": max(0, max_tool - int(used_tool_calls)),
+            "tokens": rem_tokens,
+            "duration_seconds": rem_dur_sec,
+            "cost_usd": rem_cost_usd,
+        },
+        "cost_status": "known" if effective_cost_usd is not None else "unknown",
+        "exhausted": bool(exhausted_reasons),
+        "exhausted_reasons": exhausted_reasons,
+    }
+
+
+# ============================================================
+# 2. P5.2 源码与关键配置摘要、测试漏测与状态判定
+# ============================================================
+
+_CODE_AND_CONFIG_SKIP_DIRS = EXCLUDED_DIR_NAMES | {
+    ISOLATED_ENV_DIRNAME,
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+    "target",
+    "coverage",
+    "htmlcov",
+}
+
+_SOURCE_EXTENSIONS = frozenset({
+    ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+    ".html", ".css", ".scss", ".sass", ".less",
+    ".rs", ".go", ".java", ".kt", ".swift", ".rb", ".php", ".cs",
+    ".vue", ".svelte", ".sql",
+})
+
+_CRITICAL_CONFIG_NAMES = frozenset({
+    "pyproject.toml",
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "tsconfig.json",
+    "cargo.toml",
+    "cargo.lock",
+    "uv.lock",
+    "checks.json",
+    "pytest.ini",
+    "setup.cfg",
+    "setup.py",
+    "vite.config.js",
+    "vite.config.ts",
+    "vitest.config.js",
+    "vitest.config.ts",
+})
+
+
+def is_tracked_code_or_config(rel_path: str) -> bool:
+    """判断相对路径是否属于参与测试有效性比对的源码或关键配置。"""
+    p = Path(rel_path)
+    name = p.name.lower()
+    if name in _CRITICAL_CONFIG_NAMES or name.startswith("requirements") and name.endswith(".txt"):
+        return True
+    return p.suffix.lower() in _SOURCE_EXTENSIONS
+
+
+def compute_code_and_config_digest(root: str | Path | None) -> tuple[str, dict[str, str]]:
+    """计算工作区或副本的源码与关键配置 SHA-256 摘要，排除缓存与测试产物。"""
+    if not root:
+        return "", {}
+    base = Path(root).expanduser().resolve()
+    if not base.is_dir():
+        return "", {}
+    files: dict[str, str] = {}
+    for path in sorted(base.rglob("*")):
+        try:
+            rel = path.relative_to(base)
+        except ValueError:
+            continue
+        if any(part in _CODE_AND_CONFIG_SKIP_DIRS for part in rel.parts):
+            continue
+        if path.is_symlink() or not path.is_file():
+            continue
+        rel_posix = rel.as_posix()
+        if not is_tracked_code_or_config(rel_posix):
+            continue
+        h = hashlib.sha256()
+        try:
+            with path.open("rb") as handle:
+                while chunk := handle.read(65_536):
+                    h.update(chunk)
+        except OSError:
+            continue
+        files[rel_posix] = h.hexdigest()
+    overall = hashlib.sha256(
+        json.dumps(files, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    return overall, files
+
+
+_PYTEST_NO_TESTS_RE = re.compile(
+    r"(?:collected\s+0\s+items|no\s+tests\s+ran|\b0\s+items\s+collected)",
+    re.I,
+)
+_PASSED_COUNT_RE = re.compile(r"\b(\d+)\s+passed\b", re.I)
+_SKIPPED_COUNT_RE = re.compile(r"\b(\d+)\s+(?:skipped|xfailed|deselected)\b", re.I)
+_GENERIC_ZERO_TESTS_RE = re.compile(
+    r"(?:"
+    r"test\s+result:\s*ok\.\s*0\s+passed"
+    r"|Tests:\s*0\s+total"
+    r"|Ran\s+0\s+tests"
+    r"|#\s*tests\s+0\b"
+    r"|0\s+passing\b"
+    r")",
+    re.I,
+)
+_PYTEST_FAILED_TEST_RE = re.compile(r"^(?:FAILED|ERROR)\s+([^\s]+)", re.M)
+_NODE_FAILED_TEST_RE = re.compile(r"^(?:not ok\s+\d+\s+-\s+|✖\s+)(.+)$", re.M)
+_CARGO_FAILED_TEST_RE = re.compile(r"^test\s+([^\s]+)\s+\.\.\.\s+FAILED$", re.M)
+
+
+def is_test_command_argv(argv: list[str]) -> bool:
+    """判断命令是否为测试运行器，用于执行漏测/空跑拦截。"""
+    if not argv:
+        return False
+    if any(arg in {"--version", "-V", "--help", "-h", "--collect-only"} for arg in argv):
+        return False
+    joined = " ".join(argv).lower()
+    head = Path(argv[0]).name.lower()
+    if "pytest" in joined or "unittest" in joined:
+        return True
+    if head in {"npm", "pnpm", "yarn", "bun"} and ("test" in argv or "vitest" in joined or "jest" in joined):
+        return True
+    if head in {"npx", "node"} and any(k in joined for k in ("--test", "vitest", "jest", "mocha")):
+        return True
+    if head == "cargo" and "test" in argv:
+        return True
+    return False
+
+
+def classify_check_outcome(
+    *,
+    argv: list[str],
+    raw_status: str,
+    exit_code: int | None,
+    output: str,
+    before_digest: str = "",
+    after_digest: str = "",
+) -> tuple[str, str]:
+    """将命令执行结果严格分类为 P5.2 规定状态，阻止跳过或空跑冒充通过。
+
+    返回值：(status, reason)
+    status 取值：passed | failed | timed_out | rejected | cancelled | skipped_or_empty | stale | not_run
+    """
+    if raw_status in {"not_run", "rejected", "cancelled", "timed_out"}:
+        return raw_status, ""
+    if raw_status != "succeeded" or (exit_code is not None and exit_code != 0):
+        # pytest exit_code == 5 表示没有收集到任何测试
+        if exit_code == 5 and is_test_command_argv(argv):
+            return "skipped_or_empty", "测试未收集到任何实际用例（pytest 退出码 5），不得计为通过。"
+        return "failed", f"命令退出码 {exit_code}"
+
+    # 退出码为 0 时仍需核查测试是否真有实际通过用例
+    if is_test_command_argv(argv):
+        if _PYTEST_NO_TESTS_RE.search(output) or _GENERIC_ZERO_TESTS_RE.search(output):
+            return "skipped_or_empty", "测试未运行任何实际用例，不得计为通过。"
+        passed_matches = [int(m.group(1)) for m in _PASSED_COUNT_RE.finditer(output)]
+        skipped_matches = [int(m.group(1)) for m in _SKIPPED_COUNT_RE.finditer(output)]
+        if skipped_matches and (not passed_matches or sum(passed_matches) == 0):
+            return "skipped_or_empty", "测试用例全部被跳过，无实际通过用例，不得计为通过。"
+        if passed_matches and sum(passed_matches) == 0:
+            return "skipped_or_empty", "实际通过用例数为 0，不得计为通过。"
+
+    if before_digest and after_digest and before_digest != after_digest:
+        return "stale", "测试执行期间源码或关键配置发生变化，原结果已失效，需重新验证。"
+
+    return "passed", ""
+
+
+def extract_failed_test_ids(argv: list[str], output: str) -> list[str]:
+    """从测试输出中提取稳定的失败测试标识；提取不到时回退到命令目标标识。"""
+    ids: list[str] = []
+    for pattern in (_PYTEST_FAILED_TEST_RE, _NODE_FAILED_TEST_RE, _CARGO_FAILED_TEST_RE):
+        for match in pattern.finditer(output or ""):
+            ident = match.group(1).strip()
+            if ident and ident not in ids:
+                ids.append(ident[:160])
+    if ids:
+        return ids[:10]
+    cmd_key = " ".join(argv[:4]) if argv else "unknown_check"
+    return [f"cmd:{cmd_key[:120]}"]
+
+
+def extract_failure_behavior(argv: list[str], status: str, category: str = "") -> str:
+    """提取不随具体报错细节漂移的稳定失败行为分类（用于换报错不重置轮次）。"""
+    if status == "timed_out":
+        return "timeout"
+    if status == "skipped_or_empty":
+        return "empty_or_skipped_tests"
+    if category:
+        return category
+    if is_test_command_argv(argv):
+        return "test_failure"
+    return "check_failure"
+
+
+# ============================================================
+# 3. P5.1 / P5.2 验收项检查证据账本
+# ============================================================
+
+def command_key(argv: list[str], cwd: str) -> str:
+    return json.dumps({"argv": list(argv), "cwd": cwd or "."}, ensure_ascii=False, sort_keys=True)
+
+
+def match_command_to_acceptance_ids(
+    todos: list[dict[str, Any]],
+    argv: list[str],
+    cwd: str,
+) -> tuple[list[tuple[str, str, bool]], bool]:
+    """将执行命令映射到计划中的 (acceptance_id, step_id, required)。
+
+    返回：(匹配列表, 是否为必验/关联了明确验收项)。
+    若未匹配到任何显式 required_commands，返回空列表。
+    """
+    required_map: dict[str, bool] = {}
+    for step in todos:
+        for crit in (step.get("acceptance_items") or []):
+            if isinstance(crit, dict) and isinstance(crit.get("id"), str) and crit["id"].strip():
+                required_map[crit["id"].strip()] = bool(crit.get("required"))
+
+    matches: list[tuple[str, str, bool]] = []
+    norm_cwd = (cwd or ".").strip() or "."
+    for step in todos:
+        step_id = str(step.get("id") or "").strip()
+        cmds = step.get("required_commands") or []
+        cmd_hit = any(
+            isinstance(c, dict)
+            and list(c.get("argv") or []) == list(argv)
+            and ((str(c.get("cwd") or ".").strip() or ".") == norm_cwd)
+            for c in cmds
+        )
+        if not cmd_hit:
+            continue
+        acc_ids = [
+            str(a).strip() for a in (step.get("acceptance_ids") or [])
+            if isinstance(a, str) and a.strip()
+        ]
+        for crit in (step.get("acceptance_items") or []):
+            if isinstance(crit, dict) and isinstance(crit.get("id"), str) and crit["id"].strip():
+                cid = crit["id"].strip()
+                if cid not in acc_ids:
+                    acc_ids.append(cid)
+        if not acc_ids:
+            acc_ids = [f"step:{step_id}" if step_id else "general"]
+        for acc_id in acc_ids:
+            matches.append((acc_id, step_id, required_map.get(acc_id, False)))
+    return matches, bool(matches)
+
+
+def resolve_affected_acceptance_ids(
+    todos: list[dict[str, Any]],
+    changed_paths: list[str],
+) -> tuple[list[str], bool]:
+    """根据修改的文件路径判断哪些验收项需要置为待复验；影响不明时返回全部必验项。"""
+    all_required: list[str] = []
+    path_to_acc: dict[str, set[str]] = {}
+    for step in todos:
+        step_accs = {
+            str(a).strip() for a in (step.get("acceptance_ids") or [])
+            if isinstance(a, str) and a.strip()
+        }
+        for crit in (step.get("acceptance_items") or []):
+            if isinstance(crit, dict) and isinstance(crit.get("id"), str) and crit["id"].strip():
+                cid = crit["id"].strip()
+                step_accs.add(cid)
+                if crit.get("required") is True and cid not in all_required:
+                    all_required.append(cid)
+        for cand in (step.get("candidate_files") or []):
+            if isinstance(cand, str) and cand.strip():
+                path_to_acc.setdefault(cand.strip(), set()).update(step_accs)
+
+    if not changed_paths:
+        return all_required, True
+
+    affected: set[str] = set()
+    unknown_impact = False
+    for rel in changed_paths:
+        name = Path(rel).name.lower()
+        if name in _CRITICAL_CONFIG_NAMES or rel not in path_to_acc:
+            unknown_impact = True
+            break
+        affected.update(path_to_acc[rel])
+
+    if unknown_impact or not affected:
+        return all_required, True
+    return sorted(affected), False
+
+
+# ============================================================
+# 4. P5.3 按问题累计 3 轮的纯函数标识生成
+# ============================================================
+
+def build_issue_id(
+    *,
+    task_id: str,
+    acceptance_id: str,
+    failure_behavior: str,
+    test_id: str,
+) -> str:
+    """以任务、稳定验收项、失败行为与测试标识生成稳定 issue_id（换报错不重置）。"""
+    raw = json.dumps(
+        {
+            "task_id": task_id,
+            "acceptance_id": acceptance_id or "general",
+            "failure_behavior": failure_behavior or "check_failure",
+            "test_id": test_id or "unknown",
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return "iss-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]

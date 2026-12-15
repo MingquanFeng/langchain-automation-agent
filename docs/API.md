@@ -36,6 +36,8 @@
 
 `/runs/{run_id}/calls` 与 `/runs/{run_id}/trace` 使用相同工作区隔离。逐次调用只含调用 ID、模型/工具类别、工具名、成功或失败、耗时、错误类型与可得 Token；不重复保存输入和输出。运行记录中的 `model_provider`、`model_name` 是任务开始时的模型配置。缺失用量与没有核实价格的费用保持 `null`。
 
+`GET /runs` 保留旧客户端的 `limit`、`offset`、`scope` 及缺省行为。可选 `started_after`、`started_before` 为 UTC Unix 秒；前者包含边界，后者不包含。服务端先按工作区和时间过滤，再按 `started_at DESC, rowid DESC` 排序分页。两者同时存在时，起点必须早于终点，否则返回 422。桌面日期控件按用户本地日历日计算起点和次日零点，传入上述时间戳；选择按工作目录和 `scope` 分开保存在 WebView 本地，重启后恢复。旧库无需迁移。
+
 ### 19.3 本地通信安全
 
 当前 FastAPI 托管 sidecar：

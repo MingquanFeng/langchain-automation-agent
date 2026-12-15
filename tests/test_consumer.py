@@ -747,3 +747,105 @@ def test_events_are_not_dropped_when_queue_is_full():
     assert events[-1].type in ("run.end", "run.cancelled", "run.error")
     # 工具事件没丢。
     assert any(e.type == "tool.start" for e in events)
+
+
+def test_p5_budget_exhausted_saves_progress_and_emits_paused(tmp_path):
+    """P5.4：开发任务预算耗尽时保存进度并收敛为 RunPaused（而非丢弃进度）。"""
+    from agent.context import RunBudgetExceededError
+    from runtime.events import RunPaused
+    from runtime.storage import RuntimeStore
+
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    store.initialize()
+    ctx = AgentContext(
+        task_name="预算耗尽测试",
+        workspace=str(tmp_path),
+        run_id="run-budget-pause",
+        thread_id="t-budget-pause",
+        runtime_store=store,
+    )
+    ctx.plan_state.apply_model_todos([{"id": "s1", "content": "开发", "status": "in_progress"}])
+    ctx.dev_task_id = ctx.persist_plan_version(actor="model", action="write_todos", summary="初始计划") or ""
+
+    class BudgetExhaustedAgent:
+        def stream(self, *args, **kwargs):
+            raise RunBudgetExceededError("任务总预算已耗尽：模型调用已用尽（30/30）")
+            yield  # pragma: no cover
+
+    async def scenario():
+        queue = asyncio.Queue(maxsize=64)
+        consumer = StreamConsumer(
+            BudgetExhaustedAgent(),
+            run_id="run-budget-pause",
+            queue=queue,
+            loop=asyncio.get_running_loop(),
+        )
+        thread = threading.Thread(
+            target=consumer.run,
+            args=("继续开发", ctx, "t-budget-pause"),
+            daemon=True,
+        )
+        thread.start()
+        events = await _collect(queue, stop_types=("run.paused", "run.end", "run.cancelled", "run.error"))
+        thread.join(timeout=5)
+        return events
+
+    events = asyncio.run(scenario())
+    assert isinstance(events[-1], RunPaused)
+    assert "模型调用已用尽" in events[-1].reason
+    assert events[-1].plan_version == 1
+
+
+def test_p5_file_existence_does_not_clear_failed_acceptance_check(tmp_path):
+    """P5.1：文件写入存在不能清除必验项失败状态，RunEnd 仍标记 delivery_blocked。"""
+    (tmp_path / "index.html").write_text("<div>ok</div>", encoding="utf-8")
+    ctx = AgentContext(task_name="验收阻塞测试", workspace=str(tmp_path))
+    ctx.plan_state.apply_model_todos([{
+        "id": "s1",
+        "content": "验证后端",
+        "status": "in_progress",
+        "required_commands": [{"argv": ["pytest"], "cwd": "."}],
+        "acceptance_ids": ["H01-BE"],
+        "acceptance_items": [{"id": "H01-BE", "precondition": "a", "action": "b", "expected": "c", "required": True}],
+    }])
+    ctx.plan_state.record_acceptance_evidence(
+        acceptance_id="H01-BE",
+        step_id="s1",
+        required=True,
+        code_digest="abc",
+        cwd=".",
+        argv=["pytest"],
+        exit_code=1,
+        status="failed",
+        summary="AssertionError",
+    )
+
+    class WriteFileAgent:
+        def stream(self, *args, **kwargs):
+            yield "custom", {"type": "tool.start", "name": "edit_file", "call_id": "e1", "args": {"path": "index.html"}}
+            yield "custom", {"type": "tool.end", "name": "edit_file", "call_id": "e1", "ok": True}
+            yield "values", {"messages": [AIMessage(content="文件已修改。")]}
+
+    async def scenario():
+        queue = asyncio.Queue(maxsize=64)
+        consumer = StreamConsumer(
+            WriteFileAgent(),
+            run_id="run-file-not-clear",
+            queue=queue,
+            loop=asyncio.get_running_loop(),
+        )
+        thread = threading.Thread(
+            target=consumer.run,
+            args=("修改 index.html", ctx, "t-file-not-clear"),
+            daemon=True,
+        )
+        thread.start()
+        events = await _collect(queue)
+        thread.join(timeout=5)
+        return events
+
+    end = asyncio.run(scenario())[-1]
+    assert isinstance(end, RunEnd)
+    assert end.delivery_blocked is True
+    assert "H01-BE" in end.delivery_block_reason
+    assert "[交付受阻]" in end.output

@@ -1,0 +1,128 @@
+"""受控本地服务与浏览器真实验收工具（P6）。
+
+本模块仅提供受控验收入口 `run_local_acceptance`，不改变 `commands.py`
+与 `web.py` 的原有安全限制。所有调用均登记为 `workspace_command`，必须
+逐次审批，并在隔离副本、回环地址和严格超时边界内执行。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Literal
+
+from langchain_core.tools import tool
+
+from ..acceptance_runner import (
+    AcceptanceInstanceSpec,
+    run_local_acceptance_suite,
+)
+from ..context import check_cancelled, get_current_context
+from ..redaction import redact_sensitive_text
+from . import files as files_mod
+
+
+def _resolve_acceptance_dir(cwd: str) -> Path:
+    root = files_mod.workspace_root()
+    candidate = (root / (cwd or ".")).resolve()
+    if not candidate.is_relative_to(root) or not candidate.is_dir():
+        raise ValueError("cwd 必须是当前工作目录内已存在的目录。")
+    return candidate
+
+
+@tool(parse_docstring=True)
+def run_local_acceptance(
+    case: Literal["auto", "history", "dates", "desktop"] = "auto",
+    cwd: str = ".",
+    port: int = 0,
+    startup_timeout_seconds: int = 12,
+    phase: Literal["preflight", "verify", "reverify"] = "verify",
+) -> str:
+    """在隔离环境下启动受控本地服务或独立测试版桌面应用并执行真实验收。每次调用均需逐次审批。
+
+    Args:
+        case: 验收类型，支持 auto（自动识别）、history（Web 端到端）、dates（日期区间接口）或 desktop（macOS 独立测试版桌面应用）。
+        cwd: 相对于当前工作目录的子项目路径，默认 "."。
+        port: 回环监听端口，0 表示自动分配空闲端口，或指定 1024-65535 的端口。
+        startup_timeout_seconds: 服务启动就绪超时秒数（1-30，默认 12）。
+        phase: 验收阶段，支持 preflight（仅预检条件）、verify（首次验收）或 reverify（修复后复验）。
+    """
+    ctx = get_current_context()
+    check_cancelled(ctx)
+    try:
+        project_root = _resolve_acceptance_dir(cwd)
+    except ValueError as exc:
+        return str(exc)
+
+    if case == "desktop":
+        from ..desktop_acceptance import DesktopAcceptanceSpec, run_desktop_acceptance_suite
+
+        test_home = Path.home() / "Documents" / "AXU" / f"p8-app-home-{project_root.name}"
+        report = run_desktop_acceptance_suite(
+            DesktopAcceptanceSpec(
+                workspace=project_root,
+                test_home=test_home,
+                startup_timeout_seconds=float(max(10, startup_timeout_seconds)),
+            )
+        )
+        if ctx is not None:
+            ctx.last_acceptance_report = report
+            cleanup = report.get("cleanup") or {}
+            setattr(ctx, "last_acceptance_cleanup", cleanup)
+            if not cleanup.get("cleanup_complete", True):
+                reason = f"桌面测试实例清理或隔离核对未完成：{cleanup.get('cleanup_error') or '存在残留'}，已阻止同步。"
+                if hasattr(ctx, "plan_state") and ctx.plan_state is not None:
+                    ctx.plan_state.delivery_blocked = True
+                    ctx.plan_state.delivery_block_reason = reason
+        return redact_sensitive_text(json.dumps(report, ensure_ascii=False, indent=2))
+
+    spec = AcceptanceInstanceSpec(
+        project_root=project_root,
+        mode="python_api" if case == "dates" else ("web_e2e" if case == "history" else "auto"),
+        host="127.0.0.1",
+        port=port,
+        startup_timeout_seconds=float(startup_timeout_seconds),
+        phase=phase,
+    )
+    report = run_local_acceptance_suite(spec, context=ctx)
+    if ctx is not None:
+        ctx.last_acceptance_report = report
+        cleanup = report.get("cleanup") or {}
+        setattr(ctx, "last_acceptance_cleanup", cleanup)
+        if not cleanup.get("cleanup_complete", True):
+            reason = f"本地验收资源清理未完成：{cleanup.get('cleanup_error') or '进程或端口未释放'}，已阻止同步。"
+            if hasattr(ctx, "plan_state") and ctx.plan_state is not None:
+                ctx.plan_state.delivery_blocked = True
+                ctx.plan_state.delivery_block_reason = reason
+                if hasattr(ctx, "persist_plan_version"):
+                    ctx.persist_plan_version(actor="model", action="acceptance_cleanup_incomplete", summary=reason)
+        dev_task_id = getattr(ctx, "dev_task_id", "") or ""
+        store = getattr(ctx, "runtime_store", None)
+        ws = str(getattr(ctx, "workspace", "") or "")
+        if dev_task_id and store is not None and ws:
+            from ..task_delivery import archive_acceptance_screenshots, build_and_archive_task_report
+
+            archive_acceptance_screenshots(
+                store,
+                task_id=dev_task_id,
+                run_id=getattr(ctx, "run_id", "") or "",
+                workspace=ws,
+                acceptance_report=report,
+            )
+            build_and_archive_task_report(store, task_id=dev_task_id, workspace=ws)
+
+    summary_payload = {
+        "passed": report["passed"],
+        "blocked": report["blocked"],
+        "blocked_reason": report["blocked_reason"],
+        "phase": report["phase"],
+        "detected_case": (report.get("preflight") or {}).get("detected_case"),
+        "identity": report.get("identity"),
+        "api_result": report.get("api_result"),
+        "web_result": report.get("web_result"),
+        "cleanup": report.get("cleanup"),
+    }
+    return redact_sensitive_text(json.dumps(summary_payload, ensure_ascii=False, indent=2))
+
+
+ACCEPTANCE_TOOLS = [run_local_acceptance]

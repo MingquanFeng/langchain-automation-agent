@@ -825,3 +825,69 @@ def test_windows_venv_scripts_python_resolution(command_workspace, monkeypatch):
     preview, err = commands_mod.prepare_install_preview({"package": "fastapi", "version": "0.115.0"})
     assert err == ""
     assert preview["argv"][0] == str(win_py)
+
+
+def test_p5_skipped_or_empty_tests_and_source_mutation_during_test(command_workspace, monkeypatch):
+    """P5.2：跳过或无实际用例不得计为通过；测试期间源码变更将结果标为 stale。"""
+    from agent.verification import classify_check_outcome, compute_code_and_config_digest
+
+    # 1. pytest 无用例（exit_code=5）或全跳过
+    st1, reason1 = classify_check_outcome(
+        argv=["python", "-m", "pytest", "-q"],
+        raw_status="failed",
+        exit_code=5,
+        output="collected 0 items\n",
+    )
+    assert st1 == "skipped_or_empty"
+    assert "不得计为通过" in reason1
+
+    st2, reason2 = classify_check_outcome(
+        argv=["python", "-m", "pytest", "-q"],
+        raw_status="succeeded",
+        exit_code=0,
+        output="2 skipped in 0.01s\n",
+    )
+    assert st2 == "skipped_or_empty"
+
+    # 2. 测试执行期间修改源码/关键配置，前后摘要不一致应标为 stale
+    (command_workspace / "src.py").write_text("x = 1\n", encoding="utf-8")
+    before_d, _ = compute_code_and_config_digest(command_workspace)
+    (command_workspace / "src.py").write_text("x = 2\n", encoding="utf-8")
+    after_d, _ = compute_code_and_config_digest(command_workspace)
+    st3, _ = classify_check_outcome(
+        argv=["python", "-m", "pytest", "-q"],
+        raw_status="succeeded",
+        exit_code=0,
+        output="1 passed in 0.01s\n",
+        before_digest=before_d,
+        after_digest=after_d,
+    )
+    assert st3 == "stale"
+
+    # 3. 真实运行 _run_audited_command 期间修改文件，结果不得计为通过
+    class _Store:
+        def start_command_execution(self, **_kwargs):
+            return 1
+
+        def finish_command_execution(self, *_args, **_kwargs):
+            pass
+
+    import runtime.storage as storage_mod
+
+    monkeypatch.setattr(storage_mod, "get_runtime_store", lambda: _Store())
+
+    def _mutating_process(argv, cwd, timeout_seconds, context):
+        (command_workspace / "src.py").write_text("x = 3\n", encoding="utf-8")
+        return "succeeded", 0, "1 passed in 0.01s\n"
+
+    monkeypatch.setattr(commands_mod, "_run_process", _mutating_process)
+    ctx = AgentContext(run_id="r-mutate")
+    runtime = SimpleNamespace(context=ctx, tool_call_id="call-mutate")
+    out = commands_mod.run_command.func(
+        argv=[sys.executable, "-m", "pytest", "-q"],
+        cwd=".",
+        timeout_seconds=60,
+        runtime=runtime,
+    )
+    assert "已失效" in out
+    assert ctx.command_check_details["call-mutate"]["status"] == "stale"

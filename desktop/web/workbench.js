@@ -1,5 +1,6 @@
 import { renderMarkdown } from "./markdown.js";
 import { normalizeServiceOrigin } from "./shared.js";
+import { historyDateRange, historyPreferenceKey, isHistoryRunRecord, parseHistorySelection } from "./history_date_filter.mjs";
 
 const $ = (selector) => document.querySelector(selector);
 const form = $("#chatForm");
@@ -117,6 +118,9 @@ const sessionHistoryStatus = $("#sessionHistoryStatus");
 const sessionHistoryLoadMoreButton = $("#sessionHistoryLoadMoreButton");
 const historyList = $("#historyList");
 const historyStatus = $("#historyStatus");
+const historyDateStart = $("#historyDateStart");
+const historyDateEnd = $("#historyDateEnd");
+const historyDateClear = $("#historyDateClear");
 const refreshHistoryButton = $("#refreshHistoryButton");
 const exportChatButton = $("#exportChatButton");
 const clearHistoryButton = $("#clearHistoryButton");
@@ -132,6 +136,14 @@ const logSearchList = $("#logSearchList");
 const closeSettingsDialogButton = $("#closeSettingsDialog");
 const openModelSettingsButton = $("#openModelSettingsButton");
 const openServiceSettingsButton = $("#openServiceSettingsButton");
+const openTaskReportButton = $("#openTaskReportButton");
+const taskReportDialog = $("#taskReportDialog");
+const taskReportStatus = $("#taskReportStatus");
+const taskReportSelect = $("#taskReportSelect");
+const taskReportBody = $("#taskReportBody");
+const refreshTaskReportButton = $("#refreshTaskReportButton");
+const syncTaskReportButton = $("#syncTaskReportButton");
+const closeTaskReportDialogButton = $("#closeTaskReportDialog");
 const sidebarConnection = $("#sidebarConnection");
 const sidebarConnectionText = $("#sidebarConnectionText");
 const sidebarConnectionUrl = $("#sidebarConnectionUrl");
@@ -202,6 +214,8 @@ let sessionHistoryLoading = false;
 let historyOffset = 0;
 let historyHasMore = false;
 let historyLoading = false;
+let historyGeneration = 0;
+let historyReloadPending = false;
 let memoryRecords = [];
 let sidebarRequest = 0;
 let recoveryRequest = 0;
@@ -343,6 +357,8 @@ function setWorkingDirectory(path, directories) {
     sidebarThreadList.replaceChildren();
   }
   currentWorkingDirectory = typeof path === "string" ? path : "";
+  restoreHistorySelection();
+  if (changed && historyDialog.open) void loadRunHistory(true);
   savedDirectories = Array.isArray(directories) ? directories : [];
   const directoryName = directoryLabel(currentWorkingDirectory);
   workingDirectoryName.textContent = directoryName;
@@ -365,7 +381,32 @@ function setWorkingDirectory(path, directories) {
   historyScope.hidden = !currentWorkingDirectory;
   if (changed) void loadSidebarThreads();
   void loadArtifacts();
-  if (socket?.readyState === WebSocket.OPEN) void recoverInterruptedRepairs();
+  if (socket?.readyState === WebSocket.OPEN) {
+    void recoverInterruptedRepairs();
+    void loadInterruptedTakeovers();
+  }
+}
+
+const loadedTakeoverRunIds = new Set();
+
+async function loadInterruptedTakeovers() {
+  if (!serviceAccessToken || !currentWorkingDirectory) return;
+  const workspace = currentWorkingDirectory;
+  try {
+    const response = await serviceFetch(historyPath("/runs/interrupted", "current"));
+    if (!response.ok) return;
+    const data = await response.json();
+    if (workspace !== currentWorkingDirectory) return;
+    const items = Array.isArray(data.items) ? data.items : [];
+    for (const item of items.slice(0, 1)) {
+      const runId = item?.run?.run_id;
+      if (runId && !loadedTakeoverRunIds.has(runId)) {
+        await loadTakeoverCard(runId);
+      }
+    }
+  } catch (_) {
+    // 启动恢复提示失败不阻塞工作台
+  }
 }
 
 async function recoverInterruptedRepairs() {
@@ -490,6 +531,20 @@ function renderPlanPermissionPreview(preview) {
   const values = (items) => Array.isArray(items) && items.length ? items.join("、") : "未列明";
   const budget = preview.budget || {};
   const limit = (value, unit = "") => Number(value) > 0 ? `${value}${unit}` : "未设置";
+  const used = budget.used || {};
+  const rem = budget.remaining || {};
+  const fmtBudget = (label, maxVal, usedVal, remVal, unit = "") => {
+    const maxText = Number(maxVal) > 0 ? `${maxVal}${unit}` : "未设置";
+    if (remVal === undefined && usedVal === undefined) return `${label} ${maxText}`;
+    const usedText = usedVal === null || usedVal === undefined ? "未知" : `${usedVal}${unit}`;
+    const remText = remVal === null || remVal === undefined ? "未知" : `${remVal}${unit}`;
+    return `${label} ${usedText}/${maxText}（剩余 ${remText}）`;
+  };
+  const costText = budget.cost_status === "known" && used.cost_usd !== null && used.cost_usd !== undefined
+    ? (Number(budget.max_run_cost_usd) > 0
+      ? `$${used.cost_usd}/$${budget.max_run_cost_usd}（剩余 $${rem.cost_usd ?? "未知"}）`
+      : `$${used.cost_usd}`)
+    : (Number(budget.max_run_cost_usd) > 0 ? `未知（上限 $${budget.max_run_cost_usd}）` : "未知");
   const statusLabel = preview.delivery_blocked
     ? "禁止交付"
     : (preview.revoked ? "已撤销" : (preview.approved ? "已授权" : "待授权"));
@@ -501,7 +556,7 @@ function renderPlanPermissionPreview(preview) {
     `其他命令：${commands(preview.other_commands)}`,
     `验收实例：${values(preview.acceptance_targets)}`,
     `验收项：${values(preview.acceptance_ids)}`,
-    `预算：模型调用 ${limit(budget.max_model_calls)}；Token ${limit(budget.max_run_tokens)}；费用 ${limit(budget.max_run_cost_usd, " USD")}；时长 ${limit(budget.max_run_duration_seconds, " 秒")}`,
+    `预算：${fmtBudget("模型调用", budget.max_model_calls, used.model_calls, rem.model_calls)}；${fmtBudget("工具调用", budget.max_tool_calls, used.tool_calls, rem.tool_calls)}；${fmtBudget("Token", budget.max_run_tokens, used.tokens, rem.tokens)}；${fmtBudget("时长", budget.max_run_duration_seconds, used.duration_seconds, rem.duration_seconds, " 秒")}；费用 ${costText}`,
     `额外审批：${values(preview.additional_approvals)}`,
   ];
   if (preview.authorization_id && (preview.approved || preview.revoked)) {
@@ -963,6 +1018,36 @@ function historyPath(path, scope = historyScope.value) {
   return `${path}${path.includes("?") ? "&" : "?"}scope=${scope}`;
 }
 
+function restoreHistorySelection() {
+  let raw = null;
+  try {
+    raw = localStorage.getItem(historyPreferenceKey(currentWorkingDirectory, historyScope.value));
+  } catch {
+    // WebView 存储不可用时仍可使用本轮筛选。
+  }
+  const selected = parseHistorySelection(raw);
+  historyDateStart.value = selected.start;
+  historyDateEnd.value = selected.end;
+}
+
+function applyHistorySelection() {
+  try {
+    historyDateRange(historyDateStart.value, historyDateEnd.value);
+  } catch (error) {
+    historyStatus.textContent = error.message;
+    return;
+  }
+  try {
+    localStorage.setItem(
+      historyPreferenceKey(currentWorkingDirectory, historyScope.value),
+      JSON.stringify({ start: historyDateStart.value, end: historyDateEnd.value }),
+    );
+  } catch {
+    // 存储失败只影响重启恢复，不影响当前筛选。
+  }
+  void loadRunHistory(true);
+}
+
 function renderSidebarThread(session) {
   const item = document.createElement("button");
   item.type = "button";
@@ -1403,20 +1488,32 @@ async function loadChecksForChat(runId) {
 }
 
 async function loadRunHistory(reset = false) {
-  if (historyLoading) return;
   if (reset) {
+    historyGeneration += 1;
     historyOffset = 0;
     historyHasMore = false;
     historyList.replaceChildren();
   }
+  if (historyLoading) {
+    if (reset) historyReloadPending = true;
+    return;
+  }
+  const generation = historyGeneration;
   historyLoading = true;
   updateHistoryControls();
   historyStatus.textContent = historyOffset ? `已加载 ${historyOffset} 条记录，正在读取更多…` : "正在加载运行记录…";
   try {
-    const response = await serviceFetch(historyPath(`/runs?limit=50&offset=${historyOffset}`));
+    const range = historyDateRange(historyDateStart.value, historyDateEnd.value);
+    const params = new URLSearchParams({ limit: "50", offset: String(historyOffset) });
+    if (range.startedAfter !== null) params.set("started_after", String(range.startedAfter));
+    if (range.startedBefore !== null) params.set("started_before", String(range.startedBefore));
+    const response = await serviceFetch(historyPath(`/runs?${params}`));
     if (!response.ok) throw await apiError(response, "读取运行记录失败");
     const runs = await response.json();
-    if (!Array.isArray(runs)) throw new Error("运行记录格式无效");
+    if (generation !== historyGeneration) return;
+    if (!Array.isArray(runs) || !runs.every(isHistoryRunRecord)) {
+      throw new Error("运行记录格式无效：缺少运行编号或开始时间");
+    }
     for (const run of runs) historyList.append(renderHistoryRun(run));
     historyOffset += runs.length;
     historyHasMore = runs.length === 50;
@@ -1425,17 +1522,24 @@ async function loadRunHistory(reset = false) {
     if (historyOffset === 0) {
       const empty = document.createElement("div");
       empty.className = "history-empty";
-      empty.textContent = "还没有运行记录。提交任务后，历史会显示在这里。";
+      const filtered = historyDateStart.value || historyDateEnd.value;
+      empty.textContent = filtered
+        ? "该日期范围内没有运行记录。"
+        : "还没有运行记录。提交任务后，历史会显示在这里。";
       historyList.append(empty);
-      historyStatus.textContent = "暂无运行记录";
+      historyStatus.textContent = filtered ? "该日期范围内无记录" : "暂无运行记录";
     } else {
       historyStatus.textContent = `已加载 ${historyOffset} 条记录${historyHasMore ? "，可继续向前翻阅" : ""}`;
     }
   } catch (error) {
-    historyStatus.textContent = error.message;
+    if (generation === historyGeneration) historyStatus.textContent = error.message;
   } finally {
     historyLoading = false;
     updateHistoryControls();
+    if (historyReloadPending) {
+      historyReloadPending = false;
+      void loadRunHistory(false);
+    }
   }
 }
 
@@ -1648,7 +1752,7 @@ function scrollToBottom() {
   messages.scrollTop = messages.scrollHeight;
 }
 
-async function launchTakeoverResume(run, { instruction = "", planTodos = null, planVersion = null } = {}) {
+async function launchTakeoverResume(run, { instruction = "", planTodos = null, planVersion = null, reauthorizePlan = false } = {}) {
   beginRecentTask(`继续：${run.task_name || run.instruction || "暂停任务"}`);
   setBusy(true);
   currentAssistantBubble = null;
@@ -1665,6 +1769,7 @@ async function launchTakeoverResume(run, { instruction = "", planTodos = null, p
       payload.plan_todos = planTodos;
       if (typeof planVersion === "number") payload.plan_version = planVersion;
     }
+    if (reauthorizePlan) payload.reauthorize_plan = true;
     ws.send(JSON.stringify(payload));
   } catch (error) {
     setBusy(false);
@@ -1674,10 +1779,12 @@ async function launchTakeoverResume(run, { instruction = "", planTodos = null, p
 }
 
 async function loadTakeoverCard(runId) {
+  if (loadedTakeoverRunIds.has(runId)) return;
   try {
     const response = await serviceFetch(historyPath(`/runs/${encodeURIComponent(runId)}/takeover`, "current"));
     if (!response.ok) return;
     const data = await response.json();
+    loadedTakeoverRunIds.add(runId);
     const card = document.createElement("article");
     card.className = "takeover-card";
 
@@ -1700,6 +1807,22 @@ async function loadTakeoverCard(runId) {
     const checkSummary = (data.checks || []).map((c) => `${c.category}(退出码 ${c.exit_code ?? "?"})`).join("、") || "无";
     meta.textContent = `已完成工具 ${completedCalls} 项（失败 ${failedCalls} 项） · 文件备份 ${approvedBackups.length} 份 · 检查结果：${checkSummary}`;
     card.append(meta);
+
+    const rec = data.recovery_context;
+    if (rec && rec.has_dev_task) {
+      const recLine = document.createElement("div");
+      recLine.className = "takeover-meta";
+      const budget = rec.budget_summary || {};
+      const remModel = budget.remaining_model_calls ?? "?";
+      const remTool = budget.remaining_tool_calls ?? "?";
+      const issueCount = Array.isArray(rec.issue_rounds) ? rec.issue_rounds.length : 0;
+      const maxRound = (rec.issue_rounds || []).reduce((m, i) => Math.max(m, i.rounds_used || 0), 0);
+      const changedCount = (rec.file_changes_summary?.expected || []).length;
+      const unknownCount = (rec.file_changes_summary?.unknown || []).length;
+      const pendingWrites = Array.isArray(rec.pending_write_verifications) ? rec.pending_write_verifications.length : 0;
+      recLine.textContent = `开发任务 ${rec.task_id} · 计划改动 ${changedCount} 个（未知 ${unknownCount}） · 问题 ${issueCount} 项（最高 ${maxRound}/3 轮） · 剩余预算：模型 ${remModel} 次 / 工具 ${remTool} 次` + (pendingWrites ? ` · 待核实写入 ${pendingWrites} 项` : "");
+      card.append(recLine);
+    }
 
     if (Array.isArray(data.baseline_warnings) && data.baseline_warnings.length) {
       const warn = document.createElement("div");
@@ -1765,6 +1888,16 @@ async function loadTakeoverCard(runId) {
 
     const actionRow = document.createElement("div");
     actionRow.className = "takeover-actions";
+    let reauthorizeBox = null;
+    if (rec?.can_reauthorize) {
+      const reauthLabel = document.createElement("label");
+      reauthLabel.style.cssText = "display:inline-flex;align-items:center;gap:6px;font-size:12px;";
+      reauthorizeBox = document.createElement("input");
+      reauthorizeBox.type = "checkbox";
+      reauthorizeBox.checked = false;
+      reauthLabel.append(reauthorizeBox, "确认并重新授权继续（核对原目录、副本与未决写入）");
+      actionRow.append(reauthLabel);
+    }
     const resumeBtn = document.createElement("button");
     resumeBtn.type = "button";
     resumeBtn.className = "history-action";
@@ -1772,16 +1905,18 @@ async function loadTakeoverCard(runId) {
     resumeBtn.disabled = !data.can_takeover_resume || Boolean(activeRunId);
     resumeBtn.addEventListener("click", async () => {
       const note = extraInput.value.trim();
-      if (!data.can_auto_resume && !note) {
-        addNotice("当前检查点需要补充说明或下一步指令才能从安全边界继续。", true);
+      const reauth = Boolean(reauthorizeBox?.checked);
+      if (!data.can_auto_resume && !note && !reauth) {
+        addNotice("当前检查点需要补充说明或确认重新授权才能从安全边界继续。", true);
         extraInput.focus();
         return;
       }
       resumeBtn.disabled = true;
       await launchTakeoverResume(data.run, {
-        instruction: note,
+        instruction: note || (reauth ? "确认恢复并先核对当前磁盘结果与证据后再继续。" : ""),
         planTodos: editableTodos.length ? editableTodos : null,
         planVersion: typeof currentPlanVersion === "number" ? currentPlanVersion : null,
+        reauthorizePlan: reauth,
       });
     });
     actionRow.append(resumeBtn);
@@ -2503,6 +2638,7 @@ function connect() {
       void loadSidebarThreads();
       void loadArtifacts();
       void recoverInterruptedRepairs();
+      void loadInterruptedTakeovers();
       resolve(currentSocket);
     }, { once: true });
     currentSocket.addEventListener("error", () => {
@@ -2700,11 +2836,19 @@ refreshHistoryButton.addEventListener("click", () => {
 });
 refreshArtifactsButton.addEventListener("click", () => { void loadArtifacts(); });
 historyScope.addEventListener("change", () => {
+  restoreHistorySelection();
   historyScopeHint.textContent = historyScope.value === "legacy"
     ? "旧版没有记录目录。打开旧会话并继续发送消息，即可归入当前目录。"
     : "打开历史会话后可发送新消息；未完成任务不会自动续跑。";
   void loadThreadHistory(true);
   void loadRunHistory(true);
+});
+historyDateStart.addEventListener("change", applyHistorySelection);
+historyDateEnd.addEventListener("change", applyHistorySelection);
+historyDateClear.addEventListener("click", () => {
+  historyDateStart.value = "";
+  historyDateEnd.value = "";
+  applyHistorySelection();
 });
 sessionHistoryLoadMoreButton.addEventListener("click", () => {
   if (sessionHistoryHasMore) void loadThreadHistory(false);
@@ -3733,6 +3877,150 @@ if (window.parent !== window) {
     });
   });
   window.parent.postMessage({ type: "automation-agent.workbench.ready" }, window.location.origin);
-} else {
-  connectionHost.textContent = window.location.host;
+  } else {
+    connectionHost.textContent = window.location.host;
+  }
+
+const syncStateLabels = {
+  acceptance_passed: "验收通过（待同步）",
+  sync_blocked: "同步受阻",
+  delivered: "已交付",
+  not_synced: "未同步",
+  rolled_back: "已回滚",
+  conflict: "同步冲突",
+};
+
+async function loadTaskReport(taskId) {
+  if (!taskId || !taskReportBody || !taskReportStatus) return;
+  taskReportBody.replaceChildren();
+  taskReportStatus.textContent = "正在加载归档报告…";
+  if (syncTaskReportButton) syncTaskReportButton.disabled = true;
+  try {
+    const resp = await serviceFetch(historyPath(`/dev-tasks/${encodeURIComponent(taskId)}/report`, "current"));
+    if (!resp.ok) throw await apiError(resp, "读取交付报告失败");
+    const data = await resp.json();
+    const rep = data.report || {};
+    const stateText = syncStateLabels[data.sync_state] || data.sync_state || "未知";
+    taskReportStatus.textContent = `状态：${stateText} · 计划 v${data.plan_version ?? 0} · 范围 v${data.scope_version ?? 0}` + (data.sync_block_reason ? ` · 阻塞：${data.sync_block_reason}` : "");
+    if (syncTaskReportButton) syncTaskReportButton.disabled = data.sync_state === "delivered";
+
+    const accItems = Array.isArray(rep.acceptance_items) ? rep.acceptance_items : [];
+    const accSec = document.createElement("div");
+    accSec.innerHTML = "<strong>验收项</strong>";
+    const accList = document.createElement("ul");
+    for (const item of accItems) {
+      const li = document.createElement("li");
+      li.textContent = `${item.id} [${item.status}] · 预期：${item.expected || "-"} · 实际：${item.actual || "-"} · 版本：${(item.version?.code_digest || "").slice(0, 12) || "-"}`;
+      accList.append(li);
+    }
+    if (!accItems.length) {
+      const li = document.createElement("li");
+      li.textContent = "暂无验收项记录";
+      accList.append(li);
+    }
+    accSec.append(accList);
+    taskReportBody.append(accSec);
+
+    const shots = Array.isArray(rep.screenshots) ? rep.screenshots : [];
+    const shotSec = document.createElement("div");
+    shotSec.innerHTML = "<strong>目标窗口截图证据</strong>";
+    if (!shots.length) {
+      const p = document.createElement("p");
+      p.textContent = "暂无截图记录";
+      shotSec.append(p);
+    } else {
+      const grid = document.createElement("div");
+      grid.style.cssText = "display:flex;flex-wrap:wrap;gap:10px;margin-top:6px;";
+      for (const s of shots) {
+        const card = document.createElement("div");
+        card.style.cssText = "border:1px solid var(--border);border-radius:6px;padding:6px;max-width:220px;";
+        const cap = document.createElement("div");
+        cap.style.fontSize = "12px";
+        cap.textContent = `${s.label || s.shot_id} [${s.phase}/${s.status}]` + (s.needs_recapture ? "（需补采）" : "");
+        card.append(cap);
+        if (s.status === "archived") {
+          const img = document.createElement("img");
+          img.alt = s.label || s.shot_id;
+          img.style.cssText = "max-width:200px;max-height:140px;display:block;margin-top:4px;border-radius:4px;";
+          void serviceFetch(historyPath(`/dev-tasks/${encodeURIComponent(taskId)}/screenshots/${encodeURIComponent(s.shot_id)}`, "current"))
+            .then((r) => (r.ok ? r.blob() : null))
+            .then((blob) => { if (blob) img.src = URL.createObjectURL(blob); });
+          card.append(img);
+        }
+        grid.append(card);
+      }
+      shotSec.append(grid);
+    }
+    taskReportBody.append(shotSec);
+
+    const diffs = Array.isArray(rep.diffs) ? rep.diffs : [];
+    const diffSec = document.createElement("div");
+    diffSec.innerHTML = "<strong>脱敏差异</strong>";
+    const diffList = document.createElement("ul");
+    for (const d of diffs) {
+      const li = document.createElement("li");
+      li.textContent = `${d.path} (${d.kind}, ${d.classification})`;
+      diffList.append(li);
+    }
+    if (!diffs.length) {
+      const li = document.createElement("li");
+      li.textContent = "无文件差异";
+      diffList.append(li);
+    }
+    diffSec.append(diffList);
+    taskReportBody.append(diffSec);
+  } catch (error) {
+    taskReportStatus.textContent = error.message;
+  }
 }
+
+async function openTaskReportDialog() {
+  if (!taskReportDialog || !taskReportSelect) return;
+  taskReportDialog.showModal();
+  taskReportSelect.replaceChildren();
+  taskReportBody.replaceChildren();
+  taskReportStatus.textContent = "正在读取开发任务列表…";
+  try {
+    const resp = await serviceFetch(historyPath("/dev-tasks", "current"));
+    if (!resp.ok) throw await apiError(resp, "读取开发任务失败");
+    const data = await resp.json();
+    const items = Array.isArray(data.items) ? data.items : [];
+    if (!items.length) {
+      taskReportStatus.textContent = "当前工作区暂无开发任务报告。";
+      if (syncTaskReportButton) syncTaskReportButton.disabled = true;
+      return;
+    }
+    for (const item of items) {
+      const opt = document.createElement("option");
+      opt.value = item.task_id;
+      opt.textContent = `${item.task_id} · ${item.title} (${syncStateLabels[item.sync_state] || item.sync_state})`;
+      taskReportSelect.append(opt);
+    }
+    await loadTaskReport(items[0].task_id);
+  } catch (error) {
+    taskReportStatus.textContent = error.message;
+  }
+}
+
+if (openTaskReportButton) openTaskReportButton.addEventListener("click", () => { void openTaskReportDialog(); });
+if (closeTaskReportDialogButton) closeTaskReportDialogButton.addEventListener("click", () => taskReportDialog?.close());
+if (refreshTaskReportButton) refreshTaskReportButton.addEventListener("click", () => {
+  if (taskReportSelect?.value) void loadTaskReport(taskReportSelect.value);
+});
+if (taskReportSelect) taskReportSelect.addEventListener("change", () => {
+  if (taskReportSelect.value) void loadTaskReport(taskReportSelect.value);
+});
+if (syncTaskReportButton) syncTaskReportButton.addEventListener("click", async () => {
+  const taskId = taskReportSelect?.value;
+  if (!taskId) return;
+  syncTaskReportButton.disabled = true;
+  try {
+    const resp = await serviceFetch(historyPath(`/dev-tasks/${encodeURIComponent(taskId)}/sync`, "current"), { method: "POST" });
+    const data = await resp.json();
+    addNotice(data.ok ? `任务 ${taskId} 已安全同步并交付。` : `同步受阻：${data.reason || "存在冲突"}`, !data.ok);
+    await loadTaskReport(taskId);
+  } catch (error) {
+    addNotice(error.message, true);
+    syncTaskReportButton.disabled = false;
+  }
+});

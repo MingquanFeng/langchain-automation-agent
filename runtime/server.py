@@ -78,6 +78,12 @@ async def lifespan(app: FastAPI):
     store = get_runtime_store()
     store.initialize()
     store.mark_interrupted_runs()
+    try:
+        from agent.task_delivery import recover_sync_batches
+
+        recover_sync_batches(store)
+    except Exception:
+        logger.exception("启动时恢复未完成同步批次失败")
     configure_persistence(store)
     app.state.runtime_store = store
 
@@ -115,7 +121,9 @@ app.state.desktop_access = None
 
 
 def desktop_schedule_authorized(app_obj: FastAPI) -> bool:
-    """独立服务默认允许调度；桌面托管服务需经显式后台调度授权。"""
+    """独立服务默认允许调度；桌面托管服务需经显式后台调度授权，测试模式强制关闭。"""
+    if os.getenv("AUTOMATION_AGENT_TEST_MODE") == "1" or os.getenv("AXU_DISABLE_SCHEDULER") == "1":
+        return False
     return (
         getattr(app_obj.state, "desktop_access", None) is None
         or os.getenv("AUTOMATION_AGENT_DESKTOP_SCHEDULE") == "1"

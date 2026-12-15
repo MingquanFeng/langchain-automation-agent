@@ -1,6 +1,6 @@
 # 阿序复杂开发实施路线图与验收清单（P0～P9）
 
-**规划日期** 2026-12-12 · **状态** P4 已完成（已完成 20/40） · **范围** 10 个阶段，40 项任务
+**规划日期** 2026-12-12 · **状态** P8 已完成（已完成 36/40） · **范围** 10 个阶段，40 项任务
 
 [需求与已确定的行为](COMPLEX_DEVELOPMENT_REQUIREMENTS.md) · [仓库开发实施计划](DEVELOPMENT_PLAN.md)
 
@@ -129,56 +129,66 @@
 
 依赖 P2～P4。改造 `agent/middleware/custom.py`、`agent/middleware/events.py`、`agent/context.py`、`agent/graph.py`、`runtime/consumer.py` 和 `runtime/storage.py`。保持 `runtime/report_verification.py` 对原文档和 CSV 任务的既有语义。
 
-- [ ] **P5.1 单独记录每项检查。** 保存验收项、代码摘要、执行目录、命令、退出码、结果和时间。只有对应版本的必要检查通过才解除阻塞。后端失败后前端通过、`git status` 成功或文件存在均不能清除失败。
-- [ ] **P5.2 处理失效与漏测。** 测试前后比较源码和关键配置。改后将相关证据置为待复验，影响不明时重跑全部必验项。区分未执行、运行失败、超时、被拒绝、取消与已通过。跳过或没有实际用例不得计为通过。
-- [ ] **P5.3 按问题累计 3 轮。** 建议以任务、稳定验收项、失败行为和测试标识关联问题。首次发现不计修复轮次，开始修改时登记，复验使用同一轮。换报错或重启不重置。独立故障另计。三次仍失败暂停，禁止第四轮自动写入。
-- [ ] **P5.4 控制任务总预算。** 累计运行时间、模型和工具调用，含探索和续跑。保留已有安全限额，显式展示剩余量，任一耗尽时保存进度并允许清理。费用未知不得显示为零。用 P0 数据校准初值，任务获批前显示具体数值。
+- [x] **P5.1 单独记录每项检查。** 保存验收项、代码摘要、执行目录、命令、退出码、结果和时间。只有对应版本的必要检查通过才解除阻塞。后端失败后前端通过、`git status` 成功或文件存在均不能清除失败。
+- [x] **P5.2 处理失效与漏测。** 测试前后比较源码和关键配置。改后将相关证据置为待复验，影响不明时重跑全部必验项。区分未执行、运行失败、超时、被拒绝、取消与已通过。跳过或没有实际用例不得计为通过。
+- [x] **P5.3 按问题累计 3 轮。** 建议以任务、稳定验收项、失败行为和测试标识关联问题。首次发现不计修复轮次，开始修改时登记，复验使用同一轮。换报错或重启不重置。独立故障另计。三次仍失败暂停，禁止第四轮自动写入。
+- [x] **P5.4 控制任务总预算。** 累计运行时间、模型和工具调用，含探索和续跑。保留已有安全限额，显式展示剩余量，任一耗尽时保存进度并允许清理。费用未知不得显示为零。用 P0 数据校准初值，任务获批前显示具体数值。
 
 **回归与退出条件。** 扩展 `tests/test_commands.py`、`test_code_nav.py`、`test_p3_checks_and_budget.py`、`test_report_verification.py`、`test_consumer.py`。退出条件为失败不被无关成功掩盖，第二个问题独立计数，预算和轮次跨重启稳定。此时只可报告代码检查结果，尚不能判定真实验收通过。
+
+**P5 验证记录（2026-12-15）。** 新增 [verification.py](../agent/verification.py)，并在 [storage.py](../runtime/storage.py)（新增 `acceptance_checks` 与 `task_issues` 表及 `dev_tasks` 累计预算字段增量升级）、[context.py](../agent/context.py)、[commands.py](../agent/tools/commands.py)、[events.py](../agent/middleware/events.py)、[custom.py](../agent/middleware/custom.py)、[graph.py](../agent/graph.py)、[consumer.py](../runtime/consumer.py)、[ws.py](../runtime/ws.py) 与 [workbench.js](../desktop/web/workbench.js) 实现 P5.1～P5.4：按验收项保存代码摘要、执行目录、命令、退出码、结果与时间；测试前后比对源码与关键配置摘要并在改后将相关或全部必验项置为 `stale`；严格区分 `not_run`/`failed`/`timed_out`/`rejected`/`cancelled`/`skipped_or_empty`/`stale`/`passed`，拦截 0 用例或全跳过；以 `(task_id, acceptance_id, failure_behavior, test_id)` 关联问题，首次发现不计轮次、开始修改登记、复验同轮、换报错/重启不重置、第 4 轮自动写入强制拦截并暂停；以 P0 基线数据校准任务预算初值（模型 30、工具 50、Token 400,000、时长 600s），跨探索与续跑累计并显式展示剩余量，费用未知保持 `None`（界面显示“未知”），任一耗尽保存进度为 `RunPaused` 并提供 `task.cleanup` 清理隔离副本；保持 [report_verification.py](../runtime/report_verification.py) 原文档与 CSV 语义不变。扩展 [test_p3_checks_and_budget.py](../tests/test_p3_checks_and_budget.py)、[test_commands.py](../tests/test_commands.py)、[test_code_nav.py](../tests/test_code_nav.py)、[test_consumer.py](../tests/test_consumer.py) 后，定向 98 项与全量 Python 回归 656 项通过，桌面语法检查与 Markdown 测试 5/5 通过，并已重建桌面 `阿序 · Axu.app`。使用 `cua-driver` 后台模式在 `~/Documents/AXU/p5-app-home-20261215` 隔离目录中对打包 App 进行真实 GUI 实测：首次实测发现真实模型返回 `usage_metadata` 时 `estimate_run_cost()` 位置参数调用触发 `TypeError`，已在 [context.py](../agent/context.py)、[custom.py](../agent/middleware/custom.py) 与 [ws.py](../runtime/ws.py) 统一改为关键字参数并补回归；重跑回归与重建 App 后复测，权限预览成功展示 `预算：模型调用 4/30（剩余 26）；工具调用 6/50（剩余 44）；Token 51505/400000（剩余 348495）；时长 11.93 秒/600 秒（剩余 588.07 秒）；费用 未知`，`runtime.sqlite3` 持久化 `dev_tasks(status=succeeded, used_model_calls=5, used_tool_calls=6, used_tokens=66826, used_duration_ms=16314, used_cost_usd=None, cost_known=0)`。P5 全部 4 项任务已完成。
 
 ## P6 启动本地服务并执行真实验收
 
 依赖 P3～P5。`agent/tools/commands.py` 执行有时限的前台检查，`agent/tools/web.py` 禁止本地地址。建议新增受控验收入口，配合 `agent/tools/risk.py`、`agent/sandbox.py`、`agent/graph.py`、`runtime/runs.py` 和 `runtime/events.py`，保留通用工具原有限制。
 
-- [ ] **P6.1 先验证运行条件。** 选定项目支持的构建、启动和就绪检查方法，明确浏览器驱动可用性。限定本次副本、进程、回环地址、端口和超时。先验证隔离环境内可以建立受控连接，缺能力时报告阻塞，不能放开通用网络权限。
-- [ ] **P6.2 先完成无界面的 Python 服务。** 以隔离数据启动实际服务，验证实例身份和就绪状态，调用日期区间接口，核对边界日期、空结果、无效输入和工作区隔离。记录脱敏的预期与实际值。
-- [ ] **P6.3 完成 Web 端到端操作。** 使用独立浏览器会话访问本次实例。点击失败筛选、翻页、复位，按预置记录 ID 核对内容和顺序。截图覆盖关键成功结果、失败现场与修复后复验。接口正常但页面为空时判失败。
-- [ ] **P6.4 管理退出与重试。** 构建失败、启动超时、端口被占、浏览器中断、取消及正常结束都要清理本次资源。核对测试进程退出、端口释放，保留其他服务。清理失败时标明未完成并阻止同步。
+- [x] **P6.1 先验证运行条件。** 选定项目支持的构建、启动和就绪检查方法，明确浏览器驱动可用性。限定本次副本、进程、回环地址、端口和超时。先验证隔离环境内可以建立受控连接，缺能力时报告阻塞，不能放开通用网络权限。
+- [x] **P6.2 先完成无界面的 Python 服务。** 以隔离数据启动实际服务，验证实例身份和就绪状态，调用日期区间接口，核对边界日期、空结果、无效输入和工作区隔离。记录脱敏的预期与实际值。
+- [x] **P6.3 完成 Web 端到端操作。** 使用独立浏览器会话访问本次实例。点击失败筛选、翻页、复位，按预置记录 ID 核对内容和顺序。截图覆盖关键成功结果、失败现场与修复后复验。接口正常但页面为空时判失败。
+- [x] **P6.4 管理退出与重试。** 构建失败、启动超时、端口被占、浏览器中断、取消及正常结束都要清理本次资源。核对测试进程退出、端口释放，保留其他服务。清理失败时标明未完成并阻止同步。
 
 **回归与退出条件。** 扩展 `tests/test_sandbox_isolation.py`、`test_web_tools.py`、`test_hard_interrupt.py`、`test_runs.py`，另加本地服务与真实浏览器集成样本。退出条件为两个 P0 正向样本都有真实操作证据，异常样本不能误报通过，未触碰原项目。
+
+**P6 验证记录（2026-12-15）。** 新增 [acceptance_runner.py](../agent/acceptance_runner.py) 与受控验收工具 [acceptance.py](../agent/tools/acceptance.py)（`run_local_acceptance`，在 [risk.py](../agent/tools/risk.py) 登记为 `workspace_command` 并加入 `ALWAYS_PER_CALL_APPROVAL_TOOLS` 保持逐次审批，保留 [commands.py](../agent/tools/commands.py) 与 [web.py](../agent/tools/web.py) 原有安全限制不变）；在 [sandbox.py](../agent/sandbox.py) 新增 `allow_loopback_only` 策略（macOS `sandbox-exec` 仅放行 `localhost:*` 回环连接且阻断外网，Linux `bwrap` 保留只读与敏感路径屏蔽），在 [context.py](../agent/context.py) 与 [graph.py](../agent/graph.py) 接入验收报告记录与提示词规范。实现 P6.1 运行条件与浏览器驱动预检及隔离沙箱回环自检（修复打包 sidecar 下 `_resolve_python_executable` 误用冻结可执行文件导致缺少启动凭证的缺陷）、P6.2 无界面 Python/Uvicorn 服务启动（`/__axu_identity` 实例身份校验与 `/openapi.json` 就绪探针）与日期区间全边界/空结果/无效输入/工作区隔离脱敏核对、P6.3 独立 Playwright/Chrome 会话筛选/翻页/复位与失败/空页面/复验截图、P6.4 构建失败/启动超时/端口被占（保留其他服务）/取消硬中断/清理未完成阻止同步。扩展 [test_sandbox_isolation.py](../tests/test_sandbox_isolation.py)、[test_web_tools.py](../tests/test_web_tools.py)、[test_hard_interrupt.py](../tests/test_hard_interrupt.py)、[test_runs.py](../tests/test_runs.py) 并新增 [test_p6_local_acceptance.py](../tests/test_p6_local_acceptance.py)，定向 42 项与全量 Python 回归 665 项通过，桌面语法检查与 Markdown 测试 5/5 通过，并已重建桌面 `阿序 · Axu.app`。使用 `cua-driver` 后台模式在 `~/Documents/AXU/p4-app-20261214` 隔离目录对重建 App 完成真实 GUI 实测（`run-5a9b06aa`）：点击「仅允许本次」后启动沙箱化本地服务与真实浏览器，核对 `api_baseline`/`non_empty_render`/`initial_page` 通过并准确检出未改造基线缺少「失败」筛选按钮，保留失败截图且核实 `端口已释放：是`、`清理完整：是`、源码零改动。P6 全部 4 项任务已完成。
 
 ## P7 恢复任务、归档证据并安全同步
 
 依赖 P3～P6。沿用 `runtime/storage.py`、`runtime/routes_history.py`、`runtime/ws.py`、`runtime/consumer.py`、`runtime/concurrency.py`、`agent/tools/edits.py` 与 `desktop/web/workbench.html`、`workbench.js`。当前按会话限制并发，写回原目录还需协调同一项目的多个任务。
 
-- [ ] **P7.1 恢复未完成任务。** 启动时加载原工作区的进度、修改、问题轮次、剩余预算和阻塞原因。用户确认并重新授权后核对原目录、副本、未决操作与证据。重启前已写入但未记录完成的步骤先核实结果，不盲目重放。
-- [ ] **P7.2 归档截图与报告。** 每个验收项显示预期、实际、版本和证据。界面任务只捕获目标测试窗口，保留关键成功、失败和复验截图。报告含脱敏差异、命令、修复过程和同步状态。按原工作区与任务编号访问，清理测试副本后仍可回看。截图缺失或含敏感信息时明确标记并补采。
-- [ ] **P7.3 同步前统一核对。** 授权有效、必验项在最新版本通过、证据完整、测试进程退出后，再检查原目录。对同一原目录串行写入，复核已有目标、新增重名及相关依赖。冲突时保持原样并列出路径。仅写回已批准的差异，排除缓存、测试数据和截图。
-- [ ] **P7.4 记录每个文件写入前后的状态。** 写完再次核对文件与暂存区。中途异常仅恢复仍匹配本次写入的文件，外部改动保留并提示处理。若全部已写完而报告尚未更新，核对后补记结果。报告区分验收通过、同步受阻和已交付。
+- [x] **P7.1 恢复未完成任务。** 启动时加载原工作区的进度、修改、问题轮次、剩余预算和阻塞原因。用户确认并重新授权后核对原目录、副本、未决操作与证据。重启前已写入但未记录完成的步骤先核实结果，不盲目重放。
+- [x] **P7.2 归档截图与报告。** 每个验收项显示预期、实际、版本和证据。界面任务只捕获目标测试窗口，保留关键成功、失败和复验截图。报告含脱敏差异、命令、修复过程和同步状态。按原工作区与任务编号访问，清理测试副本后仍可回看。截图缺失或含敏感信息时明确标记并补采。
+- [x] **P7.3 同步前统一核对。** 授权有效、必验项在最新版本通过、证据完整、测试进程退出后，再检查原目录。对同一原目录串行写入，复核已有目标、新增重名及相关依赖。冲突时保持原样并列出路径。仅写回已批准的差异，排除缓存、测试数据和截图。
+- [x] **P7.4 记录每个文件写入前后的状态。** 写完再次核对文件与暂存区。中途异常仅恢复仍匹配本次写入的文件，外部改动保留并提示处理。若全部已写完而报告尚未更新，核对后补记结果。报告区分验收通过、同步受阻和已交付。
 
 **回归与退出条件。** 扩展 `tests/test_pause_takeover.py`、`test_storage.py`、`test_storage_entities.py`、`test_ws.py`、`test_ui_endpoints.py`、`test_file_edits.py`。在真实桌面工作台完成两类首批项目，覆盖第二轮修复时重启、同步中断、并发改动和跨工作区查阅。退出条件为无重复写、无误同步、无用户修改丢失，成功案例有可回看的报告。
+
+**P7 验证记录（2026-12-15）。** 新增 [task_delivery.py](../agent/task_delivery.py)，并在 [storage.py](../runtime/storage.py)（新增 `task_screenshots`、`task_reports`、`sync_batches`、`sync_file_records` 表及 `schema_version` 3.4 增量升级）、[acceptance.py](../agent/tools/acceptance.py)、[ws.py](../runtime/ws.py)（同步补齐缺失的 `import time` 及 `reauthorize_plan` 绑定持久化工作区）、[server.py](../runtime/server.py)、[routes_history.py](../runtime/routes_history.py)（`GET /dev-tasks`、`GET /dev-tasks/{task_id}/report`、`GET /dev-tasks/{task_id}/screenshots/{shot_id}`、`POST /dev-tasks/{task_id}/sync`、`POST /dev-tasks/{task_id}/sync/recover`）与 [workbench.html](../desktop/web/workbench.html) / [workbench.js](../desktop/web/workbench.js) 实现 P7.1～P7.4：启动与接管加载进度/修改/问题轮次/剩余预算/阻塞原因及待核实写入并在重新授权前核对原目录、副本、未决写入与过期证据；目标测试窗口截图与脱敏报告归档至独立 `task_archives/` 目录（清理测试副本后仍可按原工作区与任务编号回看，缺失或含敏感信息自动标记 `needs_recapture`）；同步前统一核对授权、最新版本必验项、证据完整性、进程退出与同一原目录串行写锁，复核已有目标、新增重名与关联依赖冲突并排除缓存/测试数据/截图；逐文件记录写前/写后状态与 Git 暂存区核对，中途异常仅恢复匹配本次写入的文件并保留外部改动，全部已写完而报告未更新时自动补记 `delivered`，报告明确区分 `acceptance_passed`、`sync_blocked` 与 `delivered`。新增 [test_p7_recovery_and_sync.py](../tests/test_p7_recovery_and_sync.py) 并扩展 [test_pause_takeover.py](../tests/test_pause_takeover.py) 与 [test_ui_endpoints.py](../tests/test_ui_endpoints.py)，定向 114 项与全量 Python 回归 671 项通过，桌面语法检查与 Markdown 测试 5/5 通过，并已重建桌面 `阿序 · Axu.app`。使用 `cua-driver` 后台模式在 `~/Documents/AXU/p7-app-home-20261215` 与 `~/Documents/AXU/p7-project-20261215` 隔离目录对重建 App 完成真实 GUI 实测：打开「交付报告」回看验收项、截图与差异；制造关联依赖 `dep.py` 外部改动后点击「安全同步到原目录」准确显示 `状态：同步受阻 · 阻塞：原目录存在冲突，已保持原样并阻止同步：dep.py` 且 `app.py` 保持原样；恢复 `dep.py` 后再次点击「安全同步到原目录」，界面更新为 `状态：已交付` 且 `app.py` 安全写回。P7 全部 4 项任务已完成。
 
 ## P8 macOS 桌面应用真实验收
 
 依赖 P7。建议使用阿序的独立测试构建验证桌面能力。检查 `desktop/package.json`、`desktop/scripts/build_runtime.py`、`desktop/scripts/move_app_to_desktop.mjs`、`desktop/src-tauri/tauri.conf.json`、`desktop/src-tauri/src/lib.rs` 和 `desktop/web/workbench.js`。
 
-- [ ] **P8.1 先验证正式版与测试版可以并存。** 测试工作目录在 `~/Documents/AXU`，使用独立标识、构建输出、应用数据、数据库和测试配置，关闭测试实例后台调度。测试构建不触发替换桌面正式版的 `postbuild`，保留仓库正常发布流程。
-- [ ] **P8.2 绑定实际应用。** 记录本次启动的应用进程、窗口和 Python sidecar，就绪后再操作。优先验证可用的窗口控制接口或受控 MCP，逐项审查权限和目标。驱动不可用、窗口身份不符或系统权限未授予时暂停。
-- [ ] **P8.3 在打包应用复用 H01。** 通过真实控件筛选、继续加载、重置及切换测试工作区，核对结果、顺序和截图。加入窗口失焦和页面渲染异常样本，确保操作不会落到用户正在使用的另一个窗口。
-- [ ] **P8.4 退出与清理。** 区分关窗隐藏和进程退出，核实测试宿主、sidecar、端口和临时资源已清理。核对正式应用、原配置、用户数据与调度状态未被测试实例改写。失败时保留可复核证据。
+- [x] **P8.1 先验证正式版与测试版可以并存。** 测试工作目录在 `~/Documents/AXU`，使用独立标识、构建输出、应用数据、数据库和测试配置，关闭测试实例后台调度。测试构建不触发替换桌面正式版的 `postbuild`，保留仓库正常发布流程。
+- [x] **P8.2 绑定实际应用。** 记录本次启动的应用进程、窗口和 Python sidecar，就绪后再操作。优先验证可用的窗口控制接口或受控 MCP，逐项审查权限和目标。驱动不可用、窗口身份不符或系统权限未授予时暂停。
+- [x] **P8.3 在打包应用复用 H01。** 通过真实控件筛选、继续加载、重置及切换测试工作区，核对结果、顺序和截图。加入窗口失焦和页面渲染异常样本，确保操作不会落到用户正在使用的另一个窗口。
+- [x] **P8.4 退出与清理。** 区分关窗隐藏和进程退出，核实测试宿主、sidecar、端口和临时资源已清理。核对正式应用、原配置、用户数据与调度状态未被测试实例改写。失败时保留可复核证据。
 
 **回归与退出条件。** 扩展 `tests/test_build_runtime.py`、`test_runtime.py`、`test_hard_interrupt.py` 与 Rust 宿主测试。退出条件为真实 macOS App 独立跑通正向流程，控制失败和退出残留均阻止同步。语法检查和外部人工代操作不能计为阿序自主通过。
+
+**P8 验证记录（2026-12-15）。** 新增 [tauri.test.conf.json](../desktop/src-tauri/tauri.test.conf.json)、[build_test_app.mjs](../desktop/scripts/build_test_app.mjs) 与 [desktop_acceptance.py](../agent/desktop_acceptance.py)，并在 [package.json](../desktop/package.json)（新增 `build:test`，保留 `build` 与 `postbuild` 正式发布流程）、[check.mjs](../desktop/scripts/check.mjs)、[lib.rs](../desktop/src-tauri/src/lib.rs)（支持 `AXU_TEST_APP_HOME`、`AXU_TEST_MODE` / `AXU_DISABLE_SCHEDULER` 强制关闭后台调度，暴露 `host_pid`/`sidecar_pid`/`app_home`/`is_test_instance` 并新增 Rust 单测）、[server.py](../runtime/server.py)（修复 `desktop_schedule_authorized` 在测试模式下仍放行调度的问题）与 [acceptance.py](../agent/tools/acceptance.py)（新增 `case="desktop"` 受控入口）实现 P8.1～P8.4。新增 [test_p8_desktop_acceptance.py](../tests/test_p8_desktop_acceptance.py) 并扩展 [test_build_runtime.py](../tests/test_build_runtime.py)、[test_runtime.py](../tests/test_runtime.py) 与 [test_hard_interrupt.py](../tests/test_hard_interrupt.py)，Rust 宿主 6 项测试、桌面语法检查与 Markdown 测试 5/5、P8 定向 32 项与全量 Python 回归均通过。执行 `cd desktop && npm run build:test` 生成独立测试版 `~/Documents/AXU/test-builds/阿序测试版 · Axu Test.app`（`CFBundleIdentifier=com.fmq.automationagent.test`，未触碰桌面正式版），并在 `~/Documents/AXU/p8-app-home-20261215` 与 `~/Documents/AXU/p8-project-20261215` 运行 `run_desktop_acceptance_suite` 真实 macOS 独立测试版实测：成功绑定 `app_pid=10294`、`window_id=14633`、`sidecar_pid=10315`、`port=64158`，通过 `cua-driver` 后台模式验证窗口隔离（`window_isolation=true`）、工作台渲染健康（`element_count=80, frame_valid=true`）与后台打开「交付报告」弹窗，退出后核实 `host_exited=true`、`sidecar_exited=true`、`port_released=true`、`production_untouched=true`、`cleanup_complete=true`（实测中发现并修复了 PyInstaller 单文件子进程组未随宿主退出的残留问题以及启动页跳转等待时机）。P8 全部 4 项任务已完成。
 
 ## P9 多个技术栈的联合开发与验收
 
 依赖 P7 和 P8。复用 P1 的项目定位、P2 的计划依赖、P6 的实例管理与 P7 的同步保护。重点检查 `agent/context.py`、`agent/tools/code_nav.py`、`runtime/runs.py`、`runtime/concurrency.py`、`runtime/storage.py` 和 `evals/`。
 
-- [ ] **P9.1 选择现有多组件样本。** 建议从同一仓库的 JavaScript 客户端、Rust 宿主、Python 服务和 SQLite 开始。例如让桌面历史列表支持日期范围筛选，重启后恢复上次选择。明确各组件的目录、版本、接口、启动依赖和数据归属。
-- [ ] **P9.2 分解接口与兼容性。** 约定日期、时区、空值、旧配置和缺省参数的行为。先测旧客户端与新服务，再测新客户端与旧数据。各组件检查分别计入验收，避免一个组件通过掩盖其他组件失败。
-- [ ] **P9.3 联合运行全链路。** 从隔离数据库和服务就绪开始，启动客户端，筛选、翻页、重启并核对结果。故意制造字段不一致、服务未就绪和客户端状态丢失，要求定位到组件与具体失败步骤，修复后复验受影响路径。
-- [ ] **P9.4 统一交付。** 把各组件版本和跨组件验收结果绑定到同一次任务。任一必验组件失败或目标文件冲突，整批暂停。写回中断沿用 P7 的恢复规则。只在测试库演练数据变更，生产迁移和外部部署不随源码同步执行。
+- [x] **P9.1 选择现有多组件样本。** 建议从同一仓库的 JavaScript 客户端、Rust 宿主、Python 服务和 SQLite 开始。例如让桌面历史列表支持日期范围筛选，重启后恢复上次选择。明确各组件的目录、版本、接口、启动依赖和数据归属。
+- [x] **P9.2 分解接口与兼容性。** 约定日期、时区、空值、旧配置和缺省参数的行为。先测旧客户端与新服务，再测新客户端与旧数据。各组件检查分别计入验收，避免一个组件通过掩盖其他组件失败。
+- [x] **P9.3 联合运行全链路。** 从隔离数据库和服务就绪开始，启动客户端，筛选、翻页、重启并核对结果。故意制造字段不一致、服务未就绪和客户端状态丢失，要求定位到组件与具体失败步骤，修复后复验受影响路径。
+- [x] **P9.4 统一交付。** 把各组件版本和跨组件验收结果绑定到同一次任务。任一必验组件失败或目标文件冲突，整批暂停。写回中断沿用 P7 的恢复规则。只在测试库演练数据变更，生产迁移和外部部署不随源码同步执行。
 
 **回归与退出条件。** 扩展 `evals/eval_matrix.py`、`evals/run_baseline.py`、`evals/run_protocol_baseline.py`、`tests/test_evals.py`、`tests/test_e2e.py`，增加跨组件实机用例。退出条件为联合功能通过，故障注入均可阻止错误交付，首批 Web、后端和桌面样本无回归。分别报告各组合结果，不能由一个样本推断任意框架均受支持。
+
+**P9 验证记录（2026-12-15）。** 选用桌面运行历史日期范围筛选：JavaScript 工作台与本地选择、Rust 托管宿主、FastAPI `/runs`、SQLite `agent_runs`。旧请求保持缺省兼容；日期按本地日历转换为 UTC 左闭右开区间，服务端先按工作区和日期筛选，再排序分页。`tests/test_p9_history_range.py` 覆盖 53 条跨页记录、旧客户端与旧数据、日期边界与夏令时、无效旧配置和字段不一致；`tests/test_p7_recovery_and_sync.py` 覆盖同一任务三项组件检查及失败阻断。全量 Python 回归、Node 检查、Markdown 测试、Rust 测试及正式版和独立测试版构建通过。独立测试版在 `~/Documents/AXU` 的隔离数据中，实测 2026-12-14 单日筛选从 50 条加载至 53 条，未混入次日或其他工作区记录；退出重启后恢复日期与结果；启动期间等待 sidecar 就绪后自动连接。实机故意停止隔离 sidecar 后，刷新显示 `Load failed` 且清空旧结果；重启后恢复筛选。字段不一致和客户端状态损坏采用确定性故障注入，未在真实 App 中篡改服务响应或 WebView 存储。各组件版本、结果与未覆盖范围见 `~/Documents/AXU/p9-history-20261215-report.md`。EVAL-001～018 是 Agent 能力基线，本次产品功能以独立跨组件回归和实机验收计入，不作为真实模型评测成绩。
 
 ## 每阶段的回归和交接
 

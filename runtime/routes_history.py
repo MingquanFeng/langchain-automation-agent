@@ -52,12 +52,17 @@ def list_agent_runs(
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     scope: HistoryScope = "current",
+    started_after: float | None = Query(default=None, ge=0),
+    started_before: float | None = Query(default=None, ge=0),
 ) -> list[dict]:
-    """分页查询最近的 Agent 执行记录，包括结果、错误和状态。"""
+    """按 UTC 起始时间范围筛选运行记录，再按原排序分页；旧参数保持兼容。"""
     from runtime import server as server_mod
 
+    if started_after is not None and started_before is not None and started_after >= started_before:
+        raise HTTPException(status_code=422, detail="开始时间必须早于结束时间")
     return server_mod.app.state.runtime_store.list_runs(
         limit=limit, offset=offset, workspace=_history_workspace(scope),
+        started_after=started_after, started_before=started_before,
     )
 
 
@@ -558,6 +563,10 @@ def get_run_takeover(run_id: str, scope: HistoryScope = "current") -> dict:
         and checkpoint_auto_error is None
     )
 
+    from agent.task_delivery import build_task_recovery_context
+
+    recovery_context = build_task_recovery_context(store, run_id=run_id, workspace=workspace)
+
     return {
         "run": run,
         "task_id": dev_task["task_id"] if dev_task else None,
@@ -577,6 +586,7 @@ def get_run_takeover(run_id: str, scope: HistoryScope = "current") -> dict:
         "resume_block_reason": block_reason or (
             baseline_warnings[0]["reason"] if baseline_warnings else (checkpoint_auto_error or "")
         ),
+        "recovery_context": recovery_context,
     }
 
 
@@ -1089,3 +1099,100 @@ def export_logs(
         media_type=media_type,
         headers={"Content-Disposition": f'attachment; filename="axu-logs.{format}"'},
     )
+
+
+@router.get("/dev-tasks")
+def list_dev_tasks_route(
+    scope: HistoryScope = "current",
+    limit: int = Query(default=20, ge=1, le=100),
+) -> dict:
+    """P7.2：按原工作区列出开发任务及其最新同步/交付状态。"""
+    from runtime import server as server_mod
+
+    workspace = _history_workspace(scope)
+    store = server_mod.app.state.runtime_store
+    tasks = store.list_dev_tasks(workspace=workspace, limit=limit)
+    items: list[dict] = []
+    for task in tasks:
+        report = store.get_task_report(task["task_id"], workspace=task["workspace"])
+        items.append({
+            "task_id": task["task_id"],
+            "workspace": task["workspace"],
+            "title": task["title"],
+            "status": task["status"],
+            "plan_version": task["plan_version"],
+            "scope_version": task["scope_version"],
+            "delivery_blocked": task["delivery_blocked"],
+            "delivery_block_reason": task["delivery_block_reason"],
+            "sync_state": report["sync_state"] if report else ("sync_blocked" if task["delivery_blocked"] else "not_synced"),
+            "updated_at": task["updated_at"],
+        })
+    return {"items": items}
+
+
+@router.get("/dev-tasks/{task_id}/report")
+def get_dev_task_report_route(task_id: str, scope: HistoryScope = "current") -> dict:
+    """P7.2：按原工作区与任务编号查看归档报告（清理测试副本后仍可回看）。"""
+    from agent.task_delivery import build_and_archive_task_report
+    from runtime import server as server_mod
+
+    workspace = _history_workspace(scope)
+    store = server_mod.app.state.runtime_store
+    task = store.get_dev_task(task_id, workspace=workspace)
+    if task is None:
+        raise HTTPException(status_code=404, detail="当前工作区下没有该开发任务")
+    report = store.get_task_report(task_id, workspace=task["workspace"])
+    if report is None:
+        report = build_and_archive_task_report(store, task_id=task_id, workspace=task["workspace"])
+    return report
+
+
+@router.get("/dev-tasks/{task_id}/screenshots/{shot_id}")
+def get_dev_task_screenshot_route(
+    task_id: str,
+    shot_id: str,
+    scope: HistoryScope = "current",
+) -> Response:
+    """P7.2：读取已归档的目标测试窗口截图（清理测试副本后仍可回看）。"""
+    from runtime import server as server_mod
+
+    workspace = _history_workspace(scope)
+    store = server_mod.app.state.runtime_store
+    shot = store.get_task_screenshot(task_id, shot_id, workspace=workspace)
+    if shot is None:
+        raise HTTPException(status_code=404, detail="未找到该截图证据")
+    archived_path = shot.get("archived_path") or ""
+    if shot.get("status") != "archived" or not archived_path:
+        raise HTTPException(status_code=409, detail=f"截图不可用（状态：{shot.get('status')}，需补采）")
+    file_path = Path(archived_path)
+    if not file_path.is_file():
+        raise HTTPException(status_code=404, detail="归档截图文件已丢失，需补采")
+    return Response(content=file_path.read_bytes(), media_type="image/png")
+
+
+@router.post("/dev-tasks/{task_id}/sync")
+def sync_dev_task_route(task_id: str, scope: HistoryScope = "current") -> dict:
+    """P7.3 / P7.4：执行同步前统一核对并安全写回已批准差异到原目录。"""
+    from agent.task_delivery import sync_task_to_source
+    from runtime import server as server_mod
+
+    workspace = _history_workspace(scope)
+    store = server_mod.app.state.runtime_store
+    task = store.get_dev_task(task_id, workspace=workspace)
+    if task is None:
+        raise HTTPException(status_code=404, detail="当前工作区下没有该开发任务")
+    return sync_task_to_source(store, task_id=task_id, workspace=task["workspace"], user_confirmed_sync=True)
+
+
+@router.post("/dev-tasks/{task_id}/sync/recover")
+def recover_dev_task_sync_route(task_id: str, scope: HistoryScope = "current") -> dict:
+    """P7.4：恢复中断的同步批次（已写完未补记则补记，否则安全回滚并保留外部改动）。"""
+    from agent.task_delivery import recover_sync_batches
+    from runtime import server as server_mod
+
+    workspace = _history_workspace(scope)
+    store = server_mod.app.state.runtime_store
+    task = store.get_dev_task(task_id, workspace=workspace)
+    if task is None:
+        raise HTTPException(status_code=404, detail="当前工作区下没有该开发任务")
+    return {"items": recover_sync_batches(store, workspace=task["workspace"], task_id=task_id)}

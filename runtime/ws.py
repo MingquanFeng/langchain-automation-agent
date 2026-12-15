@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -72,6 +73,7 @@ class ResumeCommand(WSCommand):
     plan_version: int | None = None
     scope_version: int | None = None
     reconfirm_requirement: bool = False
+    reauthorize_plan: bool = False
 
 
 class ApprovalCommand(WSCommand):
@@ -109,6 +111,14 @@ class PlanRevokeCommand(WSCommand):
     reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)] | None = None
 
 
+class TaskCleanupCommand(WSCommand):
+    """P5.4：预算耗尽或任务暂停/结束后清理关联的隔离副本目录。"""
+
+    type: Literal["task.cleanup"]
+    task_id: Annotated[str, StringConstraints(min_length=1, max_length=256)]
+    workspace: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)] | None = None
+
+
 WS_COMMAND_TYPES = {
     "run.start": StartCommand,
     "run.resume": ResumeCommand,
@@ -118,6 +128,7 @@ WS_COMMAND_TYPES = {
     "plan.adjust": PlanAdjustCommand,
     "plan.approve": PlanApproveCommand,
     "plan.revoke": PlanRevokeCommand,
+    "task.cleanup": TaskCleanupCommand,
 }
 
 
@@ -284,6 +295,30 @@ async def _handle_ws_command(
         )
         if not ok:
             await queue.put(RunError(run_id=command.run_id, message=message, recoverable=True))
+    elif isinstance(command, TaskCleanupCommand):
+        from runtime import server as server_mod
+        from agent.isolated_copy import cleanup_isolated_workspace_copy
+
+        store = server_mod.app.state.runtime_store
+        ws = str(resolve_workspace(command.workspace, managed=managed)) if managed or command.workspace else None
+        task = store.get_dev_task(command.task_id, workspace=ws)
+        if task is None:
+            await queue.put(RunError(run_id="", message="未找到可清理的开发任务。", recoverable=True))
+        else:
+            cleaned = 0
+            latest_run_id = task.get("latest_run_id") or ""
+            # 清理该任务关联的隔离副本目录（仅限副本，不触碰原工作区）
+            with store._connect() as conn:
+                rows = conn.execute(
+                    "SELECT copy_root FROM plan_authorizations WHERE task_id = ? AND copy_root != ''",
+                    (command.task_id,),
+                ).fetchall()
+            for r in rows:
+                copy_path = Path(r["copy_root"])
+                if copy_path.is_dir():
+                    cleanup_isolated_workspace_copy(copy_path)
+                    cleaned += 1
+            await queue.put(RunProgress(run_id=latest_run_id, note=f"已清理任务 {command.task_id} 的 {cleaned} 个隔离副本。"))
 
 
 async def _launch_ws_run(
@@ -311,6 +346,9 @@ async def _launch_ws_run(
     delivery_block_reason: str = "",
     authorized_scope: dict[str, Any] | None = None,
     authorized_scope_version: int = 0,
+    reauthorize_plan: bool = False,
+    reauthorize_copy_root: str = "",
+    reauthorize_source_baseline: dict[str, Any] | None = None,
 ) -> None:
     """统一组装 WebSocket run 的上下文、审计回调并启动执行。"""
     ctx = AgentContext(
@@ -338,6 +376,65 @@ async def _launch_ws_run(
             authorized_scope=authorized_scope,
             authorized_scope_version=authorized_scope_version,
         )
+    if dev_task_id and hasattr(store, "get_dev_task"):
+        saved_task = store.get_dev_task(dev_task_id, workspace=workspace)
+        if saved_task is not None:
+            ctx.task_baseline_usage = {
+                "used_model_calls": saved_task.get("used_model_calls", 0),
+                "used_tool_calls": saved_task.get("used_tool_calls", 0),
+                "used_tokens": saved_task.get("used_tokens"),
+                "used_duration_ms": saved_task.get("used_duration_ms", 0),
+                "used_cost_usd": saved_task.get("used_cost_usd"),
+                "cost_known": saved_task.get("cost_known", False),
+                "budget_limits": saved_task.get("budget_limits") or {},
+            }
+        if hasattr(store, "list_acceptance_checks"):
+            for chk in store.list_acceptance_checks(dev_task_id, workspace=workspace):
+                ctx.plan_state.record_acceptance_evidence(
+                    acceptance_id=chk["acceptance_id"],
+                    step_id=chk["step_id"],
+                    required=chk["required"],
+                    code_digest=chk["code_digest"],
+                    cwd=chk["cwd"],
+                    argv=chk["argv"],
+                    exit_code=chk["exit_code"],
+                    status=chk["status"],
+                    summary=chk["summary"],
+                    checked_at=chk["checked_at"],
+                )
+    if reauthorize_plan and dev_task_id:
+        from agent.context import TaskPlanAuthorization
+        from agent.isolated_copy import IsolatedWorkspaceCopy, prepare_isolated_runtime_env
+        from agent.workspace import load_workspace_rules
+
+        snap = ctx.plan_state.snapshot()
+        preview = ctx.plan_permission_preview()
+        reauth_ws = workspace or ((saved_task or {}).get("workspace") if "saved_task" in locals() and saved_task else "") or ""
+        auth = TaskPlanAuthorization.from_plan(
+            task_id=dev_task_id,
+            workspace=reauth_ws,
+            plan_version=snap["plan_version"],
+            scope_version=snap["scope_version"],
+            todos=snap["todos"],
+            budget=preview.get("budget") or {},
+        )
+        copy_obj = None
+        if reauthorize_copy_root and Path(reauthorize_copy_root).is_dir():
+            baseline = reauthorize_source_baseline or {}
+            copy_obj = IsolatedWorkspaceCopy(
+                copy_id=f"copy-resume-{uuid.uuid4().hex[:8]}",
+                task_id=dev_task_id,
+                authorization_id=auth.authorization_id,
+                source_workspace=reauth_ws,
+                copy_root=reauthorize_copy_root,
+                inherited_rules=load_workspace_rules(Path(reauth_ws)) if reauth_ws else load_workspace_rules(Path(".")),
+                copied_files=dict(baseline.get("file_hashes") or {}),
+                git_baseline=dict(baseline.get("git_baseline") or {}),
+            )
+            copy_obj.runtime_env = prepare_isolated_runtime_env(copy_obj)
+        ctx.plan_authorization = auth
+        ctx.isolated_copy = copy_obj
+        ctx.plan_state.bind_authorized_scope(scope_version=auth.scope_version)
     try:
         handle = manager.start(
             owner=conn_id,
@@ -386,6 +483,26 @@ async def _launch_ws_run(
         logger.exception("无法登记 Agent 运行记录")
         await queue.put(RunError(run_id="", message="无法保存运行记录；本次任务未启动。"))
         return
+
+    if reauthorize_plan and dev_task_id and ctx.plan_authorization is not None and hasattr(store, "record_plan_authorization"):
+        auth = ctx.plan_authorization
+        copy_obj = getattr(ctx, "isolated_copy", None)
+        store.record_plan_authorization(
+            authorization_id=auth.authorization_id,
+            task_id=auth.task_id,
+            run_id=handle.run_id,
+            thread_id=handle.thread_id,
+            workspace=auth.workspace,
+            scope_version=auth.scope_version,
+            plan_version=auth.plan_version,
+            write_paths=list(auth.write_paths),
+            commands=list(auth.allowed_commands),
+            acceptance_targets=list(auth.acceptance_targets),
+            budget=auth.budget,
+            copy_root=copy_obj.copy_root if copy_obj is not None else "",
+            source_baseline=copy_obj.baseline_summary() if copy_obj is not None else (reauthorize_source_baseline or {}),
+            approved_at=auth.approved_at,
+        )
 
     await queue.put(RunStart(
         run_id=handle.run_id,
@@ -671,15 +788,41 @@ async def _handle_run_resume(
         await queue.put(RunError(run_id="", message=error))
         return
 
+    recovery_note = ""
+    reauth_copy_root = ""
+    reauth_baseline: dict[str, Any] | None = None
+    if command.reauthorize_plan and dev_task_id:
+        from agent.task_delivery import verify_before_reauthorize_resume
+
+        check_res = await asyncio.to_thread(
+            verify_before_reauthorize_resume,
+            store,
+            task_id=dev_task_id,
+            run_id=command.source_run_id,
+            workspace=workspace or source.get("workspace") or "",
+        )
+        if not check_res.get("ok"):
+            await queue.put(RunError(run_id="", message=check_res.get("reason") or "恢复前核对失败，无法重新授权。"))
+            return
+        recovery_note = check_res.get("summary_prompt") or ""
+        latest_auth = store.get_latest_plan_authorization(dev_task_id, workspace=workspace)
+        if latest_auth is not None:
+            reauth_copy_root = latest_auth.get("copy_root") or ""
+            reauth_baseline = latest_auth.get("source_baseline") or {}
+
+    base_instruction = command.instruction or (
+        "继续完成未竟任务，先核对当前状态与已完成步骤。" if takeover else source["instruction"]
+    )
+    if recovery_note:
+        base_instruction = f"{base_instruction}{recovery_note}"
+
     await _launch_ws_run(
         manager=manager,
         queue=queue,
         conn_id=conn_id,
         agent=agent,
         store=store,
-        instruction=command.instruction or (
-            "继续完成未竟任务，先核对当前状态与已完成步骤。" if takeover else source["instruction"]
-        ),
+        instruction=base_instruction,
         task_name=source["task_name"],
         thread_id=command.thread_id,
         workspace=workspace,
@@ -695,6 +838,9 @@ async def _handle_run_resume(
         delivery_block_reason=saved_block_reason,
         authorized_scope=authorized_scope,
         authorized_scope_version=authorized_scope_version,
+        reauthorize_plan=bool(command.reauthorize_plan and dev_task_id),
+        reauthorize_copy_root=reauth_copy_root,
+        reauthorize_source_baseline=reauth_baseline,
     )
 
 
@@ -762,6 +908,57 @@ def _record_terminal_event(store, event: BaseEvent, ctx: AgentContext | None = N
                 if plan_snap.get("plan_version", 0) > 0 and not ctx.dev_task_id:
                     ctx.persist_plan_version(actor="model", action="run_terminal", summary="运行结束同步计划")
             if ctx.dev_task_id:
+                snap_metrics = ctx.metrics.snapshot()
+                in_tok = snap_metrics.get("input_tokens")
+                out_tok = snap_metrics.get("output_tokens")
+                run_cost = None
+                run_cost_known = False
+                if int(snap_metrics.get("model_calls") or 0) == 0:
+                    run_cost = 0.0
+                    run_cost_known = True
+                elif isinstance(in_tok, int) and isinstance(out_tok, int):
+                    from runtime.storage import estimate_run_cost
+
+                    est = estimate_run_cost(
+                        provider=MODEL.provider,
+                        model=MODEL.model,
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                    )
+                    if est is not None:
+                        run_cost = est
+                        run_cost_known = True
+                budget_info = ctx.task_budget_summary() if hasattr(ctx, "task_budget_summary") else {}
+                run_elapsed_ms = getattr(event, "duration_ms", None)
+                if not isinstance(run_elapsed_ms, int):
+                    run_elapsed_ms = max(
+                        0,
+                        int((time.time() - float(getattr(ctx, "run_started_at", time.time()) or time.time())) * 1000),
+                    )
+                if hasattr(store, "accumulate_dev_task_usage"):
+                    store.accumulate_dev_task_usage(
+                        ctx.dev_task_id,
+                        model_calls=int(snap_metrics.get("model_calls") or 0),
+                        tool_calls=int(snap_metrics.get("tool_calls") or 0),
+                        tokens=snap_metrics.get("total_tokens"),
+                        duration_ms=run_elapsed_ms,
+                        cost_usd=run_cost,
+                        cost_known=run_cost_known,
+                        budget_limits={
+                            k: budget_info.get(k)
+                            for k in (
+                                "max_model_calls",
+                                "max_tool_calls",
+                                "max_run_tokens",
+                                "max_run_duration_seconds",
+                                "max_run_cost_usd",
+                                "calibrated_from",
+                            )
+                            if k in budget_info
+                        } or None,
+                        exhausted=bool(getattr(ctx, "budget_exhausted_reason", "")),
+                        exhausted_reason=str(getattr(ctx, "budget_exhausted_reason", "") or ""),
+                    )
                 task_status = "blocked" if plan_snap.get("delivery_blocked") else status
                 store.update_dev_task_status(
                     ctx.dev_task_id,
@@ -769,6 +966,14 @@ def _record_terminal_event(store, event: BaseEvent, ctx: AgentContext | None = N
                     delivery_blocked=bool(plan_snap.get("delivery_blocked")),
                     delivery_block_reason=str(plan_snap.get("delivery_block_reason") or ""),
                 )
+                if getattr(ctx, "workspace", None):
+                    from agent.task_delivery import build_and_archive_task_report
+
+                    build_and_archive_task_report(
+                        store,
+                        task_id=ctx.dev_task_id,
+                        workspace=str(ctx.workspace),
+                    )
         if verification is not None and verification.status == "passed" and verification.path and ctx is not None:
             ws_root = Path(ctx.workspace).resolve() if ctx.workspace else None
             art_path = Path(verification.path).resolve()

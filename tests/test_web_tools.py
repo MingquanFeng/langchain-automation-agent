@@ -143,3 +143,21 @@ def test_validate_public_url_allows_fake_ip_for_domains_only(monkeypatch) -> Non
 
     bad_url, err = web_mod._validate_public_url("https://internal.example.com/admin")
     assert bad_url is None and "已拦截" in err
+
+
+def test_p6_web_tools_keep_loopback_block_and_acceptance_tool_requires_approval() -> None:
+    """P6：新增受控本地验收工具不得放开 fetch_web_page 的回环拦截，且自身必须逐次审批。"""
+    from agent.tools.risk import ALWAYS_PER_CALL_APPROVAL_TOOLS, supports_session_approval
+
+    for local_url in (
+        "http://127.0.0.1:8000/runs",
+        "http://localhost:8000/events",
+        "http://[::1]:8000/health",
+    ):
+        assert "禁止访问" in web_mod.fetch_web_page.invoke({"url": local_url})
+
+    assert TOOL_RISK_LEVELS["run_local_acceptance"] == "workspace_command"
+    assert "run_local_acceptance" in ALWAYS_PER_CALL_APPROVAL_TOOLS
+    assert supports_session_approval("run_local_acceptance") is False
+    assert decide_tool_permission("run_local_acceptance", allow_write=True) == "require_approval"
+    assert decide_tool_permission("run_local_acceptance", allow_write=True, has_plan_authorization=True) == "require_approval"

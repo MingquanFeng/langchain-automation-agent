@@ -541,3 +541,15 @@ def test_scheduler_cross_process_lock_and_missed_job_confirm(tmp_path, monkeypat
     dismissed = scheduler_mod.confirm_missed_job(dismiss_id, action="dismiss")
     assert dismissed["status"] == "dismissed"
 
+
+def test_p8_test_mode_desktop_entrypoint_disables_scheduler(monkeypatch):
+    import runtime.__main__ as main_mod
+    from runtime import server as server_mod
+
+    monkeypatch.setenv("AUTOMATION_AGENT_TEST_MODE", "1")
+    monkeypatch.setenv("AUTOMATION_AGENT_DESKTOP_SCHEDULE", "1")
+    monkeypatch.setattr("sys.argv", ["runtime", "--no-schedule", "--host", "127.0.0.1", "--port", "0"])
+    monkeypatch.setattr(main_mod.uvicorn, "run", lambda *a, **kw: None)
+    main_mod.main()
+    assert server_mod.desktop_schedule_authorized(server_mod.app) is False
+

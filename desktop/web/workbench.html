@@ -170,7 +170,10 @@
       <section class="rail-card engineering-verify-card" id="engineeringVerifyCard" aria-labelledby="engineeringVerifyHeading">
         <div class="rail-card-head">
           <h2 id="engineeringVerifyHeading">工程验收</h2>
-          <span class="engineering-check-badge" id="engineeringCheckBadge" data-state="idle">未检查</span>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button type="button" class="engineering-btn" id="openTaskReportButton">交付报告</button>
+            <span class="engineering-check-badge" id="engineeringCheckBadge" data-state="idle">未检查</span>
+          </div>
         </div>
         <div class="engineering-check-row" id="engineeringCheckRow" hidden>
           <div class="engineering-check-info">
@@ -624,6 +627,11 @@
             <h3 id="runHistoryTitle">运行记录</h3>
             <div class="history-status" id="historyStatus" role="status" aria-live="polite">正在加载运行记录…</div>
           </div>
+          <div class="history-date-filters" aria-label="运行记录日期筛选">
+            <label>开始日期 <input id="historyDateStart" type="date" aria-label="运行记录开始日期"></label>
+            <label>结束日期 <input id="historyDateEnd" type="date" aria-label="运行记录结束日期"></label>
+            <button class="history-refresh" id="historyDateClear" type="button">清除日期</button>
+          </div>
           <div class="history-list" id="historyList"></div>
           <button class="history-load-more" id="historyLoadMoreButton" type="button" hidden>加载更早记录</button>
         </section>
@@ -648,6 +656,28 @@
           </div>
           <div class="history-list" id="logSearchList"></div>
         </section>
+      </div>
+    </section>
+  </dialog>
+
+  <dialog id="taskReportDialog" aria-labelledby="taskReportTitle">
+    <section class="dialog-panel" style="max-width:760px;">
+      <header class="dialog-head">
+        <div>
+          <h2 id="taskReportTitle">开发任务交付报告与安全同步</h2>
+          <p class="dialog-subtitle" id="taskReportStatus">按原工作区与任务编号回看证据（清理测试副本后仍可访问）。</p>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button class="history-refresh" id="refreshTaskReportButton" type="button">刷新</button>
+          <button class="dialog-close" id="closeTaskReportDialog" type="button">关闭</button>
+        </div>
+      </header>
+      <div class="dialog-body" style="display:flex;flex-direction:column;gap:12px;">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <select id="taskReportSelect" aria-label="选择开发任务" style="flex:1;min-width:220px;"></select>
+          <button class="history-action" id="syncTaskReportButton" type="button" disabled>安全同步到原目录</button>
+        </div>
+        <div id="taskReportBody" style="max-height:60vh;overflow:auto;display:flex;flex-direction:column;gap:10px;"></div>
       </div>
     </section>
   </dialog>

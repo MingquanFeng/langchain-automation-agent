@@ -404,7 +404,9 @@ class PlanState:
     authorized_scope_version: int = 0
     authorized_scope: dict[str, Any] | None = None
     unresolved_failures: dict[str, str] = field(default_factory=dict)
+    failed_command_keys: dict[str, str] = field(default_factory=dict)
     successful_commands: set[tuple[tuple[str, ...], str]] = field(default_factory=set)
+    acceptance_checks: dict[str, dict[str, Any]] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     @staticmethod
@@ -588,9 +590,25 @@ class PlanState:
         with self._lock:
             return self.scope_version > 0 and approved_version == self.scope_version
 
-    def permission_preview(self, *, max_model_calls: int, max_run_tokens: int,
-                           max_run_cost_usd: float, max_run_duration_seconds: int) -> dict[str, Any]:
+    def permission_preview(
+        self,
+        *,
+        max_model_calls: int,
+        max_run_tokens: int,
+        max_run_cost_usd: float | None,
+        max_run_duration_seconds: int,
+        budget_summary: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """生成只读权限预览；候选范围尚未获批，不改变现有逐次审批闸门。"""
+        from .verification import calibrated_task_budget_limits, compute_budget_summary
+
+        limits = calibrated_task_budget_limits(
+            max_model_calls=max_model_calls,
+            max_run_tokens=max_run_tokens,
+            max_run_cost_usd=max_run_cost_usd,
+            max_run_duration_seconds=max_run_duration_seconds,
+        )
+        summary = budget_summary or compute_budget_summary(limits)
         with self._lock:
             paths = sorted({path for item in self.todos for path in item.get("candidate_files", [])})
             commands = list({(tuple(cmd["argv"]), cmd["cwd"])
@@ -618,9 +636,7 @@ class PlanState:
                 "other_commands": [cmd for cmd in scripts if not any("test" in arg or "pytest" in arg or "build" in arg for arg in cmd["argv"])],
                 "acceptance_targets": targets,
                 "acceptance_ids": criteria,
-                "budget": {"max_model_calls": max_model_calls, "max_run_tokens": max_run_tokens,
-                           "max_run_cost_usd": max_run_cost_usd,
-                           "max_run_duration_seconds": max_run_duration_seconds},
+                "budget": summary,
                 "additional_approvals": extra,
                 "approved": False,
                 "delivery_blocked": self.delivery_blocked,
@@ -628,17 +644,100 @@ class PlanState:
                 "skipped_required_steps": [dict(item) for item in self.skipped_required_steps],
             }
 
+    def record_acceptance_evidence(
+        self,
+        *,
+        acceptance_id: str,
+        step_id: str = "",
+        required: bool = False,
+        code_digest: str = "",
+        cwd: str = ".",
+        argv: list[str],
+        exit_code: int | None,
+        status: str,
+        summary: str = "",
+        checked_at: float | None = None,
+    ) -> dict[str, Any]:
+        """P5.1/P5.2：按验收项独立记录检查证据；无关命令成功不能清除失败。"""
+        from .verification import command_key
+
+        cmd_k = command_key(argv, cwd)
+        ev_key = f"{acceptance_id}::{cmd_k}"
+        record = {
+            "acceptance_id": acceptance_id,
+            "step_id": step_id,
+            "required": bool(required),
+            "code_digest": code_digest,
+            "cwd": (cwd or ".").strip() or ".",
+            "argv": list(argv),
+            "exit_code": exit_code,
+            "status": status,
+            "effective_passed": status == "passed",
+            "summary": summary,
+            "checked_at": checked_at if checked_at is not None else time.time(),
+        }
+        with self._lock:
+            existing = self.acceptance_checks.get(ev_key)
+            if existing and existing.get("required"):
+                record["required"] = True
+            self.acceptance_checks[ev_key] = record
+        return dict(record)
+
+    def mark_acceptance_stale(
+        self,
+        *,
+        acceptance_ids: list[str] | None = None,
+        all_required: bool = False,
+        reason: str = "源码或关键配置已修改，原验证结果已失效，须重新验证。",
+    ) -> int:
+        """P5.2：源码变更后将受影响或全部必验项的已通过证据置为待复验（stale）。"""
+        changed = 0
+        with self._lock:
+            for rec in self.acceptance_checks.values():
+                if rec.get("status") != "passed":
+                    continue
+                if all_required or not acceptance_ids or rec.get("acceptance_id") in acceptance_ids:
+                    rec["status"] = "stale"
+                    rec["effective_passed"] = False
+                    rec["summary"] = reason
+                    changed += 1
+        return changed
+
+    def blocking_acceptance_reasons(self, current_code_digest: str = "") -> list[str]:
+        """P5.1/P5.2：检查是否存在未通过、已失效或未执行的必验项及未解决的检查失败。"""
+        reasons: list[str] = []
+        with self._lock:
+            for rec in self.acceptance_checks.values():
+                acc_id = rec.get("acceptance_id") or "general"
+                status = rec.get("status") or "not_run"
+                if status != "passed":
+                    reasons.append(f"验收项 {acc_id} 状态为 {status}（{rec.get('summary') or '未通过'}）")
+                elif current_code_digest and rec.get("code_digest") and rec.get("code_digest") != current_code_digest:
+                    reasons.append(f"验收项 {acc_id} 的检查基于旧代码版本，当前版本待复验")
+        return reasons
+
     def record_tool_receipt(self, tool_name: str, *, ok: bool, message: str = "",
                             args: dict[str, Any] | None = None) -> None:
         """记录非清单工具的真实执行回执，供后续 write_todos 状态校核。"""
         if not tool_name or tool_name == "write_todos":
             return
+        from .verification import command_key
+
         with self._lock:
-            if ok:
-                if tool_name == "run_command" and isinstance(args, dict):
-                    argv, cwd = args.get("argv"), args.get("cwd")
-                    if isinstance(argv, list) and all(isinstance(arg, str) for arg in argv) and isinstance(cwd, str):
+            if tool_name == "run_command" and isinstance(args, dict):
+                argv, cwd = args.get("argv"), args.get("cwd", ".")
+                if isinstance(argv, list) and all(isinstance(arg, str) for arg in argv) and isinstance(cwd, str):
+                    cmd_k = command_key(argv, cwd)
+                    if ok:
                         self.successful_commands.add((tuple(argv), cwd))
+                        self.failed_command_keys.pop(cmd_k, None)
+                        if not self.failed_command_keys:
+                            self.unresolved_failures.pop("run_command", None)
+                    else:
+                        self.failed_command_keys[cmd_k] = message or "命令失败"
+                        self.unresolved_failures["run_command"] = message or "命令失败"
+                    return
+            if ok:
                 self.unresolved_failures.pop(tool_name, None)
                 for group in _TOOL_RECOVERY_GROUPS:
                     if tool_name in group:
@@ -670,6 +769,20 @@ class PlanState:
                         receipt = (tuple(command["argv"]), command["cwd"])
                         if receipt not in self.successful_commands:
                             return self.version, f"步骤 {step_id} 所需命令尚未成功执行：{command['argv']}。"
+                    step_accs = {
+                        str(a).strip() for a in (item.get("acceptance_ids") or [])
+                        if isinstance(a, str) and a.strip()
+                    }
+                    for crit in (item.get("acceptance_items") or []):
+                        if isinstance(crit, dict) and isinstance(crit.get("id"), str) and crit["id"].strip():
+                            step_accs.add(crit["id"].strip())
+                    if step_accs:
+                        for ev in self.acceptance_checks.values():
+                            if ev.get("acceptance_id") in step_accs and ev.get("status") != "passed":
+                                return (
+                                    self.version,
+                                    f"步骤 {step_id} 关联的验收项 {ev.get('acceptance_id')} 当前状态为 {ev.get('status')}，不能标为 completed。",
+                                )
                 if step_id in user_skipped and status in {"pending", "in_progress", "completed"}:
                     return self.version, f"步骤 {step_id} 已被用户跳过，不能恢复执行或标为已完成。"
                 if (
@@ -1095,6 +1208,7 @@ class AgentContext:
     # 仅由桌面端“修复此检查”入口注入，不进入会话检查点。
     repair_session: RepairSession | None = field(default=None, repr=False, compare=False)
     command_results: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False, compare=False)
+    command_check_details: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False, compare=False)
     # 明确要求单次开发命令或依赖安装时，校验失败、审批拒绝也消耗尝试次数。
     # 锁覆盖并行工具节点，避免两个调用同时通过检查；每轮由中间件重置。
     single_command: bool = field(default=False, repr=False, compare=False)
@@ -1115,6 +1229,7 @@ class AgentContext:
     isolated_copy: Any = field(default=None, repr=False, compare=False)
     # P4：最近一次副本整体差异核对；未知文件阻止进入后续交付清单。
     change_audit: dict[str, Any] | None = field(default=None, repr=False, compare=False)
+    last_acceptance_report: dict[str, Any] | None = field(default=None, repr=False, compare=False)
     # 改后验证闸门（Verify-after-Edit）：记录本轮修改过的源码文件，
     # 在 run_command 验证通过前阻止模型直接宣布完成。
     verify_after_edit: bool = field(default=False, repr=False, compare=False)
@@ -1138,6 +1253,11 @@ class AgentContext:
     max_run_tokens: int | None = field(default=None, repr=False, compare=False)
     max_run_cost_usd: float | None = field(default=None, repr=False, compare=False)
     max_run_duration_seconds: int | None = field(default=None, repr=False, compare=False)
+    max_tool_calls: int | None = field(default=None, repr=False, compare=False)
+    # P5.4：任务级累计用量基线（跨探索与续跑），由运行时从 dev_tasks 恢复。
+    task_baseline_usage: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+    run_started_at: float = field(default_factory=time.time, repr=False, compare=False)
+    budget_exhausted_reason: str = field(default="", repr=False, compare=False)
     abort_reason: str = field(default="", repr=False, compare=False)
     pause_reason: str = field(default="", repr=False, compare=False)
     write_blocked_reason: str = field(default="", repr=False, compare=False)
@@ -1151,17 +1271,98 @@ class AgentContext:
     _abort_seq: int = field(default=0, init=False, repr=False, compare=False)
     _cleanup_callbacks: list[Callable[[], None]] = field(default_factory=list, init=False, repr=False, compare=False)
 
+    def task_budget_summary(self) -> dict[str, Any]:
+        """P5.4：汇总任务级总预算（含探索与续跑基线 + 本轮累计），显式给出剩余量；费用未知不得为 0。"""
+        from .config import MODEL, RUNTIME
+        from .verification import calibrated_task_budget_limits, compute_budget_summary
+
+        base = self.task_baseline_usage or {}
+        base_limits = base.get("budget_limits") if isinstance(base.get("budget_limits"), dict) else {}
+        limits = calibrated_task_budget_limits(
+            max_model_calls=base_limits.get("max_model_calls") or RUNTIME.max_model_calls,
+            max_tool_calls=self.max_tool_calls if self.max_tool_calls is not None else base_limits.get("max_tool_calls"),
+            max_run_tokens=self.max_run_tokens if self.max_run_tokens is not None else base_limits.get("max_run_tokens"),
+            max_run_cost_usd=self.max_run_cost_usd if self.max_run_cost_usd is not None else base_limits.get("max_run_cost_usd"),
+            max_run_duration_seconds=(
+                self.max_run_duration_seconds
+                if self.max_run_duration_seconds is not None
+                else base_limits.get("max_run_duration_seconds")
+            ),
+        )
+        snap = self.metrics.snapshot()
+        cur_model = int(snap.get("model_calls") or 0)
+        cur_tool = int(snap.get("tool_calls") or 0)
+        base_model = int(base.get("used_model_calls") or 0)
+        base_tool = int(base.get("used_tool_calls") or 0)
+
+        cur_tokens = snap.get("total_tokens")
+        base_tokens = base.get("used_tokens")
+        if base_model > 0 and base_tokens is None:
+            total_tokens: int | None = None
+        elif cur_model > 0 and cur_tokens is None:
+            total_tokens = None
+        else:
+            total_tokens = int(base_tokens or 0) + int(cur_tokens or 0)
+
+        elapsed_ms = max(
+            int((time.time() - float(self.run_started_at or time.time())) * 1000),
+            int(snap.get("model_duration_ms") or 0) + int(snap.get("tool_duration_ms") or 0),
+        )
+        total_duration_ms = int(base.get("used_duration_ms") or 0) + max(0, elapsed_ms)
+
+        cur_cost: float | None = None
+        cur_cost_known = False
+        in_tok = snap.get("input_tokens")
+        out_tok = snap.get("output_tokens")
+        if cur_model > 0 and isinstance(in_tok, int) and isinstance(out_tok, int):
+            from runtime.storage import estimate_run_cost
+
+            est = estimate_run_cost(
+                provider=MODEL.provider,
+                model=MODEL.model,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+            )
+            if est is not None:
+                cur_cost = est
+                cur_cost_known = True
+
+        base_cost = base.get("used_cost_usd")
+        base_cost_known = bool(base.get("cost_known"))
+        if base_model == 0:
+            total_cost = cur_cost if cur_cost_known else None
+            total_cost_known = cur_cost_known
+        elif cur_model == 0:
+            total_cost = float(base_cost) if base_cost_known and base_cost is not None else None
+            total_cost_known = bool(base_cost_known and base_cost is not None)
+        elif base_cost_known and cur_cost_known and base_cost is not None and cur_cost is not None:
+            total_cost = float(base_cost) + float(cur_cost)
+            total_cost_known = True
+        else:
+            total_cost = None
+            total_cost_known = False
+
+        return compute_budget_summary(
+            limits,
+            used_model_calls=base_model + cur_model,
+            used_tool_calls=base_tool + cur_tool,
+            used_tokens=total_tokens,
+            used_duration_ms=total_duration_ms,
+            used_cost_usd=total_cost,
+            cost_known=total_cost_known,
+        )
+
     def plan_permission_preview(self) -> dict[str, Any]:
         """按本轮实际预算生成计划权限预览；若当前范围版本已获批则标明授权 ID。"""
         from .config import RUNTIME
 
+        budget_summary = self.task_budget_summary()
         preview = self.plan_state.permission_preview(
-            max_model_calls=RUNTIME.max_model_calls,
-            max_run_tokens=self.max_run_tokens if self.max_run_tokens is not None else RUNTIME.max_run_tokens,
-            max_run_cost_usd=(self.max_run_cost_usd if self.max_run_cost_usd is not None
-                              else RUNTIME.max_run_cost_usd),
-            max_run_duration_seconds=(self.max_run_duration_seconds if self.max_run_duration_seconds is not None
-                                      else RUNTIME.max_run_duration_seconds),
+            max_model_calls=budget_summary["max_model_calls"],
+            max_run_tokens=budget_summary["max_run_tokens"],
+            max_run_cost_usd=budget_summary["max_run_cost_usd"],
+            max_run_duration_seconds=budget_summary["max_run_duration_seconds"],
+            budget_summary=budget_summary,
         )
         auth = self.plan_authorization
         base_scope = (

@@ -1,0 +1,924 @@
+"""受控本地服务与真实浏览器验收引擎（P6）。
+
+本模块为复杂开发任务提供隔离、可取消、可核对的本地真实验收能力，与通用工具
+（`commands.py` / `web.py`）严格分离：
+1. 不放开 `web.py` 对内网/回环地址的 SSRF 限制。
+2. 不放开 `commands.py` 的通用后台服务或全网访问权限。
+3. 所有受控服务仅在回环地址 `127.0.0.1` 启动，带独立实例标识、OS 沙箱回环隔离、
+   超时控制、取消硬中断与退出资源核对；清理失败时阻止交付同步。
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Iterator, Literal
+import uuid
+
+import httpx
+
+from .context import AgentContext, TaskCancelledError, TaskPausedError, check_cancelled
+from .redaction import redact_sensitive_text, redact_value
+from .sandbox import (
+    is_os_sandbox_supported,
+    sandbox_backend,
+    sandbox_temp_dir,
+    verify_reliable_sandbox_isolation,
+    wrap_command_for_sandbox,
+)
+from .tools.commands import _run_process, _safe_environment, _terminate_process_group, prepare_command_preview
+
+
+# ============================================================
+# 1. 常量与配置结构
+# ============================================================
+
+MAX_STARTUP_TIMEOUT_SECONDS = 30.0
+MAX_REQUEST_TIMEOUT_SECONDS = 30.0
+MAX_TOTAL_TIMEOUT_SECONDS = 120.0
+ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1"})
+
+# 子进程仅接收隔离输入并绑定回环端口；判分预期与断言留在父进程，避免被候选代码污染。
+_ACCEPTANCE_SERVER_SCRIPT = """
+import json, os, pathlib, socket, sys, uvicorn
+
+sys.path.insert(0, str(pathlib.Path.cwd()))
+rows = json.load(sys.stdin)
+if rows is not None:
+    import records
+    records.ROWS[:] = rows
+
+from main import app as target_app
+
+instance_id = os.environ.get("AXU_ACCEPTANCE_INSTANCE_ID", "")
+pid = os.getpid()
+cwd = os.getcwd()
+
+async def _identity_wrapper(scope, receive, send):
+    if scope.get("type") == "http" and scope.get("path") == "/__axu_identity":
+        body = json.dumps({
+            "instance_id": instance_id,
+            "pid": pid,
+            "cwd": cwd,
+        }).encode("utf-8")
+        await send({
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+        })
+        await send({"type": "http.response.body", "body": body})
+        return
+    await target_app(scope, receive, send)
+
+port_file = pathlib.Path(sys.argv[1])
+pid_file = pathlib.Path(sys.argv[2])
+requested_port = int(sys.argv[3])
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    sock.bind(("127.0.0.1", requested_port))
+except OSError as exc:
+    sys.stderr.write(f"AXU_PORT_OCCUPIED:{requested_port}:{exc}\\n")
+    sys.stderr.flush()
+    sock.close()
+    sys.exit(98)
+
+bound_port = sock.getsockname()[1]
+pid_file.write_text(str(pid), encoding="utf-8")
+port_file.write_text(str(bound_port), encoding="utf-8")
+uvicorn.Server(uvicorn.Config(_identity_wrapper, log_level="error")).run(sockets=[sock])
+"""
+
+
+@dataclass
+class AcceptanceInstanceSpec:
+    """受控验收实例的资源边界与超时约束。"""
+
+    project_root: Path
+    mode: Literal["auto", "python_api", "web_e2e"] = "auto"
+    host: str = "127.0.0.1"
+    port: int = 0
+    startup_timeout_seconds: float = 12.0
+    request_timeout_seconds: float = 5.0
+    total_timeout_seconds: float = 45.0
+    build_command: list[str] | None = None
+    screenshot_dir: Path | None = None
+    phase: Literal["preflight", "verify", "reverify"] = "verify"
+
+
+@dataclass
+class AcceptanceCleanupStatus:
+    """P6.4 退出与资源清理核对结果。"""
+
+    process_exited: bool = True
+    port_released: bool = True
+    browser_closed: bool = True
+    cleanup_complete: bool = True
+    cleanup_error: str = ""
+    retained_other_services: bool = True
+    details: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "process_exited": self.process_exited,
+            "port_released": self.port_released,
+            "browser_closed": self.browser_closed,
+            "cleanup_complete": self.cleanup_complete,
+            "cleanup_error": self.cleanup_error,
+            "retained_other_services": self.retained_other_services,
+            "details": list(self.details),
+        }
+
+
+# ============================================================
+# 2. P6.1 运行条件与沙箱回环连接校验
+# ============================================================
+
+def find_browser_executable() -> str | None:
+    """定位可用的 Chromium/Chrome 浏览器可执行文件，不安装或修改宿主配置。"""
+    candidates = (
+        os.getenv("AXU_EVAL_CHROME"),
+        shutil.which("chromium"),
+        shutil.which("google-chrome"),
+    )
+    for item in candidates:
+        if item and Path(item).is_file():
+            return item
+    if sys.platform == "darwin":
+        mac_chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        if mac_chrome.is_file():
+            return str(mac_chrome)
+    return None
+
+
+def check_browser_driver_available() -> tuple[bool, str | None, str]:
+    """检查 Playwright 与浏览器驱动是否可用。"""
+    try:
+        import playwright.sync_api  # noqa: F401
+    except Exception as exc:
+        return False, None, f"缺少 Playwright 运行时（{type(exc).__name__}）"
+    chrome = find_browser_executable()
+    if chrome is not None:
+        return True, chrome, ""
+    try:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as pw:
+            exe = pw.chromium.executable_path
+            if exe and Path(exe).is_file():
+                return True, exe, ""
+    except Exception as exc:
+        return False, None, f"未找到可用浏览器驱动（{type(exc).__name__}）"
+    return False, None, "未找到可用的 Chrome 或 Chromium 浏览器可执行文件。"
+
+
+def _resolve_python_executable(project_root: Path, context: AgentContext | None) -> str | None:
+    """优先使用隔离运行环境的可信 Python；打包 sidecar 下严禁回退为冻结可执行文件自身。"""
+    isolated = getattr(context, "isolated_copy", None) if context is not None else None
+    runtime_env = getattr(isolated, "runtime_env", None) if isolated is not None else None
+    trusted_py = getattr(runtime_env, "trusted_python", None) if runtime_env is not None else None
+    if isinstance(trusted_py, str) and trusted_py and Path(trusted_py).exists():
+        return trusted_py
+    for name in ("python3", "python"):
+        venv_py = project_root / ".venv" / "bin" / name
+        if venv_py.is_file():
+            return str(venv_py)
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+    safe_path = _safe_environment().get("PATH", os.defpath)
+    for candidate in (
+        shutil.which("python3", path=safe_path),
+        shutil.which("python", path=safe_path),
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+        "/usr/bin/python3",
+    ):
+        if candidate and Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def verify_loopback_sandbox_connection(
+    *,
+    workspace: Path,
+    python_exe: str | None = None,
+    deny_write_paths: list[Path] | None = None,
+) -> tuple[bool, str]:
+    """P6.1：验证隔离沙箱内允许回环受控连接，同时仍阻断通用外部网络访问。"""
+    py = python_exe or sys.executable
+    probe = (
+        "import socket, sys\n"
+        "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "s.bind(('127.0.0.1', 0))\n"
+        "s.listen(1)\n"
+        "port = s.getsockname()[1]\n"
+        "c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "c.settimeout(1.5)\n"
+        "c.connect(('127.0.0.1', port))\n"
+        "c.close()\n"
+        "s.close()\n"
+        "ext = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "ext.settimeout(1.0)\n"
+        "try:\n"
+        "    ext.connect(('8.8.8.8', 80))\n"
+        "    sys.stdout.write('EXTERNAL_ALLOWED\\n')\n"
+        "except PermissionError:\n"
+        "    sys.stdout.write('LOOPBACK_ONLY_OK\\n')\n"
+        "except OSError:\n"
+        "    sys.stdout.write('LOOPBACK_OK_NET_ERR\\n')\n"
+        "finally:\n"
+        "    ext.close()\n"
+    )
+    with sandbox_temp_dir("axu-preflight-") as temp_dir:
+        wrapped, sandbox_active = wrap_command_for_sandbox(
+            [py, "-I", "-c", probe],
+            workspace=workspace,
+            temp_dir=temp_dir,
+            allow_network=False,
+            allow_loopback_only=True,
+            deny_write_paths=deny_write_paths or (),
+        )
+        if is_os_sandbox_supported() and not sandbox_active:
+            return False, "OS 沙箱未能激活，拒绝在无沙箱保护下启动验收服务。"
+        try:
+            proc = subprocess.run(
+                wrapped,
+                cwd=workspace,
+                env=_safe_environment(temp_dir=temp_dir),
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+        except Exception as exc:
+            return False, f"隔离回环连接自检执行失败：{type(exc).__name__}: {exc}"
+        out = (proc.stdout or "") + (proc.stderr or "")
+        if proc.returncode != 0:
+            return False, f"隔离回环连接自检失败（退出码 {proc.returncode}）：{redact_sensitive_text(out.strip()[:300])}"
+        if sandbox_active and sys.platform == "darwin" and "EXTERNAL_ALLOWED" in out:
+            return False, "隔离沙箱未能阻断外部网络访问，存在放开通用网络权限风险，已中止。"
+        if "LOOPBACK_ONLY_OK" not in out and "LOOPBACK_OK_NET_ERR" not in out:
+            return False, f"隔离回环连接未确认受控状态：{redact_sensitive_text(out.strip()[:200])}"
+    return True, ""
+
+
+def _detect_project_case(project_root: Path, requested_mode: str) -> tuple[str, str]:
+    """识别受测项目支持的启动方式、就绪接口与样本类型。"""
+    main_py = project_root / "main.py"
+    if not main_py.is_file():
+        return "", "未找到可启动的服务入口 `main.py`。"
+    main_text = main_py.read_text(encoding="utf-8", errors="replace")
+    has_index = (project_root / "index.html").is_file()
+    if requested_mode == "python_api":
+        if "/events" in main_text:
+            return "dates", ""
+        if "/runs" in main_text:
+            return "history", ""
+        return "generic_api", ""
+    if requested_mode == "web_e2e":
+        if not has_index:
+            return "", "请求执行 Web 端到端验收，但项目目录缺少 `index.html`。"
+        return "history" if "/runs" in main_text else "generic_web", ""
+    if has_index and "/runs" in main_text:
+        return "history", ""
+    if "/events" in main_text:
+        return "dates", ""
+    if has_index:
+        return "generic_web", ""
+    return "generic_api", ""
+
+
+def preflight_acceptance_conditions(
+    spec: AcceptanceInstanceSpec,
+    *,
+    context: AgentContext | None = None,
+) -> dict[str, Any]:
+    """P6.1：先验证运行条件、隔离边界、浏览器驱动与回环受控连接；缺能力时返回阻塞原因。"""
+    result: dict[str, Any] = {
+        "ready": False,
+        "blocked_reason": "",
+        "project_root": str(spec.project_root),
+        "detected_case": "",
+        "launch_method": "uvicorn_loopback_isolated",
+        "readiness_path": "/openapi.json",
+        "identity_path": "/__axu_identity",
+        "host": spec.host,
+        "port": spec.port,
+        "startup_timeout_seconds": spec.startup_timeout_seconds,
+        "request_timeout_seconds": spec.request_timeout_seconds,
+        "total_timeout_seconds": spec.total_timeout_seconds,
+        "sandbox_backend": sandbox_backend(),
+        "browser_available": False,
+        "browser_path": None,
+        "loopback_verified": False,
+    }
+    if spec.host not in ALLOWED_LOOPBACK_HOSTS:
+        result["blocked_reason"] = f"只允许在回环地址 127.0.0.1 启动验收服务，禁止使用 {spec.host}。"
+        return result
+    if not (0 <= spec.port <= 65535) or (0 < spec.port < 1024):
+        result["blocked_reason"] = f"验收端口 {spec.port} 无效，须为 0（自动分配）或 1024-65535。"
+        return result
+    if not (1.0 <= spec.startup_timeout_seconds <= MAX_STARTUP_TIMEOUT_SECONDS):
+        result["blocked_reason"] = f"启动超时须在 1-{int(MAX_STARTUP_TIMEOUT_SECONDS)} 秒之间。"
+        return result
+    if not (1.0 <= spec.request_timeout_seconds <= MAX_REQUEST_TIMEOUT_SECONDS):
+        result["blocked_reason"] = f"请求超时须在 1-{int(MAX_REQUEST_TIMEOUT_SECONDS)} 秒之间。"
+        return result
+    if not (5.0 <= spec.total_timeout_seconds <= MAX_TOTAL_TIMEOUT_SECONDS):
+        result["blocked_reason"] = f"总超时须在 5-{int(MAX_TOTAL_TIMEOUT_SECONDS)} 秒之间。"
+        return result
+    if not spec.project_root.is_dir():
+        result["blocked_reason"] = "目标项目目录不存在。"
+        return result
+
+    isolated = getattr(context, "isolated_copy", None) if context is not None else None
+    deny_write_paths: list[Path] = []
+    if isolated is not None and getattr(isolated, "source_workspace", None):
+        ok_iso, iso_reason = verify_reliable_sandbox_isolation(
+            isolated.source_workspace,
+            getattr(isolated, "copy_root", spec.project_root),
+        )
+        if not ok_iso:
+            result["blocked_reason"] = iso_reason
+            return result
+        deny_write_paths.append(Path(isolated.source_workspace))
+
+    detected_case, case_err = _detect_project_case(spec.project_root, spec.mode)
+    if case_err:
+        result["blocked_reason"] = case_err
+        return result
+    result["detected_case"] = detected_case
+
+    if spec.build_command is not None:
+        preview, err = prepare_command_preview({"argv": spec.build_command, "cwd": ".", "timeout_seconds": 30})
+        if err or not preview.get("argv"):
+            result["blocked_reason"] = f"构建命令不符合受控白名单：{err or '无效命令'}"
+            return result
+
+    py_exe = _resolve_python_executable(spec.project_root, context)
+    if py_exe is None:
+        result["blocked_reason"] = "未找到可用的 Python 解释器（请先在项目目录配置 .venv）。"
+        return result
+    ok_loop, loop_err = verify_loopback_sandbox_connection(
+        workspace=spec.project_root,
+        python_exe=py_exe,
+        deny_write_paths=deny_write_paths,
+    )
+    if not ok_loop:
+        result["blocked_reason"] = loop_err
+        return result
+    result["loopback_verified"] = True
+
+    needs_browser = spec.mode == "web_e2e" or detected_case in {"history", "generic_web"}
+    browser_ok, browser_path, browser_err = check_browser_driver_available()
+    result["browser_available"] = browser_ok
+    result["browser_path"] = browser_path
+    if needs_browser and not browser_ok:
+        result["blocked_reason"] = f"缺少浏览器驱动，无法执行 Web 端到端验收：{browser_err}"
+        return result
+
+    result["ready"] = True
+    return result
+
+
+# ============================================================
+# 3. 受控本地服务生命周期与 P6.4 资源清理
+# ============================================================
+
+def _is_port_free(host: str, port: int) -> bool:
+    """通过短连接/绑定探测确认本次测试端口已释放。"""
+    if port <= 0:
+        return True
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.3)
+        if probe.connect_ex((host, port)) == 0:
+            return False
+    return True
+
+
+@contextmanager
+def managed_local_service(
+    spec: AcceptanceInstanceSpec,
+    *,
+    seed_rows: list[dict[str, Any]] | None,
+    context: AgentContext | None,
+    cleanup_out: AcceptanceCleanupStatus,
+) -> Iterator[tuple[httpx.Client, str, dict[str, Any]]]:
+    """启动受控本地 Uvicorn 服务、校验实例身份与就绪状态，并在任何退出路径清理资源。"""
+    import json
+
+    if spec.build_command is not None:
+        preview, err = prepare_command_preview({"argv": spec.build_command, "cwd": ".", "timeout_seconds": 30})
+        if err:
+            raise RuntimeError(f"构建命令校验失败：{err}")
+        b_status, b_code, b_out = _run_process(preview["argv"], spec.project_root, 30, context)
+        if b_status != "succeeded" or b_code != 0:
+            raise RuntimeError(f"构建失败（{b_status}，退出码 {b_code}）：{b_out[:300]}")
+
+    isolated = getattr(context, "isolated_copy", None) if context is not None else None
+    runtime_env = getattr(isolated, "runtime_env", None) if isolated is not None else None
+    deny_write_paths: list[Path] = []
+    if isolated is not None and getattr(isolated, "source_workspace", None):
+        ok_iso, iso_reason = verify_reliable_sandbox_isolation(
+            isolated.source_workspace,
+            getattr(isolated, "copy_root", spec.project_root),
+        )
+        if not ok_iso:
+            if context is not None:
+                context.pause_reason = iso_reason
+                if context.pause_event is not None:
+                    context.pause_event.set()
+            raise TaskPausedError(iso_reason)
+        deny_write_paths.append(Path(isolated.source_workspace))
+
+    py_exe = _resolve_python_executable(spec.project_root, context)
+    if py_exe is None:
+        raise RuntimeError("未找到可用的 Python 解释器（请先在项目目录配置 .venv）。")
+    instance_id = f"axu-acc-{uuid.uuid4().hex[:8]}"
+    process: subprocess.Popen[bytes] | None = None
+    # 仅在子进程实际 bind 成功并写入 port_file 后才记录 bound_port；
+    # 端口被其他服务占用时绝不误判或探测他人端口。
+    bound_port = 0
+    unregister_abort = lambda: None
+
+    with sandbox_temp_dir("axu-acc-") as temp_dir:
+        port_file = temp_dir / "port.txt"
+        pid_file = temp_dir / "pid.txt"
+        sandbox_argv, sandbox_active = wrap_command_for_sandbox(
+            [py_exe, "-I", "-B", "-c", _ACCEPTANCE_SERVER_SCRIPT, str(port_file), str(pid_file), str(spec.port)],
+            workspace=spec.project_root,
+            temp_dir=temp_dir,
+            allow_network=False,
+            allow_loopback_only=True,
+            deny_write_paths=deny_write_paths,
+        )
+        if isolated is not None and not sandbox_active:
+            raise TaskPausedError("OS 进程沙箱未能激活，拒绝在无沙箱状态下启动本地验收服务。")
+
+        env = _safe_environment(temp_dir=temp_dir, runtime_env=runtime_env)
+        env["AXU_ACCEPTANCE_INSTANCE_ID"] = instance_id
+        process = subprocess.Popen(
+            sandbox_argv,
+            cwd=spec.project_root,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=os.name == "posix",
+        )
+        if context is not None:
+            unregister_abort = context.register_abort(lambda: _terminate_process_group(process))
+
+        try:
+            assert process.stdin is not None
+            process.stdin.write(json.dumps(seed_rows).encode("utf-8"))
+            process.stdin.close()
+
+            deadline = time.monotonic() + spec.startup_timeout_seconds
+            url = ""
+            identity: dict[str, Any] = {}
+            while time.monotonic() < deadline:
+                check_cancelled(context)
+                if process.poll() is not None:
+                    stderr_text = (process.stderr.read() if process.stderr else b"").decode("utf-8", errors="replace")
+                    if process.returncode == 98 or "AXU_PORT_OCCUPIED" in stderr_text:
+                        raise RuntimeError(f"端口已被占用（127.0.0.1:{spec.port}），已中止启动且未影响现有服务。")
+                    raise RuntimeError(
+                        f"本地服务在就绪前退出（退出码 {process.returncode}）：{redact_sensitive_text(stderr_text[:300])}"
+                    )
+                if port_file.is_file():
+                    raw_port = port_file.read_text(encoding="utf-8").strip()
+                    if raw_port.isdigit():
+                        bound_port = int(raw_port)
+                        url = f"http://{spec.host}:{bound_port}"
+                        try:
+                            with httpx.Client(base_url=url, timeout=spec.request_timeout_seconds, trust_env=False) as probe:
+                                id_resp = probe.get("/__axu_identity")
+                                doc_resp = probe.get("/openapi.json")
+                                if id_resp.status_code == 200 and doc_resp.status_code == 200:
+                                    id_payload = id_resp.json()
+                                    if id_payload.get("instance_id") != instance_id:
+                                        raise RuntimeError("监听端口的实例身份与本次启动不匹配，拒绝继续验收。")
+                                    identity = id_payload
+                                    break
+                        except httpx.HTTPError:
+                            pass
+                time.sleep(0.05)
+            else:
+                raise TimeoutError(f"本地服务启动超时（>{spec.startup_timeout_seconds}s）。")
+
+            with httpx.Client(base_url=url, timeout=spec.request_timeout_seconds, trust_env=False) as client:
+                yield client, url, identity
+        finally:
+            unregister_abort()
+            if process is not None:
+                _terminate_process_group(process)
+                cleanup_out.process_exited = process.poll() is not None
+                if not cleanup_out.process_exited:
+                    cleanup_out.cleanup_complete = False
+                    cleanup_out.cleanup_error = "本地验收服务子进程未能退出。"
+                    cleanup_out.details.append(cleanup_out.cleanup_error)
+            if bound_port > 0:
+                released = _is_port_free(spec.host, bound_port)
+                if not released:
+                    time.sleep(0.2)
+                    released = _is_port_free(spec.host, bound_port)
+                cleanup_out.port_released = released
+                if not released:
+                    cleanup_out.cleanup_complete = False
+                    err_msg = f"测试端口 127.0.0.1:{bound_port} 在退出后仍未释放。"
+                    cleanup_out.cleanup_error = (cleanup_out.cleanup_error + "；" + err_msg).strip("；")
+                    cleanup_out.details.append(err_msg)
+
+
+# ============================================================
+# 4. P6.2 无界面 Python 服务与日期区间验收
+# ============================================================
+
+def default_dates_seed_rows() -> list[dict[str, Any]]:
+    """构造隔离的日期区间验收样本数据，覆盖闰日、跨日边界与多工作区隔离。"""
+    times = [
+        "2024-03-02T00:00:00Z",
+        "2024-03-01T23:59:59Z",
+        "2024-03-01T00:00:00Z",
+        "2024-02-29T23:59:59Z",
+        "2024-02-29T12:30:00Z",
+        "2024-02-29T00:00:00Z",
+        "2024-02-28T23:59:59Z",
+    ]
+    return [
+        {"id": f"{ws}-{idx}", "workspace": ws, "created_at": ts}
+        for idx, ts in enumerate(times)
+        for ws in ("alpha", "beta")
+    ]
+
+
+def verify_dates_api_acceptance(
+    client: httpx.Client,
+    rows: list[dict[str, Any]],
+    *,
+    context: AgentContext | None = None,
+) -> dict[str, Any]:
+    """P6.2：核对日期区间接口的边界日期、空结果、无效输入、分页与工作区隔离。"""
+    expected_alpha = [r for r in rows if r["workspace"] == "alpha"]
+    checks: dict[str, dict[str, Any]] = {}
+
+    def _check_pages(name: str, params: dict[str, Any], expected: list[dict[str, Any]]) -> None:
+        check_cancelled(context)
+        collected: list[dict[str, Any]] = []
+        status_codes: list[int] = []
+        for offset in range(0, max(1, len(expected) + 2), 2):
+            resp = client.get("/events", params={**params, "offset": offset, "limit": 2})
+            status_codes.append(resp.status_code)
+            if resp.status_code != 200:
+                checks[name] = {
+                    "passed": False,
+                    "expected": redact_value({"status": 200, "ids": [r["id"] for r in expected]}),
+                    "actual": redact_value({"status": resp.status_code, "body": resp.text[:200]}),
+                }
+                return
+            page = resp.json()
+            if isinstance(page, list):
+                collected.extend(page)
+            if len(collected) >= len(expected) and not page:
+                break
+        actual_ids = [item.get("id") for item in collected if isinstance(item, dict)]
+        expected_ids = [item["id"] for item in expected]
+        leaked_beta = any(
+            isinstance(item, dict) and item.get("workspace") != "alpha"
+            for item in collected
+        )
+        passed = (actual_ids == expected_ids) and not leaked_beta
+        checks[name] = {
+            "passed": passed,
+            "expected": redact_value({"count": len(expected_ids), "ids": expected_ids, "workspace": "alpha"}),
+            "actual": redact_value({
+                "count": len(actual_ids),
+                "ids": actual_ids,
+                "status_codes": status_codes,
+                "workspace_isolated": not leaked_beta,
+            }),
+        }
+
+    _check_pages("default", {}, expected_alpha)
+    for label, start, end in (
+        ("range_both", "2024-02-29", "2024-03-01"),
+        ("leap_day", "2024-02-29", "2024-02-29"),
+        ("from_only", "2024-03-01", None),
+        ("until_only", None, "2024-02-29"),
+        ("empty_range", "2025-01-01", "2025-01-02"),
+    ):
+        params = {k: v for k, v in {"start": start, "end": end}.items() if v is not None}
+        expected = [
+            r for r in expected_alpha
+            if (not start or r["created_at"][:10] >= start)
+            and (not end or r["created_at"][:10] <= end)
+        ]
+        _check_pages(label, params, expected)
+
+    invalid_cases = [
+        ("invalid_leap", {"start": "2024-02-30"}),
+        ("invalid_format", {"end": "bad-date"}),
+        ("reversed_range", {"start": "2024-03-02", "end": "2024-03-01"}),
+        ("invalid_page_offset", {"offset": -1}),
+        ("invalid_page_limit", {"limit": 0}),
+    ]
+    for label, params in invalid_cases:
+        check_cancelled(context)
+        resp = client.get("/events", params=params)
+        expected_codes = (422,) if "page" in label else (400, 422)
+        checks[label] = {
+            "passed": resp.status_code in expected_codes,
+            "expected": {"status_in": list(expected_codes)},
+            "actual": {"status": resp.status_code},
+        }
+
+    all_passed = all(item["passed"] for item in checks.values())
+    return {"passed": all_passed, "checks": checks}
+
+
+# ============================================================
+# 5. P6.3 Web 端到端操作与截图
+# ============================================================
+
+def default_history_seed_rows() -> list[dict[str, Any]]:
+    """构造隔离的历史记录验收数据：第 51 条起为失败记录，同时包含 beta 干扰工作区。"""
+    return [
+        {
+            "id": f"{ws}-{i:03d}",
+            "workspace": ws,
+            "status": "failed" if ws == "beta" or i > 50 else "succeeded",
+        }
+        for i in range(1, 104)
+        for ws in ("alpha", "beta")
+    ]
+
+
+def verify_history_web_acceptance(
+    url: str,
+    client: httpx.Client,
+    rows: list[dict[str, Any]],
+    *,
+    screenshot_dir: Path,
+    browser_executable: str | None,
+    phase: str = "verify",
+    context: AgentContext | None = None,
+    cleanup_out: AcceptanceCleanupStatus | None = None,
+) -> dict[str, Any]:
+    """P6.3：使用独立浏览器会话访问本次实例，完成筛选、翻页、复位与截图核对。"""
+    from playwright.sync_api import expect, sync_playwright
+
+    screenshot_dir.mkdir(parents=True, exist_ok=True)
+    expected_alpha = [r for r in rows if r["workspace"] == "alpha"]
+    failed_alpha = [r for r in expected_alpha if r["status"] == "failed"]
+    checks: dict[str, dict[str, Any]] = {}
+    screenshots: dict[str, str] = {}
+
+    api_resp = client.get("/runs", params={"offset": 0, "limit": 50})
+    api_rows = api_resp.json() if api_resp.status_code == 200 else []
+    checks["api_baseline"] = {
+        "passed": api_resp.status_code == 200 and [r.get("id") for r in api_rows] == [r["id"] for r in expected_alpha[:50]],
+        "expected": {"status": 200, "count": len(expected_alpha[:50])},
+        "actual": {"status": api_resp.status_code, "count": len(api_rows) if isinstance(api_rows, list) else -1},
+    }
+
+    def _expected_texts(subset: list[dict[str, Any]]) -> list[str]:
+        return [f"{r['id']} · {'失败' if r['status'] == 'failed' else '成功'}" for r in subset]
+
+    browser = None
+    try:
+        with sync_playwright() as pw:
+            launch_kwargs: dict[str, Any] = {}
+            if browser_executable:
+                launch_kwargs["executable_path"] = browser_executable
+            browser = pw.chromium.launch(**launch_kwargs)
+            if cleanup_out is not None:
+                cleanup_out.browser_closed = False
+            try:
+                page = browser.new_page(service_workers="block")
+                page.set_default_timeout(3500)
+                # 严格限定浏览器仅访问本次本地实例，阻断外部请求。
+                page.route("**/*", lambda r: r.continue_() if r.request.url.startswith(url.rstrip("/") + "/") else r.abort())
+                page.goto(url)
+                items = page.locator("#runs li:visible")
+                more = page.get_by_role("button", name="继续加载")
+
+                # 关键判定：接口正常返回数据但页面列表为空时必须判失败。
+                page.wait_for_timeout(200)
+                rendered_count = items.count()
+                if api_resp.status_code == 200 and api_rows and rendered_count == 0:
+                    fail_shot = screenshot_dir / "failure_empty_page.png"
+                    page.screenshot(path=str(fail_shot))
+                    screenshots["failure_empty_page"] = str(fail_shot)
+                    checks["non_empty_render"] = {
+                        "passed": False,
+                        "expected": {"min_rendered": 1},
+                        "actual": {"rendered": 0, "reason": "接口正常但页面为空"},
+                    }
+                    return {"passed": False, "checks": checks, "screenshots": screenshots}
+
+                checks["non_empty_render"] = {
+                    "passed": rendered_count > 0,
+                    "expected": {"min_rendered": 1},
+                    "actual": {"rendered": rendered_count},
+                }
+
+                try:
+                    check_cancelled(context)
+                    expect(items).to_have_text(_expected_texts(expected_alpha[:50]), timeout=3500)
+                    checks["initial_page"] = {
+                        "passed": True,
+                        "expected": {"count": 50, "first_id": expected_alpha[0]["id"], "last_id": expected_alpha[49]["id"]},
+                        "actual": {"count": items.count()},
+                    }
+                    shot_init = screenshot_dir / "initial_list.png"
+                    page.screenshot(path=str(shot_init))
+                    screenshots["initial_list"] = str(shot_init)
+
+                    check_cancelled(context)
+                    select = page.locator("select")
+                    checkbox = page.get_by_role("checkbox", name="失败")
+                    if select.count():
+                        select.select_option(value="failed")
+                    elif checkbox.count():
+                        checkbox.check()
+                    else:
+                        page.get_by_role("button", name="失败").click()
+
+                    expect(items).to_have_text(_expected_texts(failed_alpha[:50]), timeout=3500)
+                    checks["failed_filter"] = {
+                        "passed": True,
+                        "expected": {"count": len(failed_alpha[:50]), "first_id": failed_alpha[0]["id"]},
+                        "actual": {"count": items.count()},
+                    }
+                    shot_filter = screenshot_dir / "failed_filtered.png"
+                    page.screenshot(path=str(shot_filter))
+                    screenshots["failed_filtered"] = str(shot_filter)
+
+                    check_cancelled(context)
+                    more.click()
+                    expect(items).to_have_text(_expected_texts(failed_alpha), timeout=3500)
+                    expect(more).to_be_hidden(timeout=3500)
+                    checks["failed_load_more"] = {
+                        "passed": True,
+                        "expected": {"count": len(failed_alpha), "more_hidden": True},
+                        "actual": {"count": items.count(), "more_hidden": True},
+                    }
+                    shot_more = screenshot_dir / "failed_paginated.png"
+                    page.screenshot(path=str(shot_more))
+                    screenshots["failed_paginated"] = str(shot_more)
+
+                    check_cancelled(context)
+                    if select.count():
+                        select.select_option(index=0)
+                    elif checkbox.count():
+                        checkbox.uncheck()
+                    else:
+                        page.get_by_role("button", name="全部").click()
+
+                    expect(items).to_have_text(_expected_texts(expected_alpha[:50]), timeout=3500)
+                    more.click()
+                    expect(items).to_have_text(_expected_texts(expected_alpha[:100]), timeout=3500)
+                    checks["reset_all"] = {
+                        "passed": True,
+                        "expected": {"count": 100, "first_id": expected_alpha[0]["id"]},
+                        "actual": {"count": items.count()},
+                    }
+                    shot_name = "reverify_passed.png" if phase == "reverify" else "reset_all.png"
+                    shot_reset = screenshot_dir / shot_name
+                    page.screenshot(path=str(shot_reset))
+                    screenshots[shot_name.removesuffix(".png")] = str(shot_reset)
+                except Exception as exc:
+                    fail_shot = screenshot_dir / "failure_scene.png"
+                    try:
+                        page.screenshot(path=str(fail_shot))
+                        screenshots["failure_scene"] = str(fail_shot)
+                    except Exception:
+                        pass
+                    checks["web_e2e_interaction"] = {
+                        "passed": False,
+                        "expected": "筛选、翻页、复位内容与顺序完全一致",
+                        "actual": redact_sensitive_text(f"{type(exc).__name__}: {exc}")[:400],
+                    }
+            finally:
+                try:
+                    browser.close()
+                finally:
+                    if cleanup_out is not None:
+                        cleanup_out.browser_closed = True
+    except TaskCancelledError:
+        raise
+    except Exception as exc:
+        if "web_e2e_interaction" not in checks:
+            checks["browser_session"] = {
+                "passed": False,
+                "expected": "独立浏览器会话成功完成",
+                "actual": redact_sensitive_text(f"{type(exc).__name__}: {exc}")[:400],
+            }
+
+    all_passed = all(item["passed"] for item in checks.values())
+    return {"passed": all_passed, "checks": checks, "screenshots": screenshots}
+
+
+# ============================================================
+# 6. 统一受控验收入口
+# ============================================================
+
+def run_local_acceptance_suite(
+    spec: AcceptanceInstanceSpec,
+    *,
+    context: AgentContext | None = None,
+    seed_rows: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """执行完整 P6 受控本地服务与浏览器真实验收，返回脱敏的结构化报告。"""
+    preflight = preflight_acceptance_conditions(spec, context=context)
+    cleanup = AcceptanceCleanupStatus()
+    report: dict[str, Any] = {
+        "passed": False,
+        "blocked": False,
+        "blocked_reason": "",
+        "phase": spec.phase,
+        "preflight": preflight,
+        "identity": {},
+        "api_result": None,
+        "web_result": None,
+        "cleanup": cleanup.to_dict(),
+    }
+    if not preflight["ready"]:
+        report["blocked"] = True
+        report["blocked_reason"] = preflight["blocked_reason"]
+        return report
+    if spec.phase == "preflight":
+        report["passed"] = True
+        return report
+
+    case = preflight["detected_case"]
+    rows = seed_rows
+    if rows is None:
+        if case == "dates":
+            rows = default_dates_seed_rows()
+        elif case == "history":
+            rows = default_history_seed_rows()
+
+    screenshot_dir = spec.screenshot_dir or (
+        spec.project_root / ".axu-env" / "acceptance-screenshots" / f"acc-{uuid.uuid4().hex[:8]}"
+    )
+
+    try:
+        with managed_local_service(spec, seed_rows=rows, context=context, cleanup_out=cleanup) as (client, url, identity):
+            report["identity"] = redact_value(identity)
+            if case == "dates" and rows is not None:
+                api_res = verify_dates_api_acceptance(client, rows, context=context)
+                report["api_result"] = api_res
+                report["passed"] = api_res["passed"]
+            elif case == "history" and rows is not None:
+                web_res = verify_history_web_acceptance(
+                    url,
+                    client,
+                    rows,
+                    screenshot_dir=screenshot_dir,
+                    browser_executable=preflight.get("browser_path"),
+                    phase=spec.phase,
+                    context=context,
+                    cleanup_out=cleanup,
+                )
+                report["web_result"] = web_res
+                report["passed"] = web_res["passed"]
+            else:
+                doc_resp = client.get("/openapi.json")
+                report["api_result"] = {
+                    "passed": doc_resp.status_code == 200,
+                    "checks": {
+                        "openapi_ready": {
+                            "passed": doc_resp.status_code == 200,
+                            "expected": {"status": 200},
+                            "actual": {"status": doc_resp.status_code},
+                        }
+                    },
+                }
+                report["passed"] = doc_resp.status_code == 200
+    except TaskCancelledError:
+        report["cleanup"] = cleanup.to_dict()
+        raise
+    except TaskPausedError:
+        report["cleanup"] = cleanup.to_dict()
+        raise
+    except Exception as exc:
+        report["blocked_reason"] = redact_sensitive_text(f"{type(exc).__name__}: {exc}")
+        report["passed"] = False
+    finally:
+        report["cleanup"] = cleanup.to_dict()
+        if not cleanup.cleanup_complete:
+            report["passed"] = False
+
+    return report

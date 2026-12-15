@@ -498,3 +498,29 @@ def test_code_outline_reads_large_utf8_chinese_file_tail_symbols(tmp_path, monke
     assert "def list_records" in outline
     assert "L501" in outline
 
+
+def test_p5_code_and_config_digest_tracks_config_and_ignores_caches(tmp_path):
+    """P5.2：源码与关键配置摘要应感知 pyproject.toml/package.json 变更并忽略缓存目录。"""
+    from agent.verification import compute_code_and_config_digest
+
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    (ws / "app.py").write_text("print(1)\n", encoding="utf-8")
+    (ws / "pyproject.toml").write_text("[project]\nname='a'\n", encoding="utf-8")
+    (ws / "__pycache__").mkdir()
+    (ws / "__pycache__" / "app.cpython-313.pyc").write_bytes(b"123")
+
+    d1, files1 = compute_code_and_config_digest(ws)
+    assert "app.py" in files1 and "pyproject.toml" in files1
+    assert not any("__pycache__" in k for k in files1)
+
+    # 缓存文件变化不影响摘要
+    (ws / "__pycache__" / "app.cpython-313.pyc").write_bytes(b"456")
+    d2, _ = compute_code_and_config_digest(ws)
+    assert d1 == d2
+
+    # 关键配置变化必须改变摘要
+    (ws / "pyproject.toml").write_text("[project]\nname='b'\n", encoding="utf-8")
+    d3, _ = compute_code_and_config_digest(ws)
+    assert d3 != d1
+

@@ -259,3 +259,41 @@ def test_ocr_subprocess_aborts_immediately_on_cancel(monkeypatch, tmp_path: Path
         assert time.perf_counter() - started < 1.5
     finally:
         ctx.close()
+
+
+def test_p64_acceptance_local_service_aborts_immediately_on_cancel(tmp_path: Path) -> None:
+    """P6.4：取消信号触发时立即终止受控本地验收服务并释放回环端口。"""
+    from agent.acceptance_runner import AcceptanceCleanupStatus, AcceptanceInstanceSpec, managed_local_service
+
+    project = tmp_path / "svc"
+    project.mkdir()
+    (project / "main.py").write_text(
+        "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/ping')\ndef ping():\n    return {'ok': True}\n",
+        encoding="utf-8",
+    )
+    ctx = AgentContext(task_name="p64-abort", cancel_event=threading.Event())
+    cleanup = AcceptanceCleanupStatus()
+    spec = AcceptanceInstanceSpec(project_root=project, mode="python_api", startup_timeout_seconds=10.0)
+    started = time.perf_counter()
+    try:
+        with pytest.raises(TaskCancelledError):
+            with managed_local_service(spec, seed_rows=None, context=ctx, cleanup_out=cleanup) as (_client, _url, _id):
+                threading.Timer(0.1, ctx.abort_active).start()
+                for _ in range(50):
+                    from agent.context import check_cancelled
+
+                    check_cancelled(ctx)
+                    time.sleep(0.05)
+        assert time.perf_counter() - started < 3.0
+        assert cleanup.process_exited is True
+        assert cleanup.port_released is True
+        assert cleanup.cleanup_complete is True
+    finally:
+        ctx.close()
+
+
+def test_p8_4_desktop_cleanup_incomplete_blocks_pass():
+    from agent.desktop_acceptance import DesktopCleanupStatus
+
+    c = DesktopCleanupStatus(host_exited=True, sidecar_exited=False, port_released=True, production_untouched=True)
+    assert c.cleanup_complete is False

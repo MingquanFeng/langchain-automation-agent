@@ -42,6 +42,10 @@ struct RuntimeInfo {
     working_directories: Vec<PathBuf>,
     status: String,
     error: Option<String>,
+    host_pid: u32,
+    sidecar_pid: Option<u32>,
+    app_home: PathBuf,
+    is_test_instance: bool,
 }
 
 struct RuntimeState {
@@ -352,6 +356,18 @@ mod workspace_tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn test_app_home_and_scheduler_isolation_helpers() {
+        let fallback = PathBuf::from("/tmp/default-home");
+        assert_eq!(resolve_app_home_from_override(None, fallback.clone()), fallback);
+        assert_eq!(
+            resolve_app_home_from_override(Some("/tmp/axu-test-home".into()), fallback.clone()),
+            PathBuf::from("/tmp/axu-test-home")
+        );
+        assert!(effective_scheduler_enabled(true, true) == false);
+        assert!(effective_scheduler_enabled(true, false) == true);
+    }
+
 }
 
 #[tauri::command]
@@ -504,17 +520,38 @@ fn save_desktop_settings(
     background_scheduler_enabled: bool,
     state: State<'_, Arc<RuntimeState>>,
 ) -> Result<DesktopSettings, String> {
-    write_desktop_settings_file(&state.app_home, background_scheduler_enabled)?;
+    let effective = effective_scheduler_enabled(background_scheduler_enabled, is_test_instance_env());
+    write_desktop_settings_file(&state.app_home, effective)?;
     state
         .background_scheduler_enabled
-        .store(background_scheduler_enabled, Ordering::Release);
+        .store(effective, Ordering::Release);
     state.log(&format!(
         "已更新桌面后台保活与定时调度授权：{}",
-        if background_scheduler_enabled { "开启" } else { "关闭" }
+        if effective { "开启" } else { "关闭" }
     ));
     Ok(DesktopSettings {
-        background_scheduler_enabled,
+        background_scheduler_enabled: effective,
     })
+}
+
+fn is_test_instance_env() -> bool {
+    matches!(std::env::var("AXU_TEST_MODE").as_deref(), Ok("1") | Ok("true"))
+        || matches!(std::env::var("AXU_DISABLE_SCHEDULER").as_deref(), Ok("1") | Ok("true"))
+}
+
+fn resolve_app_home_from_override(override_val: Option<String>, default_home: PathBuf) -> PathBuf {
+    match override_val {
+        Some(raw) if !raw.trim().is_empty() => PathBuf::from(raw.trim()),
+        _ => default_home,
+    }
+}
+
+fn effective_scheduler_enabled(requested: bool, test_or_disabled: bool) -> bool {
+    if test_or_disabled {
+        false
+    } else {
+        requested
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -772,10 +809,14 @@ fn migrate_legacy_model_defaults(config_path: &PathBuf) -> Result<(), String> {
 }
 
 fn create_runtime_state(app: &tauri::AppHandle) -> Result<Arc<RuntimeState>, String> {
-    let app_home = app
+    let default_app_home = app
         .path()
         .app_data_dir()
         .map_err(|error| format!("无法确定应用支持目录：{error}"))?;
+    let app_home = resolve_app_home_from_override(
+        std::env::var("AXU_TEST_APP_HOME").ok(),
+        default_app_home,
+    );
     let logs_dir = app_home.join("logs");
     fs::create_dir_all(&logs_dir)
         .map_err(|error| format!("无法创建应用数据目录：{error}"))?;
@@ -821,6 +862,10 @@ fn create_runtime_state(app: &tauri::AppHandle) -> Result<Arc<RuntimeState>, Str
             working_directories,
             status: "starting".into(),
             error: None,
+            host_pid: std::process::id(),
+            sidecar_pid: None,
+            app_home: app_home.clone(),
+            is_test_instance: is_test_instance_env(),
         }),
         child: Mutex::new(None),
         log_file: Mutex::new(log_file),
@@ -829,7 +874,10 @@ fn create_runtime_state(app: &tauri::AppHandle) -> Result<Arc<RuntimeState>, Str
         exited: AtomicBool::new(false),
         stopping: AtomicBool::new(false),
         background_scheduler_enabled: AtomicBool::new(
-            read_desktop_settings_file(&app_home).background_scheduler_enabled,
+            effective_scheduler_enabled(
+                read_desktop_settings_file(&app_home).background_scheduler_enabled,
+                is_test_instance_env(),
+            ),
         ),
     }))
 }
@@ -883,12 +931,16 @@ fn start_runtime(app: &tauri::AppHandle, state: &Arc<RuntimeState>) -> Result<()
         .env("AUTOMATION_AGENT_SIDECAR_READINESS", &readiness)
         .set_process_group(true)
         .kill_on_drop(true);
+    if is_test_instance_env() {
+        command = command.env("AUTOMATION_AGENT_TEST_MODE", "1");
+    }
     if allow_schedule {
         command = command.env("AUTOMATION_AGENT_DESKTOP_SCHEDULE", "1");
     }
     let (mut receiver, child) = command
         .spawn()
         .map_err(|error| format!("无法启动 Python sidecar：{error}"))?;
+    let spawned_pid = child.pid();
 
     let expected_readiness = readiness.clone();
     {
@@ -898,6 +950,7 @@ fn start_runtime(app: &tauri::AppHandle, state: &Arc<RuntimeState>) -> Result<()
         info.readiness = readiness;
         info.status = "starting".into();
         info.error = None;
+        info.sidecar_pid = Some(spawned_pid);
     }
     *state.started_at.lock().expect("runtime start time mutex poisoned") = Instant::now();
     state.exited.store(false, Ordering::Release);

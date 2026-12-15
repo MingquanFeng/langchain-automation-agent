@@ -395,6 +395,9 @@ main.chat-app {
 .history-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
 .history-section-head h3 { margin: 0; color: #4a5871; font-size: 12px; }
 .history-status { color: #8290a7; font-size: 10px; }
+.history-date-filters { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
+.history-date-filters label { display: grid; gap: 3px; color: #66748e; font-size: 10px; }
+.history-date-filters input { min-height: 32px; border: 1px solid var(--line); border-radius: 8px; padding: 0 8px; background: var(--surface, #fff); color: inherit; font: inherit; }
 .history-session-list, .history-list { display: grid; gap: 10px; }
 .history-session-item { min-width: 0; padding: 13px 14px; border: 1px solid #e2e7f2; border-radius: 13px; background: #fff; box-shadow: 0 4px 13px #34487308; }
 .history-session-title { overflow: hidden; color: #34425c; font-size: 12px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }

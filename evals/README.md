@@ -79,6 +79,8 @@ Web 判分使用 Playwright 和本机 Chrome 或 Chromium，可用 `AXU_EVAL_CHR
 
 ## 复杂开发基线（P0.4）
 
+P9 的桌面历史日期筛选是产品跨组件回归，不是新的真实模型能力样本。其 SQLite/API/JavaScript 故障注入与独立 App 实测结果记录在 `~/Documents/AXU/p9-history-20261215-report.md`；不计入 EVAL-001～018 成功率。
+
 [首轮报告](results/complex-baseline-2026-12-13.md) · [机器结果](results/complex-baseline-2026-12-13.json) · [运行器](run_complex_baseline.py)
 
 先完成 P0.2 的依赖准备，确认仓库 `.env` 已配置模型。采样会发起真实付费调用，两个基础场景各 3 次，每轮独立目录和会话，最多并发 2 轮。仅发送样本业务问题，不附加解法。每轮最多 300 秒。仅批准项目根目录中 Python、HTML、JS 和 CSS 文件的写入或编辑，拒绝命令和其他申请。
