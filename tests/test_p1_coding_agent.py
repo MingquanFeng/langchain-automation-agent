@@ -174,6 +174,28 @@ def test_approved_isolated_copy_is_explained_to_model(tmp_path):
     assert "仅更新计划步骤进度时原样保留候选文件" in result.system_message.content
 
 
+def test_approval_handler_guides_model_to_request_tool_approval(tmp_path):
+    """有逐次审批入口时，模型应调用工具请求审批，而不是只在文字中等待。"""
+    from langchain_core.messages import SystemMessage
+    from agent.context import AgentContext
+    from agent.middleware.custom import ContextInjectionMiddleware
+
+    ctx = AgentContext(workspace=tmp_path, allow_write=False, approval_handler=lambda *_: False)
+
+    class Request:
+        runtime = SimpleNamespace(context=ctx, store=None)
+        messages = [HumanMessage(content="修复当前项目")]
+        system_message = SystemMessage(content="base")
+        tools = []
+
+        def override(self, **kwargs):
+            return SimpleNamespace(**kwargs)
+
+    result = ContextInjectionMiddleware().wrap_model_call(Request(), lambda request: request)
+    assert "直接调用对应工具提交审批" in result.system_message.content
+    assert "仍须按计划流程等待授权" in result.system_message.content
+
+
 def test_explore_codebase_returns_explainable_results_on_budget_cancel_and_permission(tmp_path, monkeypatch):
     from langgraph.errors import GraphRecursionError
     from agent.context import RunBudgetExceededError, TaskCancelledError

@@ -1328,3 +1328,60 @@ def test_run_task_isolates_threads(monkeypatch, tmp_path):
     assert seen[0].startswith("task-")
     assert seen[1].startswith("task-")
     assert seen[2] == "fixed", "显式传的 thread_id 要被尊重"
+
+
+def test_p9_cross_stack_history_e2e(monkeypatch, tmp_path):
+    """P9 跨组件端到端回归：SQLite + FastAPI + JS 模块联动及故障阻断。"""
+    from datetime import datetime, timezone
+    import os
+    import subprocess
+    from fastapi.testclient import TestClient
+    from runtime import server as server_mod
+    from runtime.storage import RuntimeStore
+
+    store = RuntimeStore(tmp_path / "p9_e2e.sqlite3")
+    store.initialize()
+    day_start = datetime(2026, 12, 13, 16, 0, tzinfo=timezone.utc).timestamp()
+    day_end = datetime(2026, 12, 14, 16, 0, tzinfo=timezone.utc).timestamp()
+    ws = str((tmp_path / "ws").resolve())
+    for i in range(1, 5):
+        ts = day_start + i * 60
+        store.start_run(
+            run_id=f"e2e-{i:02d}",
+            thread_id=f"th-{i}",
+            task_name="p9-e2e",
+            trigger="api",
+            instruction="test",
+            started_at=ts,
+            workspace=ws,
+        )
+        store.finish_run(f"e2e-{i:02d}", status="succeeded", finished_at=ts + 1)
+
+    monkeypatch.setattr(server_mod, "get_runtime_store", lambda: store)
+    monkeypatch.setattr(server_mod, "start_scheduler", lambda *a, **k: None)
+    monkeypatch.setattr(server_mod, "stop_scheduler", lambda *a, **k: None)
+    server_mod.app.state.desktop_access = None
+    with TestClient(server_mod.app, raise_server_exceptions=False) as client:
+        resp = client.get("/runs", params={"started_after": day_start, "started_before": day_end, "limit": 50})
+        assert resp.status_code == 200
+        rows = resp.json()
+        assert len(rows) == 4
+
+        monkeypatch.setattr(store, "list_runs", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("not ready")))
+        assert client.get("/runs", params={"limit": 1}).status_code >= 500
+
+    project_root = Path(__file__).resolve().parents[1]
+    js_check = (
+        'import assert from "node:assert/strict";'
+        'import { isHistoryRunRecord, parseHistorySelection } from "./desktop/web/history_date_filter.mjs";'
+        f'const rows = {json.dumps(rows, ensure_ascii=False)};'
+        'assert.equal(rows.every(isHistoryRunRecord), true);'
+        'assert.deepEqual(parseHistorySelection("corrupted-json"), { start: "", end: "" });'
+        'assert.equal(isHistoryRunRecord({ run_id: "x" }), false);'
+    )
+    subprocess.run(
+        ["node", "--input-type=module", "-e", js_check],
+        cwd=project_root,
+        env={**os.environ, "TZ": "Asia/Shanghai"},
+        check=True,
+    )

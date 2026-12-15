@@ -58,3 +58,25 @@ def eval_ids_for_case(case_id: str) -> list[str]:
         for eval_id, spec in EVAL_MATRIX.items()
         if case_id in spec["real"] or case_id in spec["protocol"]
     ]
+
+
+P9_CROSS_STACK_MATRIX: dict[str, dict] = {
+    "p9_cross_stack_history": {
+        "title": "桌面运行历史日期范围筛选（跨组件联合验收）",
+        "components": [
+            "sqlite_storage",
+            "python_fastapi",
+            "js_client",
+            "fault_injection",
+        ],
+        "counts_toward_eval18": False,
+    },
+}
+
+P9_CROSS_STACK_CASE_IDS: tuple[str, ...] = tuple(P9_CROSS_STACK_MATRIX.keys())
+
+
+def cross_stack_components(case_id: str) -> list[str]:
+    """返回跨组件验收用例覆盖的技术栈/组件列表。"""
+    spec = P9_CROSS_STACK_MATRIX.get(case_id)
+    return list(spec["components"]) if spec else []

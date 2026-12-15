@@ -79,11 +79,16 @@ Web 判分使用 Playwright 和本机 Chrome 或 Chromium，可用 `AXU_EVAL_CHR
 
 ## 复杂开发基线（P0.4）
 
-P9 的桌面历史日期筛选是产品跨组件回归，不是新的真实模型能力样本。其 SQLite/API/JavaScript 故障注入与独立 App 实测结果记录在 `~/Documents/AXU/p9-history-20261215-report.md`；不计入 EVAL-001～018 成功率。
+P9 的桌面历史日期筛选是产品跨组件回归，不是新的真实模型能力样本。其 SQLite/API/JavaScript 故障注入与独立 App 实测结果记录在 `~/Documents/AXU/p9-history-20261215-report.md`；不计入 EVAL-001～018 成功率。可使用以下命令复算跨组件基线：
+
+```bash
+.venv/bin/python -m evals.run_protocol_baseline --suite p9 --output evals/results/p9-protocol.json
+.venv/bin/python -m evals.run_baseline --suite p9 --output evals/results/p9-cross-stack.json
+```
 
 [首轮报告](results/complex-baseline-2026-12-13.md) · [机器结果](results/complex-baseline-2026-12-13.json) · [运行器](run_complex_baseline.py)
 
-先完成 P0.2 的依赖准备，确认仓库 `.env` 已配置模型。采样会发起真实付费调用，两个基础场景各 3 次，每轮独立目录和会话，最多并发 2 轮。仅发送样本业务问题，不附加解法。每轮最多 300 秒。仅批准项目根目录中 Python、HTML、JS 和 CSS 文件的写入或编辑，拒绝命令和其他申请。
+先完成 P0.2 的依赖准备，确认仓库 `.env` 已配置模型。采样会发起真实付费调用，两个基础场景各 3 次，每轮独立目录和会话，最多并发 2 轮。首次只发送样本业务问题；若模型提交了候选文件均在评测预授权范围内的计划，运行器创建隔离副本并在同一会话续跑。每轮最多 300 秒。仅批准项目根目录中 Python、HTML、JS 和 CSS 候选文件的写入或编辑；已有 `test_*` 文件只读。计划列出的命令也不得在人工审查前执行。
 
 在仓库根目录运行以下命令，保留当前 Shell。核对所有候选文件，包含未跟踪文件。避免在评审时启动候选代码。仅对已审查且可信的样本执行下一步。
 
@@ -91,9 +96,14 @@ P9 的桌面历史日期筛选是产品跨组件回归，不是新的真实模�
 mkdir -p "$HOME/Documents/AXU"
 scratch=$(mktemp -d "$HOME/Documents/AXU/p04.XXXXXX")
 .venv/bin/python -B -m evals.run_complex_baseline collect "$scratch"
-for project in "$scratch"/*/project; do
-  git -C "$project" status --short --untracked-files=all
-  git -C "$project" diff
+for home in "$scratch"/*; do
+  [ -d "$home/project" ] || continue
+  git -C "$home/project" status --short --untracked-files=all
+  git -C "$home/project" diff
+  for candidate in "$home"/copies/*; do
+    [ -d "$candidate" ] || continue
+    diff -ru --exclude=.git "$home/project" "$candidate" || true
+  done
 done
 ```
 

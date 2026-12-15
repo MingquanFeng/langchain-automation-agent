@@ -236,10 +236,12 @@ def test_complex_counts_only_observed_interventions():
     from evals.run_complex_baseline import counts
 
     assert counts(["approved", "rejected", "failed", "paused"]) == {
-        "approved": 1, "rejected": 1, "restart_confirmed": 0, "takeover": 0,
+        "approved": 1, "rejected": 1, "scope_approved": 0,
+        "restart_confirmed": 0, "takeover": 0,
     }
     assert counts(["restart_confirmed", "takeover", "takeover"]) == {
-        "approved": 0, "rejected": 0, "restart_confirmed": 1, "takeover": 2,
+        "approved": 0, "rejected": 0, "scope_approved": 0,
+        "restart_confirmed": 1, "takeover": 2,
     }
 
 
@@ -262,3 +264,29 @@ def test_complex_baseline_preserves_failed_run_and_rejects_drift(tmp_path, monke
     (tmp_path / "history-1/project/main.py").write_text("# 采样后被修改")
     with pytest.raises(ValueError, match="候选项目已变化"):
         runner.assess(tmp_path)
+
+
+def test_p9_cross_stack_matrix_and_probes() -> None:
+    from evals.eval_matrix import EVAL_MATRIX, P9_CROSS_STACK_MATRIX, cross_stack_components
+    from evals.run_baseline import _grade_p9_cross_stack_case
+    from evals.run_protocol_baseline import run_p9_cross_stack_probes
+
+    assert "p9_cross_stack_history" in P9_CROSS_STACK_MATRIX
+    assert P9_CROSS_STACK_MATRIX["p9_cross_stack_history"]["counts_toward_eval18"] is False
+    assert len(EVAL_MATRIX) == 18
+
+    components = cross_stack_components("p9_cross_stack_history")
+    assert components == ["sqlite_storage", "python_fastapi", "js_client", "fault_injection"]
+
+    report = run_p9_cross_stack_probes()
+    assert report["counts_toward_eval18"] is False
+    assert report["summary"]["passed"] == report["summary"]["total"] == 1
+    case = report["cases"][0]
+    assert case["passed"] is True
+    for comp in components:
+        assert case["components"][comp]["passed"] is True
+
+    all_ok = {comp: True for comp in components}
+    assert all(_grade_p9_cross_stack_case(all_ok, file_conflict=False, error=None).values())
+    assert not all(_grade_p9_cross_stack_case({**all_ok, "js_client": False}, file_conflict=False, error=None).values())
+    assert not all(_grade_p9_cross_stack_case(all_ok, file_conflict=True, error=None).values())

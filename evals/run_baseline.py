@@ -40,7 +40,7 @@ SOURCE_PARAMETERS = (
 )
 sys.path.insert(0, str(ROOT))
 
-from evals.eval_matrix import EVAL18_REAL_CASE_IDS, eval_ids_for_case
+from evals.eval_matrix import EVAL18_REAL_CASE_IDS, P9_CROSS_STACK_CASE_IDS, cross_stack_components, eval_ids_for_case
 
 CASES = (
     (
@@ -1509,6 +1509,53 @@ def _report_summary(cases: list[dict]) -> dict:
     }
 
 
+def _grade_p9_cross_stack_case(
+    component_results: dict[str, bool],
+    file_conflict: bool,
+    error: str | None,
+) -> dict[str, bool]:
+    """P9 多技术栈联合验收判分：任一必验组件失败或文件冲突即整批阻断。"""
+    required = cross_stack_components("p9_cross_stack_history")
+    checks = {
+        f"component_{name}": bool(component_results.get(name, False))
+        for name in required
+    }
+    checks["no_file_conflict"] = not file_conflict
+    checks["no_runtime_error"] = error is None
+    return checks
+
+
+def _run_p9_cross_stack_case(root: Path) -> dict:
+    from evals.run_protocol_baseline import _probe_p9_cross_stack_history_range
+
+    started = time.perf_counter()
+    error: str | None = None
+    probe: dict = {}
+    try:
+        probe = _probe_p9_cross_stack_history_range(root)
+    except Exception as exc:  # pragma: no cover - 仅兜底异常
+        error = f"{type(exc).__name__}: {exc}"
+
+    components = probe.get("components") or {}
+    component_results = {
+        name: bool((components.get(name) or {}).get("passed", False))
+        for name in cross_stack_components("p9_cross_stack_history")
+    }
+    checks = _grade_p9_cross_stack_case(component_results, file_conflict=False, error=error)
+    return {
+        "case_id": "p9_cross_stack_history",
+        "eval_ids": [],
+        "counts_toward_eval18": False,
+        "passed": all(checks.values()),
+        "checks": checks,
+        "components": components,
+        "duration_ms": round((time.perf_counter() - started) * 1000),
+        "total_tokens": None,
+        "approvals": [],
+        "error": error,
+    }
+
+
 def _run_selected_cases(selected: set[str], workspaces_root: Path) -> list[dict]:
     runners = {
         "markdown_mvp": _run_markdown_case,
@@ -1525,6 +1572,7 @@ def _run_selected_cases(selected: set[str], workspaces_root: Path) -> list[dict]
         "memory_recall": _run_memory_recall_case,
         "mcp_stdio": _run_mcp_stdio_case,
         "mcp_external": _run_mcp_external_case,
+        "p9_cross_stack_history": _run_p9_cross_stack_case,
     }
     cases = [_run_case(*case, workspaces_root) for case in CASES if case[0] in selected]
     for cid, fn in runners.items():
@@ -1535,9 +1583,9 @@ def _run_selected_cases(selected: set[str], workspaces_root: Path) -> list[dict]
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--env-file", type=Path, required=True)
+    parser.add_argument("--env-file", type=Path, required=False, default=None)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--suite", choices=["legacy", "eval18"], default="legacy")
+    parser.add_argument("--suite", choices=["legacy", "eval18", "p9"], default="legacy")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument(
         "--case",
@@ -1547,6 +1595,7 @@ def main() -> None:
             "csv_analysis", "github_source",
             "plain_qa", "read_named_file", "organize_directory",
             "multistep_plan", "memory_recall", "mcp_stdio", "mcp_external",
+            "p9_cross_stack_history",
             *(case[0] for case in CASES),
         ],
         default="all",
@@ -1554,13 +1603,20 @@ def main() -> None:
     args = parser.parse_args()
     if args.repeat < 1 or args.repeat > 10:
         raise SystemExit("--repeat 必须在 1-10 之间")
-    _load_model_config(args.env_file.resolve())
+    if args.suite != "p9" and args.case != "p9_cross_stack_history":
+        if args.env_file is None:
+            raise SystemExit("非 p9 套件必须提供 --env-file")
+        _load_model_config(args.env_file.resolve())
+    elif args.env_file is not None and args.env_file.is_file():
+        _load_model_config(args.env_file.resolve())
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     # 受控 pytest 命令只继承精简 PATH；优先使用本次评测的 Python 环境。
     os.environ["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{os.environ.get('PATH', os.defpath)}"
 
     if args.suite == "eval18":
         selected = set(EVAL18_REAL_CASE_IDS)
+    elif args.suite == "p9":
+        selected = set(P9_CROSS_STACK_CASE_IDS)
     elif args.case == "all":
         selected = {*(c[0] for c in CASES), "markdown_mvp", "multifile_repair", "adversarial_project", "csv_analysis", "github_source"}
     else:

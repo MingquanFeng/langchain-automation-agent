@@ -456,6 +456,14 @@ class ContextInjectionMiddleware(AgentMiddleware):
             f"执行模式：{mode}\n"
             f"写权限：{permission_text}"
         )
+        if mode != "readonly" and callable(ctx.approval_handler):
+            extra += (
+                "\n本轮有逐次审批入口。任务范围明确后，直接调用对应工具提交审批；"
+                "无需在普通回复里询问是否允许开始。若开发计划需要范围授权，"
+                "仍须按计划流程等待授权后再修改。单次调用被拒绝后，"
+                "只可继续不依赖该调用且仍在有效授权范围内的步骤；"
+                "未运行的检查不得声称通过。"
+            )
         latest = next((message for message in reversed(request.messages)
                        if isinstance(message, HumanMessage) and isinstance(message.content, str)), None)
         # 只按本轮用户指令选择已启用 Skill。工具结果与普通文件

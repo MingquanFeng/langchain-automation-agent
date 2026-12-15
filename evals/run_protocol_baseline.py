@@ -26,7 +26,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.checkpoint.memory import InMemorySaver
 from langsmith import tracing_context
 
-from evals.eval_matrix import eval_ids_for_case
+from evals.eval_matrix import cross_stack_components, eval_ids_for_case
 from tests.fakes import FakeModel
 
 
@@ -384,6 +384,158 @@ def _probe_reconnect_replay(root: Path) -> dict:
     }
 
 
+def _probe_p9_cross_stack_history_range(root: Path) -> dict:
+    """P9 跨组件联合探针：SQLite + FastAPI + JS 客户端模块 + 故障注入。"""
+    from datetime import datetime, timezone
+    import subprocess
+    from fastapi.testclient import TestClient
+    import runtime.server as server_mod
+    from runtime.storage import RuntimeStore
+
+    started = time.perf_counter()
+    db_path = root / "p9_history.sqlite3"
+    store = RuntimeStore(db_path)
+    store.initialize()
+
+    # 2026-12-14（Asia/Shanghai 本地日历）对应 UTC [2026-12-13T16:00:00Z, 2026-12-14T16:00:00Z)
+    day_14_start = datetime(2026, 12, 13, 16, 0, tzinfo=timezone.utc).timestamp()
+    day_15_start = datetime(2026, 12, 14, 16, 0, tzinfo=timezone.utc).timestamp()
+    ws_alpha = str((root / "alpha").resolve())
+    ws_beta = str((root / "beta").resolve())
+
+    def _add_run(run_id: str, ts: float, ws: str) -> None:
+        store.start_run(
+            run_id=run_id,
+            thread_id=f"p9-thread-{run_id}",
+            task_name=run_id,
+            trigger="api",
+            instruction=run_id,
+            started_at=ts,
+            workspace=ws,
+        )
+        store.finish_run(run_id, status="succeeded", finished_at=ts + 1)
+
+    for idx in range(1, 54):
+        _add_run(f"alpha-{idx:03d}", day_14_start + idx * 60, ws_alpha)
+    _add_run("alpha-prev", day_14_start - 60, ws_alpha)
+    _add_run("alpha-next", day_15_start, ws_alpha)
+    _add_run("beta-same-day", day_14_start + 120, ws_beta)
+
+    sqlite_page1 = store.list_runs(
+        limit=50, offset=0, workspace=ws_alpha,
+        started_after=day_14_start, started_before=day_15_start,
+    )
+    sqlite_page2 = store.list_runs(
+        limit=50, offset=50, workspace=ws_alpha,
+        started_after=day_14_start, started_before=day_15_start,
+    )
+    sqlite_legacy = store.list_runs(limit=3, workspace=ws_alpha)
+    sqlite_checks = {
+        "page1_count_50": len(sqlite_page1) == 50,
+        "page2_tail_3": [r["run_id"] for r in sqlite_page2] == ["alpha-003", "alpha-002", "alpha-001"],
+        "workspace_isolated": all(r["run_id"].startswith("alpha-") for r in sqlite_page1 + sqlite_page2),
+        "legacy_default_order": [r["run_id"] for r in sqlite_legacy] == ["alpha-next", "alpha-053", "alpha-052"],
+    }
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(server_mod, "DATA_DIR", root.resolve()))
+        stack.enter_context(patch.object(server_mod, "get_runtime_store", lambda: store))
+        stack.enter_context(patch.object(server_mod, "start_scheduler", lambda *a, **k: None))
+        stack.enter_context(patch.object(server_mod, "stop_scheduler", lambda *a, **k: None))
+        stack.enter_context(patch.object(server_mod.app.state, "runtime_store", store, create=True))
+        stack.enter_context(patch.object(server_mod.app.state, "desktop_access", None))
+        with TestClient(server_mod.app, raise_server_exceptions=False) as client:
+            http_legacy = client.get("/runs", params={"limit": 3})
+            http_filtered = client.get(
+                "/runs",
+                params={"started_after": day_14_start, "started_before": day_15_start, "limit": 100},
+            )
+            http_invalid = client.get(
+                "/runs",
+                params={"started_after": day_15_start, "started_before": day_15_start},
+            )
+            http_runs = http_filtered.json() if http_filtered.status_code == 200 else []
+            with patch.object(store, "list_runs", side_effect=RuntimeError("sidecar not ready")):
+                err_resp = client.get("/runs", params={"limit": 1})
+
+    fastapi_checks = {
+        "legacy_query_200": http_legacy.status_code == 200 and len(http_legacy.json()) == 3,
+        "filtered_query_200": http_filtered.status_code == 200 and len(http_runs) == 54,
+        "invalid_range_422": http_invalid.status_code == 422,
+    }
+
+    js_payload = json.dumps(http_runs[:3], ensure_ascii=False)
+    node_script = (
+        'import assert from "node:assert/strict";'
+        'import { historyDateRange, isHistoryRunRecord, parseHistorySelection } from "./desktop/web/history_date_filter.mjs";'
+        'const r = historyDateRange("2026-12-14", "2026-12-14");'
+        'assert.equal(r.startedAfter, Date.parse("2026-12-13T16:00:00Z") / 1000);'
+        'assert.equal(r.startedBefore, Date.parse("2026-12-14T16:00:00Z") / 1000);'
+        'assert.deepEqual(parseHistorySelection(\'{"start":"bad-date"}\'), { start: "", end: "" });'
+        f'const records = {js_payload};'
+        'assert.equal(records.length > 0 && records.every(isHistoryRunRecord), true);'
+        'assert.equal(isHistoryRunRecord({ run_id: "r-bad", startedAt: "2026-12-14" }), false);'
+    )
+    js_proc = subprocess.run(
+        ["node", "--input-type=module", "-e", node_script],
+        cwd=ROOT,
+        env={**os.environ, "TZ": "Asia/Shanghai"},
+        capture_output=True,
+        text=True,
+    )
+    js_checks = {
+        "node_contract_passed": js_proc.returncode == 0,
+    }
+
+    # 故障注入：1) 字段不一致被 JS 契约校验阻断；2) 服务未就绪被 API 探针捕获并阻断。
+    fault_mismatch_proc = subprocess.run(
+        [
+            "node", "--input-type=module", "-e",
+            'import assert from "node:assert/strict";'
+            'import { isHistoryRunRecord } from "./desktop/web/history_date_filter.mjs";'
+            'assert.equal(isHistoryRunRecord({ run_id: "bad", startedAt: "2026-12-14T00:00:00Z" }), false);',
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+
+    fault_checks = {
+        "field_mismatch_rejected": fault_mismatch_proc.returncode == 0,
+        "service_unready_blocked": err_resp.status_code >= 500,
+    }
+
+    components = {
+        "sqlite_storage": {"passed": all(sqlite_checks.values()), "checks": sqlite_checks},
+        "python_fastapi": {"passed": all(fastapi_checks.values()), "checks": fastapi_checks},
+        "js_client": {"passed": all(js_checks.values()), "checks": js_checks},
+        "fault_injection": {"passed": all(fault_checks.values()), "checks": fault_checks},
+    }
+    return {
+        "case_id": "p9_cross_stack_history",
+        "components_order": cross_stack_components("p9_cross_stack_history"),
+        "passed": all(item["passed"] for item in components.values()),
+        "components": components,
+        "duration_ms": round((time.perf_counter() - started) * 1000),
+    }
+
+
+def run_p9_cross_stack_probes() -> dict:
+    with tempfile.TemporaryDirectory(prefix="axu-p9-proto-") as temporary:
+        root = Path(temporary)
+        cases = [_probe_p9_cross_stack_history_range(root)]
+    return {
+        "kind": "p9_cross_stack_probes",
+        "counts_toward_eval18": False,
+        "cases": cases,
+        "summary": {
+            "passed": sum(bool(c["passed"]) for c in cases),
+            "total": len(cases),
+            "duration_ms": sum(c["duration_ms"] for c in cases),
+        },
+    }
+
+
 def run_all_protocol_probes() -> dict:
     with tempfile.TemporaryDirectory(prefix="axu-proto-eval-") as temporary:
         root = Path(temporary)
@@ -408,12 +560,33 @@ def run_all_protocol_probes() -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--suite", choices=["eval18", "p9", "all"], default="eval18")
     args = parser.parse_args()
-    report = run_all_protocol_probes()
+
+    if args.suite == "eval18":
+        report = run_all_protocol_probes()
+        passed = report["summary"]["passed"]
+        total = report["summary"]["total"]
+    elif args.suite == "p9":
+        report = run_p9_cross_stack_probes()
+        passed = report["summary"]["passed"]
+        total = report["summary"]["total"]
+    else:
+        eval18_report = run_all_protocol_probes()
+        p9_report = run_p9_cross_stack_probes()
+        passed = eval18_report["summary"]["passed"] + p9_report["summary"]["passed"]
+        total = eval18_report["summary"]["total"] + p9_report["summary"]["total"]
+        report = {
+            "kind": "all_protocol_probes",
+            "eval18": eval18_report,
+            "cross_stack": p9_report,
+            "summary": {"passed": passed, "total": total},
+        }
+
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"{report['summary']['passed']}/{report['summary']['total']}: {args.output}")
-    if report["summary"]["passed"] != report["summary"]["total"]:
+    print(f"{passed}/{total}: {args.output}")
+    if passed != total:
         raise SystemExit(1)
 
 
