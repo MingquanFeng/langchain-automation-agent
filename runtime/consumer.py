@@ -42,6 +42,7 @@ import asyncio
 
 # logging：记录运行历史的回调失败不能影响事件流。
 import logging
+from pathlib import Path
 
 # threading：取消标志用（跨线程安全）。
 import threading
@@ -70,7 +71,7 @@ from runtime.events import (
     ToolStart,
 )
 from runtime.redaction import redact_sensitive_text
-from runtime.report_verification import create_output_verifier
+from runtime.report_verification import GeneralWriteVerifier, create_output_verifier
 
 # AgentContext：运行时上下文。
 from agent.context import (
@@ -362,6 +363,11 @@ class StreamConsumer:
             return
 
         try:
+            # 开发计划可能在本轮中途获批。写工具随后重定向到隔离副本，
+            # 收尾核验也必须检查同一磁盘位置，不能误查原工作目录。
+            isolated_copy = getattr(ctx, "isolated_copy", None)
+            if isinstance(verifier, GeneralWriteVerifier) and isolated_copy is not None:
+                verifier.root = Path(isolated_copy.copy_root).resolve()
             verification = verifier.verify() if verifier is not None else None
         except Exception as exc:
             self._emit_terminal(RunError(

@@ -492,6 +492,19 @@ class ContextInjectionMiddleware(AgentMiddleware):
             except Exception:
                 logger.exception("读取工作区知识索引失败，本轮跳过注入")
         extra += ctx.plan_state.consume_prompt_guidance()
+        # 工作台批准范围后会在同一轮中切换执行副本。把当前真实状态逐次注入模型，
+        # 避免模型沿用批准前的“副本不存在”结论而手工复制或改写原目录。
+        isolated_copy = getattr(ctx, "isolated_copy", None)
+        authorization = getattr(ctx, "plan_authorization", None)
+        if isolated_copy is not None and authorization is not None and not authorization.revoked:
+            extra += (
+                "\n\n[开发任务隔离副本已就绪]\n当前计划范围已获批准。运行时已经创建隔离副本，"
+                "文件工具和开发检查命令会自动在副本中执行。继续传项目根目录的相对路径；"
+                "不要手工创建或复制另一份项目，也不要把 p4-work/ 等前缀加到路径或命令 cwd。"
+                "仅更新计划步骤进度时原样保留候选文件、命令、验收项与步骤说明；"
+                "改变这些字段会使当前范围授权失效。本轮结束后授权失效；"
+                "每批写入后用 review_copy_changes 核对。"
+            )
         workspace_switched = ctx.sync_observation_workspace(ctx.workspace)
         stale_files = ctx.detect_stale_files(ctx.workspace)
         if workspace_switched:

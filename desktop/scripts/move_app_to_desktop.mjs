@@ -1,7 +1,11 @@
 import { cp, lstat, mkdir, rename, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
 import { homedir, platform } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const runFile = promisify(execFile);
 
 const appName = "阿序 · Axu.app";
 const desktopDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -49,6 +53,11 @@ try {
     await cp(buildOutput, staging, { recursive: true, preserveTimestamps: true });
     sourceCopied = true;
   }
+
+  // Tauri 的本地构建可能只签主程序，App bundle 缺少资源签名会在访达打开时直接退出。
+  // 在替换桌面旧版前给完整 bundle 做本机临时签名并验证，失败则保留旧版。
+  await runFile("codesign", ["--force", "--sign", "-", staging]);
+  await runFile("codesign", ["--verify", "--deep", "--strict", staging]);
 
   try {
     await rename(destination, previous);

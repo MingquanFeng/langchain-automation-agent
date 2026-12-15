@@ -566,6 +566,30 @@ class RuntimeStore:
                     "CREATE INDEX IF NOT EXISTS idx_plan_authorizations_task "
                     "ON plan_authorizations(task_id, approved_at DESC)"
                 )
+                # P4：同一开发任务跨工具、跨运行保存实际磁盘差异；摘要用于写后复核。
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS dev_file_changes (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        task_id TEXT NOT NULL,
+                        run_id TEXT NOT NULL,
+                        call_id TEXT NOT NULL,
+                        tool_name TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        before_sha256 TEXT,
+                        after_sha256 TEXT,
+                        baseline_sha256 TEXT,
+                        classification TEXT NOT NULL,
+                        step_ids_json TEXT NOT NULL DEFAULT '[]',
+                        acceptance_ids_json TEXT NOT NULL DEFAULT '[]',
+                        diff TEXT NOT NULL DEFAULT '',
+                        created_at REAL NOT NULL
+                    )"""
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_dev_file_changes_task "
+                    "ON dev_file_changes(task_id, id DESC)"
+                )
                 connection.execute(
                     "INSERT INTO runtime_metadata(key, value) VALUES ('schema_version', '3.2') "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
@@ -2520,6 +2544,39 @@ class RuntimeStore:
                 (task_status, now, row["task_id"]),
             )
             return True
+
+    def record_dev_file_change(
+        self, *, task_id: str, run_id: str, call_id: str, tool_name: str,
+        path: str, kind: str, before_sha256: str | None, after_sha256: str | None,
+        baseline_sha256: str | None, classification: str,
+        step_ids: list[str], acceptance_ids: list[str], diff: str,
+    ) -> None:
+        """保存一次写后回读结果；同一路径多批编辑按 id 保留完整顺序。"""
+        self.initialize()
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO dev_file_changes(
+                    task_id, run_id, call_id, tool_name, path, kind,
+                    before_sha256, after_sha256, baseline_sha256, classification,
+                    step_ids_json, acceptance_ids_json, diff, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (task_id, run_id, call_id, tool_name, path, kind,
+                 before_sha256, after_sha256, baseline_sha256, classification,
+                 json.dumps(step_ids, ensure_ascii=False),
+                 json.dumps(acceptance_ids, ensure_ascii=False), diff, time.time()),
+            )
+
+    def list_dev_file_changes(self, task_id: str) -> list[dict[str, Any]]:
+        """返回任务账本，保留多批历史；调用方可按路径取最后一条。"""
+        self.initialize()
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM dev_file_changes WHERE task_id = ? ORDER BY id", (task_id,),
+            ).fetchall()
+        return [dict(row) | {
+            "step_ids": json.loads(row["step_ids_json"]),
+            "acceptance_ids": json.loads(row["acceptance_ids_json"]),
+        } for row in rows]
 
     def record_artifact(
         self,

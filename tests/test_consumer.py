@@ -364,6 +364,44 @@ def test_markdown_report_claim_without_file_is_marked_failed(tmp_path):
     assert "报告核验未通过" in end.output
 
 
+def test_general_write_verification_uses_authorized_copy(tmp_path):
+    """本轮中途批准隔离副本后，写入核验应读取副本，不能误查原目录。"""
+    from types import SimpleNamespace
+
+    workspace = tmp_path / "source"
+    copy_root = tmp_path / "copy"
+    workspace.mkdir()
+    copy_root.mkdir()
+    (workspace / "index.html").write_text("old", encoding="utf-8")
+    (copy_root / "index.html").write_text("updated", encoding="utf-8")
+    ctx = AgentContext(task_name="隔离写入核验", workspace=str(workspace))
+
+    class CopyWriteAgent:
+        def stream(self, *args, **kwargs):
+            kwargs["context"].isolated_copy = SimpleNamespace(copy_root=str(copy_root))
+            yield "custom", {"type": "tool.start", "name": "edit_file", "call_id": "edit-1", "args": {"path": "index.html"}}
+            yield "custom", {"type": "tool.end", "name": "edit_file", "call_id": "edit-1", "ok": True}
+            final = AIMessage(content="已修改隔离副本。")
+            yield "values", {"messages": [final]}
+
+    async def scenario():
+        queue = asyncio.Queue(maxsize=64)
+        consumer = StreamConsumer(CopyWriteAgent(), run_id="copy-write", queue=queue,
+                                  loop=asyncio.get_running_loop())
+        thread = threading.Thread(target=consumer.run,
+                                  args=("修改 index.html", ctx, "copy-write-thread"), daemon=True)
+        thread.start()
+        events = await _collect(queue)
+        thread.join(timeout=5)
+        return events
+
+    end = asyncio.run(scenario())[-1]
+    assert isinstance(end, RunEnd)
+    assert end.report_verification.status == "passed"
+    assert end.report_verification.path == str(copy_root / "index.html")
+    assert (workspace / "index.html").read_text(encoding="utf-8") == "old"
+
+
 def test_workbench_shows_report_check_failure_as_error():
     """前端收到核验失败的 run.end 时，不得把任务标成完成。"""
     import subprocess

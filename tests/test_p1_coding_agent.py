@@ -149,6 +149,31 @@ def test_file_digest_stale_detection_and_cross_workspace_isolation(tmp_path):
     assert ctx.key_constraints == []
 
 
+def test_approved_isolated_copy_is_explained_to_model(tmp_path):
+    """批准范围后每次模型调用都能得知运行时已重定向副本，避免手工再复制项目。"""
+    from langchain_core.messages import SystemMessage
+    from agent.context import AgentContext
+    from agent.middleware.custom import ContextInjectionMiddleware
+
+    ctx = AgentContext(workspace=tmp_path)
+    ctx.isolated_copy = SimpleNamespace(copy_root=str(tmp_path / "copy"))
+    ctx.plan_authorization = SimpleNamespace(revoked=False)
+
+    class Request:
+        runtime = SimpleNamespace(context=ctx, store=None)
+        messages = [HumanMessage(content="继续开发")]
+        system_message = SystemMessage(content="base")
+        tools = []
+
+        def override(self, **kwargs):
+            return SimpleNamespace(**kwargs)
+
+    result = ContextInjectionMiddleware().wrap_model_call(Request(), lambda request: request)
+    assert "[开发任务隔离副本已就绪]" in result.system_message.content
+    assert "不要手工创建或复制另一份项目" in result.system_message.content
+    assert "仅更新计划步骤进度时原样保留候选文件" in result.system_message.content
+
+
 def test_explore_codebase_returns_explainable_results_on_budget_cancel_and_permission(tmp_path, monkeypatch):
     from langgraph.errors import GraphRecursionError
     from agent.context import RunBudgetExceededError, TaskCancelledError

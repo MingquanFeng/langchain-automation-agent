@@ -52,6 +52,9 @@ class ExecutionTodo(TypedDict):
 
 _PLAN_GUIDANCE = """
 每个步骤必须有稳定且唯一的 id；更新清单时保留原 id 和步骤顺序。
+获批后仅更新步骤进度时，原样保留 content、depends_on、candidate_files、
+required_commands、launch_target、acceptance_ids、acceptance_items 和 expected_result；
+不要给已完成步骤补填候选文件或改写其静态字段，否则范围版本变化会使当前授权失效。
 depends_on 只能引用清单中排在当前步骤之前的 id。
 开始时写 expected_result，完成后写 actual_result；失败或跳过时写 reason，
 不要把失败步骤标成 completed。简单问答直接回答，不创建清单。

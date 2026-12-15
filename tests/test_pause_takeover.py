@@ -97,11 +97,21 @@ def test_pause_after_current_tool_and_takeover_resume_with_plan(
     isolated_store, monkeypatch, tmp_path
 ):
     """运行中请求暂停：完成当前只读工具后在安全边界停下；人工接管可补充信息并调整计划继续，且不重复执行旧工具。"""
+    import threading
     from agent.tools import files as files_mod
 
     monkeypatch.setattr(files_mod, "SANDBOX", tmp_path)
     (tmp_path / "notes.txt").write_text("hello", encoding="utf-8")
     target = tmp_path / "out.txt"
+    release_read = threading.Event()
+    original_read = files_mod._read_lines
+
+    def read_after_pause(path, offset, limit):
+        # tool.start 是异步通知；等暂停请求真正入运行管理器，再完成当前读工具。
+        release_read.wait(timeout=3)
+        return original_read(path, offset, limit)
+
+    monkeypatch.setattr(files_mod, "_read_lines", read_after_pause)
 
     read_call = AIMessage(content="", tool_calls=[{
         "name": "read_file",
@@ -137,6 +147,11 @@ def test_pause_after_current_tool_and_takeover_resume_with_plan(
                 events.append(event)
                 if event["type"] == "tool.start" and event["name"] == "read_file":
                     ws.send_json({"type": "pause"})
+                    handle = client.app.state.run_manager.get(event["run_id"])
+                    try:
+                        assert handle.pause_event.wait(timeout=3)
+                    finally:
+                        release_read.set()
                 if event["type"] in {"run.paused", "run.end", "run.error"}:
                     break
 

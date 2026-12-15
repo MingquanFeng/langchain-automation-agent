@@ -76,6 +76,15 @@ from ..context import (
 )
 from ..redaction import redact_sensitive_text, redact_value
 from ..workspace import workspace_scope
+from ..change_tracking import AUDIT_LOCK, capture_text, record_tool_changes, reconcile_copy, snapshot_copy
+
+# 这些工具可直接或间接改变副本。命令也必须纳入扫描，才能发现脚本额外写入。
+_P4_AUDITED_TOOLS = {
+    "edit_file", "edit_files", "restore_file_backup", "write_file", "append_file",
+    "save_json", "generate_chart", "create_directory", "copy_file", "move_file",
+    "delete_file", "copy_directory", "move_directory", "delete_directory",
+    "run_command", "install_python_dependency", "git_stage", "git_commit", "git_branch",
+}
 
 
 # ============================================================
@@ -316,7 +325,44 @@ class EventBridgeMiddleware(AgentMiddleware):
                 isolated_now = getattr(ctx, "isolated_copy", None)
                 if isolated_now is not None and getattr(isolated_now, "copy_root", None):
                     with workspace_scope(isolated_now.copy_root, rules=getattr(isolated_now, "inherited_rules", None)):
-                        result = handler(request)
+                        auth = getattr(ctx, "plan_authorization", None)
+                        store = resolve_runtime_store(ctx) if auth is not None else None
+                        audit = name in _P4_AUDITED_TOOLS and auth is not None and store is not None
+                        with (AUDIT_LOCK if audit else nullcontext()):
+                            if audit:
+                                preflight = reconcile_copy(
+                                    root=isolated_now.copy_root,
+                                    baseline=isolated_now.copied_files,
+                                    allowed_paths=set(auth.write_paths),
+                                    store=store, task_id=auth.task_id,
+                                )
+                                if preflight["unknown"]:
+                                    raise ValueError(
+                                        "副本存在未解释或未登记的变更，写入前核对失败："
+                                        + "、".join(preflight["unknown"][:20])
+                                    )
+                            before = snapshot_copy(isolated_now.copy_root) if audit else {}
+                            before_text = capture_text(isolated_now.copy_root, before) if audit else {}
+                            try:
+                                result = handler(request)
+                            finally:
+                                if audit:
+                                    after = snapshot_copy(isolated_now.copy_root)
+                                    todos = ctx.plan_state.snapshot()["todos"]
+                                    record_tool_changes(
+                                        root=isolated_now.copy_root, before=before, after=after,
+                                        before_text=before_text, baseline=isolated_now.copied_files,
+                                        allowed_paths=set(auth.write_paths), todos=todos,
+                                        store=store, task_id=auth.task_id,
+                                        run_id=getattr(ctx, "run_id", "") or "",
+                                        call_id=call_id, tool_name=name,
+                                    )
+                                    ctx.change_audit = reconcile_copy(
+                                        root=isolated_now.copy_root,
+                                        baseline=isolated_now.copied_files,
+                                        allowed_paths=set(auth.write_paths),
+                                        store=store, task_id=auth.task_id,
+                                    )
                 else:
                     result = handler(request)
             except Exception as exc:

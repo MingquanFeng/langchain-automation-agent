@@ -75,6 +75,7 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     "batch_search_text": "read_only",
     "git_status": "read_only",
     "git_diff": "read_only",
+    "review_copy_changes": "read_only",
     "git_log": "read_only",
     "explore_codebase": "read_only",
 

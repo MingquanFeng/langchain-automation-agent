@@ -15,11 +15,12 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Literal
 
-from langchain_core.tools import tool
+from langchain.tools import ToolRuntime, tool
 
-from ..context import check_current_cancelled
+from ..context import AgentContext, check_current_cancelled, resolve_runtime_store
 from ..redaction import redact_sensitive_text
 from ..workspace import current_workspace_rules, match_workspace_rule
+from ..change_tracking import reconcile_copy
 from . import commands as commands_mod
 from . import files as files_mod
 
@@ -2080,6 +2081,26 @@ def analyze_feature_impact(queries: list[str], path: str = ".") -> str:
     return _format_impact_scope(impact)
 
 
+@tool(parse_docstring=True)
+def review_copy_changes(runtime: ToolRuntime[AgentContext] = None) -> str:
+    """核对当前开发任务隔离副本的完整文件差异和未知变更。
+
+    Returns:
+        预期差异、未知变更及是否可进入交付清单的 JSON 摘要。
+    """
+    ctx = runtime.context if runtime is not None else None
+    copy = getattr(ctx, "isolated_copy", None)
+    auth = getattr(ctx, "plan_authorization", None)
+    if copy is None or auth is None:
+        return "当前没有已批准的开发任务隔离副本。"
+    store = resolve_runtime_store(ctx)
+    result = reconcile_copy(
+        root=copy.copy_root, baseline=copy.copied_files,
+        allowed_paths=set(auth.write_paths), store=store, task_id=auth.task_id,
+    )
+    return json.dumps(result, ensure_ascii=False)
+
+
 CODE_NAV_TOOLS = [
     inspect_project_entries,
     trace_call_path,
@@ -2088,6 +2109,7 @@ CODE_NAV_TOOLS = [
     batch_search_text,
     git_status,
     git_diff,
+    review_copy_changes,
     git_log,
 ]
 

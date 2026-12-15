@@ -2406,6 +2406,9 @@ function showEvent(event) {
     if (reportCheck?.status === "passed") void loadArtifacts();
     closePendingApprovals();
     activeRunId = null;
+    if (typeof planPermissionPreview !== "undefined") {
+      planPermissionPreview.querySelectorAll(".plan-approve-btn, .plan-revoke-btn").forEach((button) => button.remove());
+    }
     if (typeof currentPlanTodos !== "undefined" && currentPlanTodos.length) renderExecutionTodos(currentPlanTodos, currentPlanVersion);
     void loadChecksForChat(event.run_id);
     setBusy(false);
@@ -2420,6 +2423,9 @@ function showEvent(event) {
     addNotice(event.reason || "已在安全边界暂停；已完成的操作已保留。", "warning");
     closePendingApprovals();
     activeRunId = null;
+    if (typeof planPermissionPreview !== "undefined") {
+      planPermissionPreview.querySelectorAll(".plan-approve-btn, .plan-revoke-btn").forEach((button) => button.remove());
+    }
     if (Array.isArray(event.todos) && event.todos.length && typeof renderExecutionTodos === "function") {
       renderExecutionTodos(event.todos, event.plan_version || 0);
     }
@@ -2434,6 +2440,9 @@ function showEvent(event) {
     addNotice(event.reason || "本轮已取消；已执行操作不会回滚。");
     closePendingApprovals();
     activeRunId = null;
+    if (typeof planPermissionPreview !== "undefined") {
+      planPermissionPreview.querySelectorAll(".plan-approve-btn, .plan-revoke-btn").forEach((button) => button.remove());
+    }
     if (typeof currentPlanTodos !== "undefined" && currentPlanTodos.length) renderExecutionTodos(currentPlanTodos, currentPlanVersion);
     setBusy(false);
     finishCurrentTask("cancelled", "任务已取消；请先核对已执行操作，再决定后续指令。");
@@ -2451,6 +2460,9 @@ function showEvent(event) {
       finishToolRecordGroup(event.run_id || activeRunId, "error");
       closePendingApprovals();
       activeRunId = null;
+      if (typeof planPermissionPreview !== "undefined") {
+        planPermissionPreview.querySelectorAll(".plan-approve-btn, .plan-revoke-btn").forEach((button) => button.remove());
+      }
       if (typeof currentPlanTodos !== "undefined" && currentPlanTodos.length) renderExecutionTodos(currentPlanTodos, currentPlanVersion);
       setBusy(false);
       finishCurrentTask("error", "任务未能完成，请查看对话中的错误信息。");

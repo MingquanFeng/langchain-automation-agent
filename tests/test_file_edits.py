@@ -21,6 +21,7 @@ from agent.graph import build_agent
 from agent.tools import edits as edits_mod
 from agent.tools import files as files_mod
 from agent.workspace import workspace_scope
+from agent.change_tracking import capture_text, record_tool_changes, reconcile_copy, snapshot_copy
 from fakes import FakeModel
 from runtime.storage import RuntimeStore
 
@@ -28,6 +29,59 @@ from runtime.storage import RuntimeStore
 # ============================================================
 # 1. 测试工作区和执行辅助函数
 # ============================================================
+
+def test_p4_change_ledger_tracks_batches_new_files_and_unknown_script_write(tmp_path):
+    """多批编辑和新增文件可追溯；脚本额外写入不得进入交付清单。"""
+    root = tmp_path / "copy"
+    root.mkdir()
+    (root / "main.py").write_text("old\n", encoding="utf-8")
+    baseline = snapshot_copy(root)
+    store = RuntimeStore(tmp_path / "ledger.sqlite3")
+    todos = [{"id": "T1", "candidate_files": ["main.py", "test_main.py"],
+              "acceptance_ids": ["H01"]}]
+    allowed = {"main.py", "test_main.py"}
+
+    def write_and_record(call_id, writes, tool_name="edit_files"):
+        before = snapshot_copy(root)
+        text = capture_text(root, before)
+        for path, content in writes.items():
+            (root / path).write_text(content, encoding="utf-8")
+        return record_tool_changes(
+            root=root, before=before, after=snapshot_copy(root), before_text=text,
+            baseline=baseline, allowed_paths=allowed, todos=todos, store=store,
+            task_id="task", run_id="run", call_id=call_id, tool_name=tool_name,
+        )
+
+    first = write_and_record("first", {"main.py": "new\n", "test_main.py": "assert True\n"})
+    assert {row["path"] for row in first} == {"main.py", "test_main.py"}
+    assert all(row["step_ids"] == ["T1"] and row["acceptance_ids"] == ["H01"] for row in first)
+    assert "-old" in first[0]["diff"] and "+new" in first[0]["diff"]
+    write_and_record("second", {"main.py": "newer\n"})
+    assert [row["call_id"] for row in store.list_dev_file_changes("task")] == ["first", "first", "second"]
+    assert reconcile_copy(root=root, baseline=baseline, allowed_paths=allowed,
+                          store=store, task_id="task")["deliverable"]
+
+    write_and_record("script", {"surprise.txt": "side effect\n"}, "run_command")
+    review = reconcile_copy(root=root, baseline=baseline, allowed_paths=allowed,
+                            store=store, task_id="task")
+    assert review["unknown"] == ["surprise.txt"]
+    assert not review["deliverable"]
+    # 未经账本的外部改写也不能借用上一批摘要通过核对。
+    (root / "main.py").write_text("external\n", encoding="utf-8")
+    review = reconcile_copy(root=root, baseline=baseline, allowed_paths=allowed,
+                            store=store, task_id="task")
+    assert "main.py" in review["unknown"]
+
+
+def test_p4_audit_covers_every_workspace_write_tool():
+    """新增文件管理工具时必须进入同一账本扫描入口。"""
+    from agent.middleware.events import _P4_AUDITED_TOOLS
+    from agent.tools.risk import TOOL_RISK_LEVELS
+
+    workspace_writes = {
+        name for name, level in TOOL_RISK_LEVELS.items() if level == "workspace_write"
+    }
+    assert workspace_writes <= _P4_AUDITED_TOOLS
 
 @pytest.fixture
 def edit_workspace(tmp_path, monkeypatch):

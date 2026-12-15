@@ -1113,6 +1113,8 @@ class AgentContext:
     plan_state: PlanState = field(default_factory=PlanState, repr=False, compare=False)
     plan_authorization: TaskPlanAuthorization | None = field(default=None, repr=False, compare=False)
     isolated_copy: Any = field(default=None, repr=False, compare=False)
+    # P4：最近一次副本整体差异核对；未知文件阻止进入后续交付清单。
+    change_audit: dict[str, Any] | None = field(default=None, repr=False, compare=False)
     # 改后验证闸门（Verify-after-Edit）：记录本轮修改过的源码文件，
     # 在 run_command 验证通过前阻止模型直接宣布完成。
     verify_after_edit: bool = field(default=False, repr=False, compare=False)
