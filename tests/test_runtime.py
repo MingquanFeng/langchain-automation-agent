@@ -63,6 +63,32 @@ def test_stepfun_provider_uses_openai_compat_and_default_base_url(monkeypatch):
     assert missing_key["connection"] == "failed"
 
 
+def test_mimo_provider_uses_openai_compat_and_default_base_url(monkeypatch):
+    """小米 MiMo 走 OpenAI 兼容接口，未填地址时使用官方默认端点，空 Key 探测直接报错。"""
+    import langchain.chat_models
+    from agent.config import ModelConfig
+
+    captured: dict = {}
+
+    def fake_init_chat_model(**kwargs):
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(langchain.chat_models, "init_chat_model", fake_init_chat_model)
+    ModelConfig(provider="mimo", model="mimo-v2.6-flash", api_key="test-key", base_url="").build()
+    assert captured["model_provider"] == "openai"
+    assert captured["model"] == "mimo-v2.6-flash"
+    assert captured["base_url"] == "https://api.xiaomimimo.com/v1"
+
+    ModelConfig(
+        provider="mimo", model="mimo-v2.6-pro", api_key="test-key", base_url="https://token-plan-cn.xiaomimimo.com/v1"
+    ).build()
+    assert captured["base_url"] == "https://token-plan-cn.xiaomimimo.com/v1"
+
+    missing_key = ModelConfig(provider="mimo", model="mimo-v2.6-flash", api_key="").probe()
+    assert missing_key["connection"] == "failed"
+
+
 def test_model_probe_real_client_rejects_bad_key_without_leaking_it(monkeypatch):
     """真实 OpenAI 兼容客户端收到本机 401 后，只返回可读诊断。"""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

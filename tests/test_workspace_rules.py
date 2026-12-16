@@ -233,6 +233,8 @@ def test_p32_isolated_copy_preserves_dirty_tree_filters_sensitive_and_inherits_r
     (src / ".env").write_text("API_KEY=real-secret\n", encoding="utf-8")
     (src / "private.key").write_text("PRIVATE KEY", encoding="utf-8")
     (src / "prod.sqlite3").write_bytes(b"SQLite format 3\x00")
+    for suffix in ("-wal", "-shm", "-journal"):
+        (src / f"prod.sqlite3{suffix}").write_bytes(b"private")
     (src / "__pycache__").mkdir()
     (src / "__pycache__" / "app.cpython-313.pyc").write_bytes(b"\x00\x01")
     (src / "blocked_dir").mkdir()
@@ -268,6 +270,9 @@ def test_p32_isolated_copy_preserves_dirty_tree_filters_sensitive_and_inherits_r
         assert "blocked_dir" in copy.excluded["blocked_rules"]
         assert ".env" in copy.excluded["secrets"]
         assert "prod.sqlite3" in copy.excluded["business_data"]
+        for suffix in ("-wal", "-shm", "-journal"):
+            assert not (copy_root / f"prod.sqlite3{suffix}").exists()
+            assert f"prod.sqlite3{suffix}" in copy.excluded["business_data"]
         assert "__pycache__" in copy.excluded["caches"]
         assert "ext_link.txt" in copy.excluded["symlinks"]
 

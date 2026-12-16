@@ -238,8 +238,8 @@ def _blocked_tool_message(
 # 3. 上下文注入
 # ============================================================
 
-CONTEXT_INPUT_BUDGET = 28_000
-RECENT_HISTORY_BUDGET = 12_000
+CONTEXT_INPUT_BUDGET = 18_000
+RECENT_HISTORY_BUDGET = 8_000
 SUMMARY_MAX_CHARS = 1_800
 
 

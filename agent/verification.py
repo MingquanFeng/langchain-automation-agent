@@ -35,7 +35,7 @@ from .isolated_copy import EXCLUDED_DIR_NAMES, ISOLATED_ENV_DIRNAME
 # - 保留已有安全限额（MAX_MODEL_CALLS=30、ToolCallLimit=50），为开发任务提供显式非零预算初值。
 DEFAULT_TASK_MODEL_CALLS = 30
 DEFAULT_TASK_TOOL_CALLS = 50
-DEFAULT_TASK_TOKENS = 400_000
+DEFAULT_TASK_TOKENS = 600_000
 DEFAULT_TASK_DURATION_SECONDS = 600
 
 
@@ -371,6 +371,39 @@ def command_key(argv: list[str], cwd: str) -> str:
     return json.dumps({"argv": list(argv), "cwd": cwd or "."}, ensure_ascii=False, sort_keys=True)
 
 
+def _norm_cwd_for_match(cwd: Any) -> str:
+    text = str(cwd or ".").strip().rstrip("/")
+    return "." if text in {"", "."} else text
+
+
+def _normalize_command_argv_for_match(argv: list[str]) -> list[str]:
+    """将 commands.py 注入的隔离参数与解释器路径归一化，仅用于匹配计划必验项。"""
+    tokens = [str(item) for item in argv if isinstance(item, str) and item]
+    if not tokens:
+        return []
+    head_name = Path(tokens[0]).name
+    if head_name in {"python", "python3"} or head_name.startswith(("python3.", "python2.")):
+        tokens[0] = "python"
+        if len(tokens) > 1 and tokens[1] == "-I":
+            del tokens[1]
+        if len(tokens) >= 3 and tokens[1:3] == ["-m", "pytest"]:
+            tokens = ["pytest", *tokens[3:]]
+    elif head_name == "pytest":
+        tokens[0] = "pytest"
+    return tokens
+
+
+def _command_argv_matches(planned_argv: list[str], actual_argv: list[str]) -> bool:
+    """判断实际执行的命令是否匹配计划中的 required_commands（支持 -I 与附加测试参数）。"""
+    planned = _normalize_command_argv_for_match(planned_argv)
+    actual = _normalize_command_argv_for_match(actual_argv)
+    if not planned or not actual:
+        return False
+    if planned == actual:
+        return True
+    return len(actual) > len(planned) and actual[: len(planned)] == planned
+
+
 def match_command_to_acceptance_ids(
     todos: list[dict[str, Any]],
     argv: list[str],
@@ -388,14 +421,14 @@ def match_command_to_acceptance_ids(
                 required_map[crit["id"].strip()] = bool(crit.get("required"))
 
     matches: list[tuple[str, str, bool]] = []
-    norm_cwd = (cwd or ".").strip() or "."
+    norm_cwd = _norm_cwd_for_match(cwd)
     for step in todos:
         step_id = str(step.get("id") or "").strip()
         cmds = step.get("required_commands") or []
         cmd_hit = any(
             isinstance(c, dict)
-            and list(c.get("argv") or []) == list(argv)
-            and ((str(c.get("cwd") or ".").strip() or ".") == norm_cwd)
+            and _command_argv_matches(list(c.get("argv") or []), list(argv))
+            and (_norm_cwd_for_match(c.get("cwd")) == norm_cwd)
             for c in cmds
         )
         if not cmd_hit:

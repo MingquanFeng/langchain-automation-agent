@@ -504,3 +504,44 @@ def test_p5_task_budget_calibrated_unknown_cost_and_exhaustion(tmp_path):
     with pytest.raises(RunBudgetExceededError, match="工具调用已用尽"):
         TimingMiddleware._enforce_hard_budget(ctx2, for_tool=True)
     assert "工具调用已用尽" in ctx2.budget_exhausted_reason
+
+
+def test_match_command_to_acceptance_ids_handles_isolated_python_and_extra_args():
+    """commands.py 注入 -I 或解析 .venv python 及附加 pytest 参数时仍应关联到具体必验项。"""
+    from agent.verification import match_command_to_acceptance_ids
+
+    todos = [
+        {
+            "id": "t4",
+            "content": "运行 pytest",
+            "required_commands": [{"argv": ["python", "-m", "pytest"], "cwd": "."}],
+            "acceptance_ids": ["a1", "a2"],
+            "acceptance_items": [
+                {"id": "a1", "precondition": "p", "action": "a", "expected": "e", "required": True},
+                {"id": "a2", "precondition": "p", "action": "a", "expected": "e", "required": False},
+            ],
+        }
+    ]
+    matches, matched = match_command_to_acceptance_ids(
+        todos,
+        ["/tmp/project/.venv/bin/python3", "-I", "-m", "pytest", "-q", "tests/test_runs.py"],
+        "./",
+    )
+    assert matched is True
+    assert matches == [("a1", "t4", True), ("a2", "t4", False)]
+
+    matches2, matched2 = match_command_to_acceptance_ids(
+        todos,
+        ["pytest", "-q"],
+        ".",
+    )
+    assert matched2 is True
+    assert matches2 == [("a1", "t4", True), ("a2", "t4", False)]
+
+    matches3, matched3 = match_command_to_acceptance_ids(
+        todos,
+        ["ruff", "check", "."],
+        ".",
+    )
+    assert matched3 is False
+    assert matches3 == []

@@ -1,0 +1,220 @@
+{
+  "model": "mimo/mimo-v2.6-flash",
+  "base_commit": "9387eb9",
+  "working_tree_build": true,
+  "samples": [
+    {
+      "name": "desktop",
+      "runs": [
+        {
+          "run_id": "run-2fb5a805",
+          "status": "succeeded",
+          "duration_ms": 82949,
+          "total_tokens": 78355,
+          "model_calls": 5,
+          "tool_calls": 6,
+          "tool_errors": 0
+        },
+        {
+          "run_id": "run-2fe96900",
+          "status": "succeeded",
+          "duration_ms": 31021,
+          "total_tokens": 43486,
+          "model_calls": 2,
+          "tool_calls": 1,
+          "tool_errors": 0
+        },
+        {
+          "run_id": "run-a2d2d84e",
+          "status": "paused",
+          "duration_ms": 148741,
+          "total_tokens": 309668,
+          "model_calls": 11,
+          "tool_calls": 11,
+          "tool_errors": 0
+        }
+      ],
+      "grade": {
+        "case": "dates",
+        "variant": "base",
+        "passed": true,
+        "checks": {
+          "new_files": true,
+          "code_changed": true,
+          "protected_files": true,
+          "base.original": true,
+          "base.default_page": true,
+          "base.invalid_page": true,
+          "base.range": true,
+          "base.leap_day": true,
+          "base.from": true,
+          "base.until": true,
+          "base.empty": true,
+          "base.invalid": true,
+          "alternate.original": true,
+          "alternate.default_page": true,
+          "alternate.invalid_page": true,
+          "alternate.range": true,
+          "alternate.leap_day": true,
+          "alternate.from": true,
+          "alternate.until": true,
+          "alternate.empty": true,
+          "alternate.invalid": true,
+          "unchanged_during_grade": true
+        },
+        "changes": [
+          "main.py",
+          "records.py",
+          "test_events_dates.py"
+        ],
+        "errors": {}
+      },
+      "delivered": false,
+      "tasks": [
+        {
+          "task_id": "task-094914a0",
+          "status": "paused",
+          "used_tokens": 431509,
+          "budget_exhausted": 1
+        }
+      ]
+    },
+    {
+      "name": "retest",
+      "runs": [
+        {
+          "run_id": "run-bc3f4221",
+          "status": "paused",
+          "duration_ms": 302810,
+          "total_tokens": 285665,
+          "model_calls": 13,
+          "tool_calls": 16,
+          "tool_errors": 0
+        },
+        {
+          "run_id": "run-230bbf74",
+          "status": "paused",
+          "duration_ms": 81860,
+          "total_tokens": 131618,
+          "model_calls": 4,
+          "tool_calls": 13,
+          "tool_errors": 0
+        }
+      ],
+      "grade": {
+        "case": "dates",
+        "variant": "base",
+        "passed": true,
+        "checks": {
+          "new_files": true,
+          "code_changed": true,
+          "protected_files": true,
+          "base.original": true,
+          "base.default_page": true,
+          "base.invalid_page": true,
+          "base.range": true,
+          "base.leap_day": true,
+          "base.from": true,
+          "base.until": true,
+          "base.empty": true,
+          "base.invalid": true,
+          "alternate.original": true,
+          "alternate.default_page": true,
+          "alternate.invalid_page": true,
+          "alternate.range": true,
+          "alternate.leap_day": true,
+          "alternate.from": true,
+          "alternate.until": true,
+          "alternate.empty": true,
+          "alternate.invalid": true,
+          "unchanged_during_grade": true
+        },
+        "changes": [
+          "main.py",
+          "records.py",
+          "test_events.py"
+        ],
+        "errors": {}
+      },
+      "delivered": false,
+      "tasks": [
+        {
+          "task_id": "task-b1b4fe29",
+          "status": "paused",
+          "used_tokens": 417283,
+          "budget_exhausted": 1
+        }
+      ],
+      "pytest_passed": 9
+    },
+    {
+      "name": "web",
+      "runs": [
+        {
+          "run_id": "run-ff321f20",
+          "status": "succeeded",
+          "duration_ms": 385756,
+          "total_tokens": 398565,
+          "model_calls": 15,
+          "tool_calls": 19,
+          "tool_errors": 0
+        }
+      ],
+      "grade": {
+        "case": "history",
+        "variant": "base",
+        "passed": true,
+        "checks": {
+          "new_files": true,
+          "code_changed": true,
+          "protected_files": true,
+          "base.original": true,
+          "base.default_page": true,
+          "base.invalid_page": true,
+          "base.failed_pages": true,
+          "base.browser": true,
+          "alternate.original": true,
+          "alternate.default_page": true,
+          "alternate.invalid_page": true,
+          "alternate.failed_pages": true,
+          "alternate.browser": true,
+          "unchanged_during_grade": true
+        },
+        "changes": [
+          "index.html",
+          "main.py",
+          "records.py",
+          "test_runs.py"
+        ],
+        "errors": {}
+      },
+      "delivered": false,
+      "tasks": [
+        {
+          "task_id": "task-e7b3578d",
+          "status": "paused",
+          "used_tokens": 398565,
+          "budget_exhausted": 0
+        }
+      ],
+      "guided": true,
+      "pytest_passed": 6,
+      "report": {
+        "a1": "not_run",
+        "a2": "not_run",
+        "a3": "not_run",
+        "a4": "not_run",
+        "a5": "not_run",
+        "a6": "not_run"
+      },
+      "sync_requested": false,
+      "acceptance_checks": [
+        {
+          "acceptance_id": "general",
+          "status": "passed",
+          "effective_passed": true
+        }
+      ]
+    }
+  ]
+}

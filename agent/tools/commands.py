@@ -58,6 +58,13 @@ _DECLARED_CHECK_BIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _NODE_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
 _PACKAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 _PACKAGE_VERSION = re.compile(r"[0-9][A-Za-z0-9.!+_-]{0,63}")
+_SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_PEP508_REQ_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}"
+    r"(?:\[[A-Za-z0-9._,-]+\])?"
+    r"(?:\s*(?:===|==|~=|!=|>=|<=|>|<)\s*[A-Za-z0-9.*+!_-]+(?:\s*,\s*(?:===|==|~=|!=|>=|<=|>|<)\s*[A-Za-z0-9.*+!_-]+)*)?$"
+)
+_ENV_SETUP_CATEGORIES = frozenset({"python_env_local", "python_env_setup", "python_dependency"})
 _COMMAND_ALLOW_NETWORK: ContextVar[bool] = ContextVar("_command_allow_network", default=False)
 
 
@@ -242,6 +249,57 @@ def _load_project_declared_checks(root: Path) -> list[list[str]]:
     return declared
 
 
+def _validate_install_args(
+    args: list[str],
+    resolved_cwd: Path,
+    root: Path,
+    *,
+    label: str,
+) -> list[str]:
+    """校验 pip / uv pip install 参数：只允许安全选项、工作区内需求文件与 PEP 508 包规格。"""
+    if not args:
+        raise CommandValidationError(f"{label} 需要至少一个安装包或 -r 需求文件参数。")
+    validated: list[str] = []
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg in {"--upgrade", "-U", "--no-deps", "--reinstall"}:
+            validated.append(arg)
+            idx += 1
+            continue
+        if arg in {"-r", "--requirement", "-e", "--editable"}:
+            if idx + 1 >= len(args):
+                raise CommandValidationError(f"{label} 的参数 {arg} 缺少目标路径。")
+            target_arg = args[idx + 1]
+            candidate = (resolved_cwd / target_arg).resolve()
+            if not candidate.is_relative_to(root):
+                raise CommandValidationError(f"{label} 路径必须位于当前工作目录内。")
+            if arg in {"-r", "--requirement"} and not candidate.is_file():
+                raise CommandValidationError(f"{label} 需求文件不存在：{target_arg}")
+            if arg in {"-e", "--editable"} and not candidate.is_dir():
+                raise CommandValidationError(f"{label} 可编辑安装目录不存在：{target_arg}")
+            validated.extend([arg, target_arg])
+            idx += 2
+            continue
+        if arg.startswith("-"):
+            raise CommandValidationError(f"{label} 不允许使用参数 {arg}。")
+        if "://" in arg or "@" in arg or "/" in arg or "\\" in arg or ".." in arg:
+            raise CommandValidationError(f"{label} 只允许常规 PyPI 包规格或工作区内 -r/-e，不允许 URL 或路径安装。")
+        if _PEP508_REQ_RE.fullmatch(arg) is None:
+            raise CommandValidationError(f"{label} 包含无效的依赖规格：{arg}")
+        validated.append(arg)
+        idx += 1
+    return validated
+
+
+def _host_python_for_venv() -> str | None:
+    """选择用于创建 .venv 的可信宿主 Python 解释器。"""
+    for candidate in (sys.executable, shutil.which("python3", path=_safe_environment()["PATH"]), shutil.which("python", path=_safe_environment()["PATH"])):
+        if candidate and Path(candidate).is_file():
+            return str(candidate)
+    return None
+
+
 def _validate_argv(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[list[str], Path, str]:
     """校验结构化命令并返回规范化 argv、cwd 与命令类别。"""
     if not isinstance(argv, list) or not argv or any(not isinstance(item, str) or not item for item in argv):
@@ -281,9 +339,25 @@ def _validate_argv(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[lis
             if venv_py is not None:
                 command = str(venv_py)
                 argv = [command, "-m", "pytest", *argv[1:]]
-        elif command in venv_commands and venv_commands[command] is not None:
-            command = str(venv_commands[command])
-            argv = [command, *argv[1:]]
+        else:
+            raw_suffix = argv[2:] if len(argv) > 1 and argv[1] == "-I" else argv[1:]
+            # python -m venv .venv 必须在创建前校验，不替换成尚未存在的 .venv 解释器
+            if len(raw_suffix) >= 2 and raw_suffix[:2] == ["-m", "venv"]:
+                venv_args = raw_suffix[2:]
+                clear_flag = ["--clear"] if venv_args and venv_args[0] == "--clear" else []
+                pos_args = venv_args[1:] if clear_flag else venv_args
+                if pos_args != [".venv"]:
+                    raise CommandValidationError("python -m venv 只允许在当前项目创建 `.venv`（可带 `--clear`）。")
+                target_venv = resolved_cwd / ".venv"
+                if target_venv.is_symlink() or (target_venv / "bin").is_symlink() or (target_venv / "Scripts").is_symlink():
+                    raise CommandValidationError("项目虚拟环境目录不能是符号链接。")
+                host_py = _host_python_for_venv()
+                if host_py is None:
+                    raise CommandValidationError("当前环境未找到可用的 Python 解释器以创建 .venv。")
+                return [host_py, "-I", "-m", "venv", *clear_flag, ".venv"], resolved_cwd, "python_env_local"
+            if command in venv_commands and venv_commands[command] is not None:
+                command = str(venv_commands[command])
+                argv = [command, *argv[1:]]
         # 审计库保存的是补入 -I 的真实 argv；修复入口只能原样复跑它。
         # 仍只允许恰好位于解释器后、pytest 模块前的这一项隔离参数。
         isolated = command != "pytest" and len(argv) > 1 and argv[1] == "-I"
@@ -291,8 +365,30 @@ def _validate_argv(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[lis
         is_pytest = command == "pytest" or (len(suffix) >= 2 and suffix[:2] == ["-m", "pytest"])
         is_ruff_mod = len(suffix) >= 2 and suffix[:2] == ["-m", "ruff"]
         is_mypy_mod = len(suffix) >= 2 and suffix[:2] == ["-m", "mypy"]
-        if not (is_pytest or is_ruff_mod or is_mypy_mod):
-            raise CommandValidationError("Python 仅允许 pytest、ruff 或 mypy 只读检查。")
+        is_pip_install = (
+            (len(suffix) >= 3 and suffix[:3] == ["-m", "pip", "install"])
+            or (len(suffix) >= 5 and suffix[:5] == ["-m", "pip", "--isolated", "install", "--require-virtualenv"])
+        )
+        if not (is_pytest or is_ruff_mod or is_mypy_mod or is_pip_install):
+            raise CommandValidationError("Python 仅允许 pytest、ruff、mypy、venv 或 .venv pip install。")
+        if is_pip_install:
+            venv_py = _project_venv_python(python_project, "python" if os.name == "nt" else "python3")
+            if venv_py is None:
+                raise CommandValidationError("当前项目没有可用的 .venv；请先运行 `python3 -m venv .venv` 或 `uv venv .venv`。")
+            if suffix[:5] == ["-m", "pip", "--isolated", "install", "--require-virtualenv"]:
+                raw_install_args = [
+                    item for item in suffix[5:]
+                    if item not in {"--no-input", "--disable-pip-version-check"}
+                ]
+            else:
+                raw_install_args = suffix[3:]
+            install_args = _validate_install_args(raw_install_args, resolved_cwd, root, label="pip install")
+            normalized = [
+                str(venv_py), "-I", "-m", "pip", "--isolated", "install",
+                "--require-virtualenv", "--no-input", "--disable-pip-version-check",
+                *install_args,
+            ]
+            return normalized, resolved_cwd, "python_dependency"
         if python_project is None:
             raise CommandValidationError("当前工作目录未识别为 Python 项目，不能运行 Python 检查。")
         if is_ruff_mod:
@@ -313,6 +409,72 @@ def _validate_argv(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[lis
         # 与 PYTHONPATH，仍保留已安装的 pytest 和项目测试路径。
         normalized = argv if command == "pytest" or isolated else [command, "-I", *argv[1:]]
         return normalized, resolved_cwd, "python_test"
+
+    if command == "uv" and len(argv) >= 2:
+        subcommand = argv[1]
+        if subcommand == "venv":
+            uv_args = argv[2:]
+            norm_args: list[str] = ["uv", "venv"]
+            target_seen = False
+            idx = 0
+            while idx < len(uv_args):
+                arg = uv_args[idx]
+                if arg in {"--clear", "--seed", "--no-seed"}:
+                    norm_args.append(arg)
+                    idx += 1
+                elif arg == "--python":
+                    if idx + 1 >= len(uv_args) or _SAFE_IDENT_RE.fullmatch(uv_args[idx + 1]) is None:
+                        raise CommandValidationError("uv venv --python 只允许指定版本或解释器名称。")
+                    norm_args.extend([arg, uv_args[idx + 1]])
+                    idx += 2
+                elif arg.startswith("--python="):
+                    val = arg.split("=", 1)[1]
+                    if _SAFE_IDENT_RE.fullmatch(val) is None:
+                        raise CommandValidationError("uv venv --python 只允许指定版本或解释器名称。")
+                    norm_args.append(arg)
+                    idx += 1
+                elif arg == ".venv" and not target_seen:
+                    target_seen = True
+                    norm_args.append(".venv")
+                    idx += 1
+                else:
+                    raise CommandValidationError("uv venv 只允许在当前项目创建 `.venv`（支持 --python/--clear/--seed）。")
+            if not target_seen:
+                norm_args.append(".venv")
+            target_venv = resolved_cwd / ".venv"
+            if target_venv.is_symlink() or (target_venv / "bin").is_symlink() or (target_venv / "Scripts").is_symlink():
+                raise CommandValidationError("项目虚拟环境目录不能是符号链接。")
+            return norm_args, resolved_cwd, "python_env_setup"
+
+        if subcommand == "sync":
+            if _nearest_project_root(resolved_cwd, root, ("pyproject.toml",)) is None:
+                raise CommandValidationError("当前目录未找到 pyproject.toml，不能运行 uv sync。")
+            sync_args = argv[2:]
+            idx = 0
+            while idx < len(sync_args):
+                arg = sync_args[idx]
+                if arg in {"--frozen", "--locked", "--no-dev", "--dev", "--all-extras", "--no-install-project", "--no-editable", "--reinstall", "--upgrade"}:
+                    idx += 1
+                elif arg in {"--extra", "--group", "--python"}:
+                    if idx + 1 >= len(sync_args) or _SAFE_IDENT_RE.fullmatch(sync_args[idx + 1]) is None:
+                        raise CommandValidationError(f"uv sync 参数 {arg} 缺少合法标识符。")
+                    idx += 2
+                else:
+                    raise CommandValidationError(f"uv sync 不允许使用参数 {arg}。")
+            return argv, resolved_cwd, "python_dependency"
+
+        if subcommand == "pip" and len(argv) >= 3 and argv[2] == "install":
+            venv_py = _project_venv_python(python_project, "python" if os.name == "nt" else "python3")
+            if venv_py is None:
+                raise CommandValidationError("当前项目没有可用的 .venv；请先运行 `uv venv .venv` 或 `python3 -m venv .venv`。")
+            raw_uv_pip_args = argv[3:]
+            # 若调用方再次校验已归一化的 ["--python", str(venv_py), ...]，剥离后重新校验
+            if len(raw_uv_pip_args) >= 2 and raw_uv_pip_args[0] == "--python" and raw_uv_pip_args[1] == str(venv_py):
+                raw_uv_pip_args = raw_uv_pip_args[2:]
+            install_args = _validate_install_args(raw_uv_pip_args, resolved_cwd, root, label="uv pip install")
+            return ["uv", "pip", "install", "--python", str(venv_py), *install_args], resolved_cwd, "python_dependency"
+
+        raise CommandValidationError("uv 仅允许 venv、sync 或 pip install。")
 
     if command == "ruff":
         if python_project is None:
@@ -389,6 +551,8 @@ def prepare_command_preview(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
         "node_lint": (normalized[0],),
         "python_lint": () if normalized[0] != "ruff" else ("ruff",),
         "python_typecheck": () if normalized[0] != "mypy" else ("mypy",),
+        "python_env_setup": ("uv",),
+        "python_dependency": ("uv",) if normalized[0] == "uv" else (),
         "rust_check": ("cargo",),
         "rust_format_check": ("cargo",),
         "project_check": (normalized[0],),
@@ -402,6 +566,7 @@ def prepare_command_preview(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
         "cwd": str(resolved_cwd.relative_to(_workspace_root())) or ".",
         "timeout_seconds": timeout_seconds,
         "category": category,
+        "allow_network": category in {"python_env_setup", "python_dependency"},
         "sandbox": (
             "macos_sandbox_exec" if sys.platform == "darwin"
             else ("linux_bwrap" if is_os_sandbox_supported() else "none")
@@ -498,12 +663,16 @@ def _safe_environment(
 
     node_paths = [path for path in _NODE_BIN_DIRS if Path(path, "npm").is_file()]
     home = os.environ.get("HOME", "")
+    local_bin = Path(home) / ".local" / "bin" if home else None
+    local_paths = [str(local_bin)] if local_bin is not None and local_bin.is_dir() else []
     cargo_bin = Path(home) / ".cargo" / "bin" if home else None
     cargo_paths = [str(cargo_bin)] if cargo_bin is not None and (cargo_bin / "cargo").is_file() else []
-    path_parts = [*extra_bins, *node_paths, *cargo_paths, os.environ.get("PATH", os.defpath)]
+    path_parts = [*extra_bins, *node_paths, *local_paths, *cargo_paths, os.environ.get("PATH", os.defpath)]
     environment = {"PATH": os.pathsep.join(path_parts), "HOME": home}
     if temp_dir is not None:
         environment["TMPDIR"] = str(temp_dir)
+        environment["UV_CACHE_DIR"] = str(temp_dir / "uv-cache")
+        environment["PIP_CACHE_DIR"] = str(temp_dir / "pip-cache")
     for name in ("LANG", "LC_ALL", "LC_CTYPE", "TERM"):
         value = os.environ.get(name)
         if value:
@@ -813,12 +982,12 @@ def run_command(
     cwd: str = ".",
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> str:
-    """在当前项目内运行已批准的开发检查命令，不能执行任意 Shell 或安装依赖。
+    """在当前项目内运行已批准的开发检查、虚拟环境创建或依赖安装命令，不能执行任意 Shell。
 
-    npm 脚本、pytest 测试和 Cargo 构建会执行工作区代码；每次运行仍须单独审批。
+    npm 脚本、pytest 测试、Cargo 构建、uv/venv 创建与依赖安装都会在审批后运行；每次运行仍须单独审批。
 
     Args:
-        argv: 参数数组，例如 ["python", "-m", "pytest", "tests", "-q"]；不要传 shell 字符串。
+        argv: 参数数组，例如 ["python", "-m", "pytest", "tests", "-q"]、["uv", "venv", ".venv"] 或 ["uv", "sync"]；不要传 shell 字符串。
         cwd: 当前工作目录内的相对目录，默认项目根目录。
         timeout_seconds: 超时秒数，范围 1-300，默认 60。
     """
@@ -831,17 +1000,20 @@ def run_command(
         return f"命令未执行：{error}"
 
     normalized_argv, resolved_cwd, _ = _validate_argv(argv, cwd, timeout_seconds)
+    category = str(preview.get("category") or "")
+    is_env_setup = category in _ENV_SETUP_CATEGORIES
     err_message, status, exit_code, output = _run_audited_command(
         context=context,
         call_id=call_id,
-        category=preview["category"],
+        category=category,
         preview=preview,
         argv=normalized_argv,
         cwd=resolved_cwd,
         timeout_seconds=timeout_seconds,
         cancel_note="用户取消命令",
         error_prefix="无法启动命令",
-        track_repair=True,
+        track_repair=not is_env_setup,
+        allow_network=bool(preview.get("allow_network", False)),
     )
     if err_message is not None:
         return err_message

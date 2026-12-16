@@ -428,7 +428,8 @@ async def _launch_ws_run(
                 source_workspace=reauth_ws,
                 copy_root=reauthorize_copy_root,
                 inherited_rules=load_workspace_rules(Path(reauth_ws)) if reauth_ws else load_workspace_rules(Path(".")),
-                copied_files=dict(baseline.get("file_hashes") or {}),
+                # baseline_summary() 持久化字段为 file_digests；兼容测试夹具中的 file_hashes。
+                copied_files=dict(baseline.get("file_digests") or baseline.get("file_hashes") or {}),
                 git_baseline=dict(baseline.get("git_baseline") or {}),
             )
             copy_obj.runtime_env = prepare_isolated_runtime_env(copy_obj)
@@ -509,6 +510,7 @@ async def _launch_ws_run(
         task_name=handle.task_name,
         thread_id=handle.thread_id,
         instruction=handle.instruction,
+        permission_preview=ctx.plan_permission_preview() if ctx.plan_state.todos else None,
     ))
 
 

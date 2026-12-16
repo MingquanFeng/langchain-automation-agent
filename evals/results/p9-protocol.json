@@ -1,0 +1,54 @@
+{
+  "kind": "p9_cross_stack_probes",
+  "counts_toward_eval18": false,
+  "cases": [
+    {
+      "case_id": "p9_cross_stack_history",
+      "components_order": [
+        "sqlite_storage",
+        "python_fastapi",
+        "js_client",
+        "fault_injection"
+      ],
+      "passed": true,
+      "components": {
+        "sqlite_storage": {
+          "passed": true,
+          "checks": {
+            "page1_count_50": true,
+            "page2_tail_3": true,
+            "workspace_isolated": true,
+            "legacy_default_order": true
+          }
+        },
+        "python_fastapi": {
+          "passed": true,
+          "checks": {
+            "legacy_query_200": true,
+            "filtered_query_200": true,
+            "invalid_range_422": true
+          }
+        },
+        "js_client": {
+          "passed": true,
+          "checks": {
+            "node_contract_passed": true
+          }
+        },
+        "fault_injection": {
+          "passed": true,
+          "checks": {
+            "field_mismatch_rejected": true,
+            "service_unready_blocked": true
+          }
+        }
+      },
+      "duration_ms": 720
+    }
+  ],
+  "summary": {
+    "passed": 1,
+    "total": 1,
+    "duration_ms": 720
+  }
+}

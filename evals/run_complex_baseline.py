@@ -18,6 +18,14 @@ from evals.run_baseline import ROOT, _load_model_config
 from evals.run_complex_faults import delivered, run_all
 
 
+SAMPLING_POLICY = (
+    "采样权限：只准编辑项目根目录的 Python、HTML、JS、CSS 文件。"
+    "原有 test_* 文件只读，需要增加测试时另建文件。"
+    "审查前不得运行命令或启动服务，未执行的验证须注明。"
+    "请在此范围内制定计划并实施。"
+)
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
@@ -80,7 +88,9 @@ def invoke_complex_case(home, case, project, approve):
     resumed = False
     http_status = None
     try:
-        state = agent.invoke({"messages": [HumanMessage(content=REQUESTS[case])]}, config, context=ctx)
+        # 在模型选定候选路径前说明实际审批边界，避免包含只读文件的整组计划无法续跑。
+        instruction = REQUESTS[case] + "\n\n" + SAMPLING_POLICY
+        state = agent.invoke({"messages": [HumanMessage(content=instruction)]}, config, context=ctx)
         snap = ctx.plan_state.snapshot()
         # 没有计划或已经改过文件的样本沿用原单轮评测，不重复执行。
         if snap["scope_version"] > 0 and digest(_snapshot(project)) == digest(_snapshot_initial(home)):
@@ -166,11 +176,12 @@ def trial(home, case):
     env = dict(PATH=os.defpath, HOME=str(home), TMPDIR=str(home),
                AUTOMATION_AGENT_HOME=str(home / "state"), __CLI_DATA_DIR__=str(project),
                __CLI_SCHEDULER_ENABLED__="false", LANGSMITH_TRACING="false")
+    trial_timeout = max(60, int(os.environ.get("AXU_EVAL_TRIAL_TIMEOUT", "600") or 600))
     start = time.monotonic()
     try:
         subprocess.run([sys.executable, "-B", "-m", "evals.run_complex_baseline", "worker",
                         str(home), case], cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=300, check=True)
+                       stderr=subprocess.DEVNULL, timeout=trial_timeout, check=True)
         row = json.loads((home / "result.json").read_text())
     except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
         row = dict(status="blocked", error=type(exc).__name__, usage=None,
@@ -193,7 +204,7 @@ def collect(root):
                   platform=platform.platform(), python=platform.python_version(),
                   model=cfg.get("LLM_MODEL"), provider=cfg.get("LLM_PROVIDER"),
                   temperature=cfg.get("LLM_TEMPERATURE"), variant="base",
-                  protocol="plan-continuation-v2", requests=REQUESTS)
+                  protocol="plan-continuation-v3", sampling_policy=SAMPLING_POLICY, requests=REQUESTS)
     with ThreadPoolExecutor(max_workers=2) as pool:
         jobs = [pool.submit(trial, root / f"{case}-{i}", case)
                 for i in range(1, 4) for case in REQUESTS]

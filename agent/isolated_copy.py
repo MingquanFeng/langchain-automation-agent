@@ -90,6 +90,12 @@ SECRET_FILE_SUFFIXES: frozenset[str] = frozenset({
 BUSINESS_DATA_SUFFIXES: frozenset[str] = frozenset({
     ".sqlite",
     ".sqlite3",
+    # SQLite 仍在运行时，旁文件也可能包含尚未写回主库的数据。
+    ".sqlite3-wal",
+    ".sqlite3-shm",
+    ".sqlite3-journal",
+    ".sqlite-journal",
+    ".db-journal",
     ".sqlite-wal",
     ".sqlite-shm",
     ".db",

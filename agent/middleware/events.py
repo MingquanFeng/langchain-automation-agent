@@ -792,6 +792,8 @@ class EventBridgeMiddleware(AgentMiddleware):
         """P5.1/P5.2/P5.3：单独记录每项验收检查证据，并同步问题发现与修复轮次。"""
         if ctx is None or not hasattr(ctx, "plan_state"):
             return
+        if str(command_result.get("category") or "") in {"python_env_local", "python_env_setup", "python_dependency"}:
+            return
         argv = command_result.get("argv") or args.get("argv") or []
         if not isinstance(argv, list) or not argv:
             return

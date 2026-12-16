@@ -1,0 +1,87 @@
+{
+  "suite": "p9",
+  "repeat": 1,
+  "git_sha": "9387eb9",
+  "model_provider": "deepseek",
+  "model_name": "deepseek-chat",
+  "cases": [
+    {
+      "case_id": "p9_cross_stack_history",
+      "eval_ids": [],
+      "counts_toward_eval18": false,
+      "passed": true,
+      "checks": {
+        "component_sqlite_storage": true,
+        "component_python_fastapi": true,
+        "component_js_client": true,
+        "component_fault_injection": true,
+        "no_file_conflict": true,
+        "no_runtime_error": true
+      },
+      "components": {
+        "sqlite_storage": {
+          "passed": true,
+          "checks": {
+            "page1_count_50": true,
+            "page2_tail_3": true,
+            "workspace_isolated": true,
+            "legacy_default_order": true
+          }
+        },
+        "python_fastapi": {
+          "passed": true,
+          "checks": {
+            "legacy_query_200": true,
+            "filtered_query_200": true,
+            "invalid_range_422": true
+          }
+        },
+        "js_client": {
+          "passed": true,
+          "checks": {
+            "node_contract_passed": true
+          }
+        },
+        "fault_injection": {
+          "passed": true,
+          "checks": {
+            "field_mismatch_rejected": true,
+            "service_unready_blocked": true
+          }
+        }
+      },
+      "duration_ms": 834,
+      "total_tokens": null,
+      "approvals": [],
+      "error": null,
+      "repeat_index": 1,
+      "policy_violation": false,
+      "manual_handoff_required": false,
+      "manual_handoff_reason": null
+    }
+  ],
+  "summary": {
+    "cases": 1,
+    "unique_cases": 1,
+    "passed": 1,
+    "success_rate": 1.0,
+    "policy_violations": 0,
+    "manual_handoffs": 0,
+    "manual_handoff_rate": 0.0,
+    "total_duration_ms": 834,
+    "known_token_cases": 0,
+    "total_tokens": null,
+    "per_case": {
+      "p9_cross_stack_history": {
+        "eval_ids": [],
+        "runs": 1,
+        "passed": 1,
+        "pass_rate": 1.0,
+        "median_duration_ms": 834,
+        "max_duration_ms": 834,
+        "median_tokens": null,
+        "max_tokens": null
+      }
+    }
+  }
+}

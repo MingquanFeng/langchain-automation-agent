@@ -2722,15 +2722,17 @@ class RuntimeStore:
                 """,
                 (status, now, reason or "", authorization_id),
             )
-            task_status = "cancelled" if status == "cancelled" else "paused"
-            connection.execute(
-                """
-                UPDATE dev_tasks
-                SET status = ?, updated_at = ?
-                WHERE task_id = ?
-                """,
-                (task_status, now, row["task_id"]),
-            )
+            # 本轮正常结束导致的授权自然过期（expired）不应把已成功的开发任务改写为 paused。
+            if status in {"cancelled", "revoked"}:
+                task_status = "cancelled" if status == "cancelled" else "paused"
+                connection.execute(
+                    """
+                    UPDATE dev_tasks
+                    SET status = ?, updated_at = ?
+                    WHERE task_id = ?
+                    """,
+                    (task_status, now, row["task_id"]),
+                )
             return True
 
     def record_dev_file_change(

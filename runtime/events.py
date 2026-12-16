@@ -95,6 +95,7 @@ class RunStart(BaseEvent):
 
     # 原始指令。
     instruction: str
+    permission_preview: dict[str, Any] | None = None
 
 
 class ModelText(BaseEvent):

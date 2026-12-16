@@ -358,6 +358,10 @@ class TaskPlanAuthorization:
             cwd = args.get("cwd", ".")
             if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv) or not isinstance(cwd, str):
                 return False, "命令参数格式无效，无法匹配计划授权。"
+            from .tools.commands import _ENV_SETUP_CATEGORIES, prepare_command_preview
+            cmd_preview, cmd_err = prepare_command_preview(args)
+            if not cmd_err and cmd_preview.get("category") in _ENV_SETUP_CATEGORIES:
+                return False, "Python 虚拟环境创建与依赖安装命令须单独逐次审批，不得被开发计划授权自动放行。"
             norm_cwd = _normalize_rel_path(ws_path, cwd)
             if norm_cwd is None:
                 return False, f"命令执行目录 {cwd} 越出工作区，不能使用计划授权。"

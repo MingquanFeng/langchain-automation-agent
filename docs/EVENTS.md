@@ -12,7 +12,7 @@ UI 不直接依赖 LangChain 或 LangGraph 的原始输出格式，而是消费�
 
 | 当前事件名称 | 说明 |
 |---|---|
-| run.start | 任务开始 |
+| run.start | 任务开始。恢复计划时可带本轮 `permission_preview`，无计划时为空。前端在本轮结束、取消、暂停或失败后清除旧预览，后续运行以新的权限快照为准。 |
 | run.end | Agent 循环结束；不单独代表用户目标达成 |
 | run.error | 任务异常 |
 | run.cancelled | 任务取消 |

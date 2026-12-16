@@ -265,7 +265,7 @@
         <button class="dialog-close" id="closeModelDialog" type="button" aria-label="关闭">×</button>
       </div>
       <label for="modelProvider">供应商</label>
-      <select id="modelProvider"><option value="openai">OpenAI 兼容接口</option><option value="deepseek">DeepSeek</option><option value="stepfun">阶跃星辰（StepFun）</option></select>
+      <select id="modelProvider"><option value="openai">OpenAI 兼容接口</option><option value="deepseek">DeepSeek</option><option value="stepfun">阶跃星辰（StepFun）</option><option value="mimo">小米 MiMo</option></select>
       <label for="modelName">模型名</label>
       <input id="modelName" type="text" autocomplete="off" spellcheck="false" maxlength="128" required>
       <label for="modelBaseUrl">Base URL（供应商默认地址可留空）</label>
@@ -462,6 +462,11 @@
         model: "step-5",
         modelPlaceholder: "step-5",
         baseUrlPlaceholder: "留空使用官方默认（https://api.stepfun.com/v1）",
+      },
+      mimo: {
+        model: "mimo-v2.6-flash",
+        modelPlaceholder: "例如 mimo-v2.6-flash / mimo-v2.6-pro",
+        baseUrlPlaceholder: "留空使用官方默认（https://api.xiaomimimo.com/v1）",
       },
     };
 

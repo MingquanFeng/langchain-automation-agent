@@ -226,11 +226,13 @@ class ModelConfig:
         # 在方法内部导入，只有调用 build() 时才加载。
         from langchain.chat_models import init_chat_model
 
-        # 阶跃星辰（StepFun）走 OpenAI 兼容接口，未显式指定地址时使用官方默认端点。
-        effective_provider = "openai" if self.provider == "stepfun" else self.provider
-        effective_base_url = self.base_url or (
-            "https://api.stepfun.com/v1" if self.provider == "stepfun" else ""
-        )
+        # 阶跃星辰（StepFun）与小米 MiMo 均走 OpenAI 兼容接口，未显式指定地址时使用官方默认端点。
+        openai_compat_endpoints = {
+            "stepfun": "https://api.stepfun.com/v1",
+            "mimo": "https://api.xiaomimimo.com/v1",
+        }
+        effective_provider = "openai" if self.provider in openai_compat_endpoints else self.provider
+        effective_base_url = self.base_url or openai_compat_endpoints.get(self.provider, "")
 
         # 创建模型初始化参数字典。
         # self 表示当前 ModelConfig 实例。
@@ -283,7 +285,7 @@ class ModelConfig:
 
     def probe(self) -> dict[str, str]:
         """测试当前配置的连接和工具调用；只返回分类结果，不返回供应商异常或密钥。"""
-        if self.provider in {"openai", "deepseek", "stepfun"} and not self.api_key:
+        if self.provider in {"openai", "deepseek", "stepfun", "mimo"} and not self.api_key:
             return {"connection": "failed", "tools": "unknown", "message": "请先保存 API Key 并重启应用。"}
 
         try:

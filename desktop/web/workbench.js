@@ -502,13 +502,44 @@ function sendPlanAdjust(action, extra = {}) {
   }));
 }
 
+let currentPlanPermissionPreview = null;
+let pendingAutoApproveScopeVersion = null;
+
 function sendPlanApprove(scopeVersion) {
-  if (!activeRunId || !socket || socket.readyState !== WebSocket.OPEN) return;
-  socket.send(JSON.stringify({
-    type: "plan.approve",
-    run_id: activeRunId,
-    scope_version: scopeVersion,
-  }));
+  if (activeRunId && socket && socket.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify({
+      type: "plan.approve",
+      run_id: activeRunId,
+      scope_version: scopeVersion,
+    }));
+    return;
+  }
+  if (!currentPlanPermissionPreview || currentPlanPermissionPreview.approved || currentPlanPermissionPreview.delivery_blocked) {
+    return;
+  }
+  const instruction = `已批准当前开发计划范围 v${scopeVersion}，请立即在隔离副本中按计划实施并运行全部必验检查。`;
+  pendingAutoApproveScopeVersion = scopeVersion;
+  addMessage("user", "你", instruction);
+  beginRecentTask(instruction);
+  setBusy(true);
+  currentAssistantBubble = null;
+  connect()
+    .then((ws) => {
+      ws.send(JSON.stringify({
+        type: "run.start",
+        instruction,
+        task_name: `批准范围 v${scopeVersion} 并实施`,
+        thread_id: threadId || undefined,
+        workspace: currentWorkingDirectory || undefined,
+        execution_mode: executionModeSelect?.value || "standard",
+      }));
+    })
+    .catch((error) => {
+      pendingAutoApproveScopeVersion = null;
+      setBusy(false);
+      finishCurrentTask("error", "无法连接到 Agent，批准范围未提交。请检查服务后重试。");
+      addNotice(error.message, true);
+    });
 }
 
 function sendPlanRevoke(reason = "用户在工作台撤销开发计划授权") {
@@ -522,10 +553,13 @@ function sendPlanRevoke(reason = "用户在工作台撤销开发计划授权") {
 
 function renderPlanPermissionPreview(preview) {
   if (!preview || typeof preview !== "object" || !Number.isInteger(preview.scope_version)) {
+    currentPlanPermissionPreview = null;
+    planPermissionPreview.querySelectorAll(".plan-approve-btn, .plan-revoke-btn").forEach((button) => button.remove());
     planPermissionPreview.hidden = true;
     planPermissionContent.textContent = "";
     return;
   }
+  currentPlanPermissionPreview = preview;
   const commands = (items) => Array.isArray(items) && items.length
     ? items.map((item) => `${(item.argv || []).join(" ")}（${item.cwd || "."}）`).join("；") : "未列明";
   const values = (items) => Array.isArray(items) && items.length ? items.join("、") : "未列明";
@@ -606,7 +640,7 @@ function renderPlanPermissionPreview(preview) {
       sendPlanRevoke("用户在工作台撤销开发计划授权");
     });
     planPermissionPreview.append(revokeBtn);
-  } else if (activeRunId && !preview.approved && !preview.delivery_blocked && preview.scope_version > 0) {
+  } else if (!preview.approved && !preview.revoked && !preview.delivery_blocked && preview.scope_version > 0) {
     const approveBtn = document.createElement("button");
     approveBtn.type = "button";
     approveBtn.className = "execution-todo-btn plan-approve-btn";
@@ -2378,6 +2412,13 @@ function showEvent(event) {
   }
   if (event.type === "run.start") {
     activeRunId = event.run_id;
+    // 授权只在本轮有效。恢复旧计划时，审批按钮必须由新运行的权限快照生成。
+    renderPlanPermissionPreview(event.permission_preview);
+    if (pendingAutoApproveScopeVersion !== null && event.permission_preview?.scope_version === pendingAutoApproveScopeVersion) {
+      const scopeToApprove = pendingAutoApproveScopeVersion;
+      pendingAutoApproveScopeVersion = null;
+      sendPlanApprove(scopeToApprove);
+    }
     threadId = event.thread_id || threadId;
     if (engineeringState.runId !== event.run_id) {
       engineeringState.runId = event.run_id;
@@ -2542,7 +2583,15 @@ function showEvent(event) {
     closePendingApprovals();
     activeRunId = null;
     if (typeof planPermissionPreview !== "undefined") {
-      planPermissionPreview.querySelectorAll(".plan-approve-btn, .plan-revoke-btn").forEach((button) => button.remove());
+      // 规划轮次正常结束时，保留尚未授权的权限预览，允许用户直接点击「批准范围 vN」发起实施。
+      const keepPending = currentPlanPermissionPreview
+        && !currentPlanPermissionPreview.approved
+        && !currentPlanPermissionPreview.revoked
+        && !currentPlanPermissionPreview.delivery_blocked
+        && currentPlanPermissionPreview.scope_version > 0
+        ? currentPlanPermissionPreview
+        : null;
+      renderPlanPermissionPreview(keepPending);
     }
     if (typeof currentPlanTodos !== "undefined" && currentPlanTodos.length) renderExecutionTodos(currentPlanTodos, currentPlanVersion);
     void loadChecksForChat(event.run_id);
@@ -2558,8 +2607,9 @@ function showEvent(event) {
     addNotice(event.reason || "已在安全边界暂停；已完成的操作已保留。", "warning");
     closePendingApprovals();
     activeRunId = null;
+    pendingAutoApproveScopeVersion = null;
     if (typeof planPermissionPreview !== "undefined") {
-      planPermissionPreview.querySelectorAll(".plan-approve-btn, .plan-revoke-btn").forEach((button) => button.remove());
+      renderPlanPermissionPreview(null);
     }
     if (Array.isArray(event.todos) && event.todos.length && typeof renderExecutionTodos === "function") {
       renderExecutionTodos(event.todos, event.plan_version || 0);
@@ -2575,8 +2625,9 @@ function showEvent(event) {
     addNotice(event.reason || "本轮已取消；已执行操作不会回滚。");
     closePendingApprovals();
     activeRunId = null;
+    pendingAutoApproveScopeVersion = null;
     if (typeof planPermissionPreview !== "undefined") {
-      planPermissionPreview.querySelectorAll(".plan-approve-btn, .plan-revoke-btn").forEach((button) => button.remove());
+      renderPlanPermissionPreview(null);
     }
     if (typeof currentPlanTodos !== "undefined" && currentPlanTodos.length) renderExecutionTodos(currentPlanTodos, currentPlanVersion);
     setBusy(false);
@@ -2596,7 +2647,7 @@ function showEvent(event) {
       closePendingApprovals();
       activeRunId = null;
       if (typeof planPermissionPreview !== "undefined") {
-        planPermissionPreview.querySelectorAll(".plan-approve-btn, .plan-revoke-btn").forEach((button) => button.remove());
+        renderPlanPermissionPreview(null);
       }
       if (typeof currentPlanTodos !== "undefined" && currentPlanTodos.length) renderExecutionTodos(currentPlanTodos, currentPlanVersion);
       setBusy(false);

@@ -537,3 +537,123 @@ def test_p7_1_takeover_includes_recovery_context_and_reauthorize_resume(isolated
         assert latest_auth is not None
         assert latest_auth["authorization_id"] != "auth-old"
         assert latest_auth["status"] == "expired"
+
+
+def test_revoke_plan_authorization_expired_preserves_dev_task_status(isolated_store, tmp_path):
+    """本轮正常结束导致的授权自然过期（expired）不应把已成功的开发任务改写为 paused。"""
+    ws = str((tmp_path / "ws-exp").resolve())
+    isolated_store.start_run(
+        run_id="run-exp", thread_id="thread-exp", task_name="过期保留测试",
+        trigger="api", instruction="测试", started_at=1.0, workspace=ws,
+    )
+    task_id = isolated_store.record_plan_version(
+        run_id="run-exp",
+        thread_id="thread-exp",
+        workspace=ws,
+        title="过期保留测试",
+        plan_version=1,
+        scope_version=1,
+        actor="model",
+        action="write_todos",
+        todos=[],
+        authorized_scope_version=1,
+        authorized_scope={"write_paths": ["a.py"], "required_commands": [], "acceptance_targets": []},
+    )
+    isolated_store.record_plan_authorization(
+        authorization_id="auth-exp",
+        task_id=task_id,
+        run_id="run-exp",
+        thread_id="thread-exp",
+        workspace=ws,
+        scope_version=1,
+        plan_version=1,
+        write_paths=["a.py"],
+        commands=[],
+        acceptance_targets=[],
+        budget={},
+        copy_root=str((tmp_path / "copy-exp").resolve()),
+        source_baseline={"file_hashes": {}},
+    )
+    isolated_store.finish_run("run-exp", status="succeeded")
+    assert isolated_store.revoke_plan_authorization("auth-exp", status="expired", reason="本轮正常结束") is True
+    task = isolated_store.get_dev_task(task_id, workspace=ws)
+    assert task is not None
+    assert task["status"] == "authorized"
+
+
+def test_reauthorize_resume_restores_file_digests_baseline(isolated_store, monkeypatch, tmp_path):
+    """暂停恢复重新授权时，应从持久化 source_baseline.file_digests 恢复副本基线，不得把基线文件误判为未登记变更。"""
+    import hashlib
+    from agent.change_tracking import reconcile_copy
+
+    source = tmp_path / "source"
+    source.mkdir()
+    a_py = source / "a.py"
+    a_py.write_text("print('ok')\n", encoding="utf-8")
+    digest_a = hashlib.sha256(a_py.read_bytes()).hexdigest()
+
+    copy_root = tmp_path / "copy"
+    copy_root.mkdir()
+    (copy_root / "a.py").write_text("print('ok')\n", encoding="utf-8")
+
+    captured_baselines = []
+    agent = build_agent(
+        model=FakeModel(messages=iter([AIMessage(content="已核对基线并继续完成。")])),
+        checkpointer=InMemorySaver(),
+    )
+    orig_stream = agent.stream
+
+    def _capturing_stream(*args, **kwargs):
+        ctx = kwargs.get("context")
+        if ctx is not None and getattr(ctx, "isolated_copy", None) is not None:
+            captured_baselines.append(dict(ctx.isolated_copy.copied_files))
+        yield from orig_stream(*args, **kwargs)
+
+    monkeypatch.setattr(agent, "stream", _capturing_stream)
+    thread_id = "thread-p7-digests"
+    source_run_id = "run-p7-digests"
+    ws = str(source.resolve())
+    agent.update_state({"configurable": {"thread_id": thread_id}}, {"messages": []})
+    isolated_store.start_run(
+        run_id=source_run_id, thread_id=thread_id, task_name="基线恢复测试",
+        trigger="api", instruction="修改 a.py", started_at=1.0, workspace=ws,
+    )
+    isolated_store.finish_run(source_run_id, status="paused", error="暂停")
+    todos = [{"id": "s1", "content": "修改 a.py", "status": "in_progress", "candidate_files": ["a.py"], "acceptance_ids": ["H01"]}]
+    task_id = isolated_store.record_plan_version(
+        run_id=source_run_id, thread_id=thread_id, workspace=ws, title="基线恢复测试",
+        plan_version=1, scope_version=1, actor="model", action="write_todos",
+        todos=todos, authorized_scope_version=1,
+        authorized_scope={"write_paths": ["a.py"], "required_commands": [], "acceptance_targets": []},
+    )
+    isolated_store.record_plan_authorization(
+        authorization_id="auth-old-digests", task_id=task_id, run_id=source_run_id,
+        thread_id=thread_id, workspace=ws, scope_version=1, plan_version=1,
+        write_paths=["a.py"], commands=[], acceptance_targets=[], budget={},
+        copy_root=str(copy_root.resolve()), source_baseline={"file_digests": {"a.py": digest_a}},
+    )
+    isolated_store.revoke_plan_authorization("auth-old-digests", status="revoked", reason="暂停")
+    monkeypatch.setattr(server_mod, "get_agent", lambda: agent)
+
+    with TestClient(server_mod.app) as client:
+        with client.websocket_connect("/ws") as ws_conn:
+            ws_conn.send_json({
+                "type": "run.resume",
+                "source_run_id": source_run_id,
+                "thread_id": thread_id,
+                "takeover": True,
+                "reauthorize_plan": True,
+                "instruction": "继续修改 a.py",
+            })
+            events = _receive_until(ws_conn, {"run.end", "run.error"})
+            assert events[-1]["type"] == "run.end"
+
+    assert captured_baselines == [{"a.py": digest_a}]
+    audit = reconcile_copy(
+        root=copy_root,
+        baseline=captured_baselines[0],
+        allowed_paths={"a.py"},
+        store=isolated_store,
+        task_id=task_id,
+    )
+    assert audit["unknown"] == []
