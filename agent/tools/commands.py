@@ -293,10 +293,21 @@ def _validate_install_args(
 
 
 def _host_python_for_venv() -> str | None:
-    """选择用于创建 .venv 的可信宿主 Python 解释器。"""
-    for candidate in (sys.executable, shutil.which("python3", path=_safe_environment()["PATH"]), shutil.which("python", path=_safe_environment()["PATH"])):
-        if candidate and Path(candidate).is_file():
-            return str(candidate)
+    """选择用于创建 .venv 的可信宿主 Python 解释器（PyInstaller 打包环境跳过 frozen sidecar）。"""
+    env_path = _safe_environment()["PATH"]
+    candidates: list[str | None] = []
+    if not getattr(sys, "frozen", False):
+        candidates.append(sys.executable)
+    candidates.extend([
+        shutil.which("python3", path=env_path),
+        shutil.which("python", path=env_path),
+    ])
+    for candidate in candidates:
+        if not candidate:
+            continue
+        p = Path(candidate)
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
     return None
 
 
@@ -661,13 +672,15 @@ def _safe_environment(
         if nm_bin.is_dir() and not nm_bin.is_symlink():
             extra_bins.append(str(nm_bin))
 
-    node_paths = [path for path in _NODE_BIN_DIRS if Path(path, "npm").is_file()]
+    std_bins = [path for path in _NODE_BIN_DIRS if Path(path).is_dir()]
     home = os.environ.get("HOME", "")
+    pyenv_shims = Path(home) / ".pyenv" / "shims" if home else None
+    pyenv_paths = [str(pyenv_shims)] if pyenv_shims is not None and pyenv_shims.is_dir() else []
     local_bin = Path(home) / ".local" / "bin" if home else None
     local_paths = [str(local_bin)] if local_bin is not None and local_bin.is_dir() else []
     cargo_bin = Path(home) / ".cargo" / "bin" if home else None
     cargo_paths = [str(cargo_bin)] if cargo_bin is not None and (cargo_bin / "cargo").is_file() else []
-    path_parts = [*extra_bins, *node_paths, *local_paths, *cargo_paths, os.environ.get("PATH", os.defpath)]
+    path_parts = [*extra_bins, *pyenv_paths, *local_paths, *std_bins, *cargo_paths, os.environ.get("PATH", os.defpath)]
     environment = {"PATH": os.pathsep.join(path_parts), "HOME": home}
     if temp_dir is not None:
         environment["TMPDIR"] = str(temp_dir)

@@ -897,12 +897,27 @@ def test_run_command_venv_and_uv_workflows_and_boundaries(command_workspace, mon
     """run_command 支持受控 venv/uv 工作流，并严格保持沙箱缓存隔离与逐次审批边界。"""
     from agent.context import TaskPlanAuthorization
 
-    # 1. python3 -m venv .venv（无需已有 .venv；拒绝危险参数）
+    # 1. python3 -m venv .venv（无需已有 .venv；拒绝危险参数；打包态跳过 frozen sidecar）
     venv_preview, venv_err = commands_mod.prepare_command_preview({"argv": ["python3", "-m", "venv", ".venv"], "cwd": "."})
     assert not venv_err
     assert venv_preview["category"] == "python_env_local"
     assert venv_preview["allow_network"] is False
     assert venv_preview["argv"][1:] == ["-I", "-m", "venv", ".venv"]
+
+    original_which = commands_mod.shutil.which
+    fake_py = command_workspace / "fake_python3"
+    fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_py.chmod(0o755)
+    monkeypatch.setattr(commands_mod.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(
+        commands_mod.shutil, "which",
+        lambda name, path=None: str(fake_py) if name == "python3" else original_which(name, path=path),
+    )
+    frozen_preview, frozen_err = commands_mod.prepare_command_preview({"argv": ["python3", "-m", "venv", ".venv"], "cwd": "."})
+    assert not frozen_err
+    assert frozen_preview["argv"] == [str(fake_py), "-I", "-m", "venv", ".venv"]
+    monkeypatch.delattr(commands_mod.sys, "frozen", raising=False)
+    monkeypatch.setattr(commands_mod.shutil, "which", original_which)
 
     bad_venv, bad_venv_err = commands_mod.prepare_command_preview({"argv": ["python3", "-m", "venv", "--system-site-packages", ".venv"], "cwd": "."})
     assert bad_venv == {"argv": []} and bad_venv_err
