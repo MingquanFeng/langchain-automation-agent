@@ -664,3 +664,90 @@ def test_repair_concurrent_edits_only_one_passes_edit_pending_gate(edit_workspac
     assert len(approved_calls) == 1
     rejected_msg = next(msg for cid, msg in results.items() if cid != approved_calls[0])
     assert "等待上一处编辑" in rejected_msg.content
+
+
+def test_p4_approved_extra_write_path_does_not_fail_preflight(tmp_path):
+    """隔离副本中经逐次审批写入的计划外文件，后续写入前核对不得将其误判为未知变更。"""
+    from types import SimpleNamespace
+    from agent.context import AgentContext, TaskPlanAuthorization
+    from agent.middleware.events import EventBridgeMiddleware
+    from runtime.storage import RuntimeStore
+
+    ws = tmp_path / "ws"
+    copy_root = tmp_path / "copy"
+    ws.mkdir()
+    copy_root.mkdir()
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    auth = TaskPlanAuthorization(
+        authorization_id="auth-extra",
+        task_id="task-extra",
+        workspace=str(ws),
+        scope_version=1,
+        plan_version=1,
+        write_paths=("tests/test_api.py",),
+    )
+    ctx = AgentContext(
+        allow_write=True,
+        workspace=str(ws),
+        isolated_copy=SimpleNamespace(
+            task_id="task-extra",
+            source_root=str(ws),
+            copy_root=str(copy_root),
+            copied_files={},
+            inherited_rules=None,
+        ),
+        plan_authorization=auth,
+        runtime_store=store,
+        approval_handler=lambda name, call_id, preview: True,
+    )
+    mw = EventBridgeMiddleware()
+
+    # 1. 逐次审批写入计划外文件 tests/conftest.py
+    req1 = SimpleNamespace(
+        tool_call={"id": "c-extra", "name": "write_file", "args": {"path": "tests/conftest.py", "content": "x = 1\n"}},
+        runtime=SimpleNamespace(context=ctx),
+    )
+    def write_conftest(_r):
+        p = copy_root / "tests" / "conftest.py"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x = 1\n", encoding="utf-8")
+        return "ok"
+    assert mw.wrap_tool_call(req1, write_conftest) == "ok"
+    assert "tests/conftest.py" in auth.approved_extra_write_paths
+
+    # 2. 后续再写计划内文件 tests/test_api.py 时，preflight 不应因 conftest.py 抛 ValueError
+    req2 = SimpleNamespace(
+        tool_call={"id": "c-plan", "name": "write_file", "args": {"path": "tests/test_api.py", "content": "def test_ok(): pass\n"}},
+        runtime=SimpleNamespace(context=ctx),
+    )
+    def write_test(_r):
+        p = copy_root / "tests" / "test_api.py"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("def test_ok(): pass\n", encoding="utf-8")
+        return "ok"
+    assert mw.wrap_tool_call(req2, write_test) == "ok"
+    assert ctx.change_audit["unknown"] == []
+
+    # 3. 模拟暂停后重新构造 TaskPlanAuthorization（内存中 approved_extra_write_paths 清空），仍不应误判为未知变更
+    auth_reloaded = TaskPlanAuthorization(
+        authorization_id="auth-extra",
+        task_id="task-extra",
+        workspace=str(ws),
+        scope_version=1,
+        plan_version=1,
+        write_paths=("tests/test_api.py",),
+    )
+    ctx_reloaded = AgentContext(
+        allow_write=True,
+        workspace=str(ws),
+        isolated_copy=ctx.isolated_copy,
+        plan_authorization=auth_reloaded,
+        runtime_store=store,
+        approval_handler=lambda name, call_id, preview: True,
+    )
+    req3 = SimpleNamespace(
+        tool_call={"id": "c-plan-2", "name": "write_file", "args": {"path": "tests/test_api.py", "content": "def test_ok2(): pass\n"}},
+        runtime=SimpleNamespace(context=ctx_reloaded),
+    )
+    assert mw.wrap_tool_call(req3, write_test) == "ok"
+    assert ctx_reloaded.change_audit["unknown"] == []

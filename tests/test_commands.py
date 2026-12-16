@@ -1021,3 +1021,63 @@ def test_run_command_venv_and_uv_workflows_and_boundaries(command_workspace, mon
         )
         assert allowed is False
         assert "单独逐次审批" in reason
+
+
+def test_empty_project_venv_and_copies_validation(command_workspace, monkeypatch):
+    """空目录刚创建 .venv（symlink 或 --copies）即可安装依赖；坏链接或伪造二进制仍被拒绝。"""
+    original_which = commands_mod.shutil.which
+    monkeypatch.setattr(
+        commands_mod.shutil, "which",
+        lambda name, path=None: "/usr/local/bin/uv" if name == "uv" else original_which(name, path=path),
+    )
+
+    # 1. 空目录没有任何 pyproject.toml/tests/requirements.txt，仅创建了合法 symlink .venv
+    venv = command_workspace / ".venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = /opt/homebrew/bin\n", encoding="utf-8")
+    interpreter = venv / "bin" / "python3"
+    interpreter.symlink_to(Path(sys.executable).resolve())
+
+    uv_pip, uv_err = commands_mod.prepare_command_preview({"argv": ["uv", "pip", "install", "fastapi"], "cwd": "."})
+    assert not uv_err
+    assert uv_pip["argv"] == ["uv", "pip", "install", "--python", str(interpreter), "fastapi"]
+
+    pip_prev, pip_err = commands_mod.prepare_command_preview({"argv": ["python3", "-m", "pip", "install", "pytest"], "cwd": "."})
+    assert not pip_err
+    assert pip_prev["argv"][0] == str(interpreter)
+
+    rel_pip, rel_pip_err = commands_mod.prepare_command_preview({"argv": [".venv/bin/python3", "-m", "pip", "install", "fastapi"], "cwd": "."})
+    assert not rel_pip_err
+    assert rel_pip["argv"][0] == str(interpreter)
+
+    rel_pytest, rel_pytest_err = commands_mod.prepare_command_preview({"argv": [".venv/bin/python", "-m", "pytest", "-q"], "cwd": "."})
+    assert not rel_pytest_err
+    assert rel_pytest["argv"][0] == str(interpreter)
+
+    # 2. python3 -m venv .venv --copies 应被允许，且复制的非 symlink 可执行文件配合有效 pyvenv.cfg 可用
+    copies_prev, copies_err = commands_mod.prepare_command_preview({"argv": ["python3", "-m", "venv", ".venv", "--copies"], "cwd": "."})
+    assert not copies_err
+    assert "--copies" in copies_prev["argv"]
+
+    interpreter.unlink()
+    interpreter.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    interpreter.chmod(0o755)
+    # pyvenv.cfg 指向工作区外可信路径（sys.executable 父目录）
+    (venv / "pyvenv.cfg").write_text(f"home = {Path(sys.executable).resolve().parent}\n", encoding="utf-8")
+    uv_copies, uv_copies_err = commands_mod.prepare_command_preview({"argv": ["uv", "pip", "install", "httpx"], "cwd": "."})
+    assert not uv_copies_err
+    assert uv_copies["argv"] == ["uv", "pip", "install", "--python", str(interpreter), "httpx"]
+
+    # 3. 安全边界：pyvenv.cfg 指向工作区内或缺失时拒绝；坏软链接/指向工作区内软链接拒绝
+    (venv / "pyvenv.cfg").write_text(f"home = {command_workspace}\n", encoding="utf-8")
+    bad_cfg_prev, bad_cfg_err = commands_mod.prepare_command_preview({"argv": ["uv", "pip", "install", "httpx"], "cwd": "."})
+    assert bad_cfg_prev == {"argv": []} and bad_cfg_err
+
+    interpreter.unlink()
+    evil = command_workspace / "evil_py"
+    evil.write_text("#!/bin/sh\n", encoding="utf-8")
+    evil.chmod(0o755)
+    (venv / "pyvenv.cfg").write_text(f"home = {Path(sys.executable).resolve().parent}\n", encoding="utf-8")
+    interpreter.symlink_to(evil)
+    bad_link_prev, bad_link_err = commands_mod.prepare_command_preview({"argv": ["uv", "pip", "install", "httpx"], "cwd": "."})
+    assert bad_link_prev == {"argv": []} and bad_link_err

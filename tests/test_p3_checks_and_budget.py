@@ -545,3 +545,30 @@ def test_match_command_to_acceptance_ids_handles_isolated_python_and_extra_args(
     )
     assert matched3 is False
     assert matches3 == []
+
+
+def test_task_duration_excludes_approval_wait_and_renews_on_resume():
+    """等待人工审批时间不计入时长预算；预算耗尽后人工恢复应授予增量续期而不篡改历史用量。"""
+    import time
+    from agent.context import AgentContext
+    from agent.verification import DEFAULT_TASK_DURATION_SECONDS, renew_exhausted_budget_limits
+
+    assert DEFAULT_TASK_DURATION_SECONDS >= 1800
+
+    ctx = AgentContext(run_id="r-wait", dev_task_id="t-wait")
+    ctx.run_started_at = time.time() - 120.0  # 墙钟过去 120s
+    ctx.approval_wait_ms = 110_000  # 其中 110s 在等人类点击审批
+    summary = ctx.task_budget_summary()
+    assert summary["used"]["duration_seconds"] <= 15.0
+
+    # 耗尽后人工恢复续期：保留历史 used_duration_ms，不清空用量，同时提高上限避免立即二次耗尽
+    old_limits = {"max_model_calls": 30, "max_tool_calls": 50, "max_run_tokens": 600_000, "max_run_duration_seconds": 600}
+    renewed = renew_exhausted_budget_limits(
+        old_limits,
+        used_model_calls=17,
+        used_tool_calls=15,
+        used_tokens=364_449,
+        used_duration_ms=668_114,
+    )
+    assert renewed["max_run_duration_seconds"] >= 1200
+    assert renewed["max_model_calls"] == 30  # 未耗尽的维度保持原上限

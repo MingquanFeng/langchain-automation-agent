@@ -280,14 +280,9 @@ LIMITS = [
     # ------------------------
 
     ModelCallLimitMiddleware(
-        # 从 RUNTIME 读取最大模型调用次数。
-        #
-        # 例如：
-        # RUNTIME.max_model_calls = 30
-        #
-        # thread_limit 表示同一线程的累计限制，
-        # 不等于单次 invoke() 的调用次数限制。
-        thread_limit=RUNTIME.max_model_calls,
+        # 从 RUNTIME 读取单次运行的模型调用上限（跨轮总预算由 dev_tasks.budget_limits_json 统一控制，
+        # 避免暂停续跑或预算续增后被静态 thread_limit 锁死）。
+        run_limit=RUNTIME.max_model_calls,
     ),
 
     # ------------------------
@@ -295,8 +290,8 @@ LIMITS = [
     # ------------------------
 
     ToolCallLimitMiddleware(
-        # 同一线程累计最多调用 50 次工具。
-        thread_limit=50,
+        # 单次运行最多调用 50 次工具，跨轮总次数由 dev_tasks 预算控制。
+        run_limit=50,
     ),
 ]
 

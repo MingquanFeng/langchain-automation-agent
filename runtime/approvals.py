@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import logging
+import os
 
 # threading：条件变量在工作线程间交接队首，同时接收事件循环送来的决定。
 import threading
@@ -45,8 +46,11 @@ from agent.tools.risk import (
 logger = logging.getLogger(__name__)
 
 
-# 用户未作决定时，最多等待一分钟；超时后安全地按拒绝处理。
-DEFAULT_APPROVAL_TIMEOUT_SECONDS = 60.0
+# 用户未作决定时，默认等待十分钟（600s，可通过 AXU_APPROVAL_TIMEOUT_SECONDS 调整）；超时后安全地按拒绝处理。
+DEFAULT_APPROVAL_TIMEOUT_SECONDS = max(
+    60.0,
+    float(os.environ.get("AXU_APPROVAL_TIMEOUT_SECONDS", "600") or 600.0),
+)
 
 
 @dataclass

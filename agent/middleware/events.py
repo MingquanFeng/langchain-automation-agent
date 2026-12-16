@@ -45,6 +45,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import logging
+import os
 
 # time：算工具执行的耗时。
 import time
@@ -357,6 +358,26 @@ class EventBridgeMiddleware(AgentMiddleware):
                     updated_args = {**args, **modified}
                     request = request.override(tool_call={**call, "args": updated_args})
                     event_args = redact_value(updated_args)
+                else:
+                    updated_args = args
+                if name in {"write_file", "edit_file", "delete_file"}:
+                    auth_obj = getattr(ctx, "plan_authorization", None)
+                    raw_target = updated_args.get("path") if isinstance(updated_args, dict) else None
+                    if auth_obj is not None and not getattr(auth_obj, "revoked", False) and isinstance(raw_target, str) and raw_target.strip():
+                        rel = raw_target.strip().replace("\\", "/")
+                        if rel.startswith("./"):
+                            rel = rel[2:]
+                        if os.path.isabs(rel):
+                            iso_root = getattr(getattr(ctx, "isolated_copy", None), "copy_root", None)
+                            for base in (iso_root, getattr(ctx, "workspace", None)):
+                                if base:
+                                    try:
+                                        rel = os.path.relpath(rel, base).replace("\\", "/")
+                                        break
+                                    except ValueError:
+                                        pass
+                        if rel and not rel.startswith("..") and not os.path.isabs(rel):
+                            auth_obj.approved_extra_write_paths.add(rel)
 
             self._emit({"type": "tool.start", "name": name, "call_id": call_id, "args": event_args})
             started = time.perf_counter()
@@ -369,12 +390,16 @@ class EventBridgeMiddleware(AgentMiddleware):
                         auth = getattr(ctx, "plan_authorization", None)
                         store = resolve_runtime_store(ctx) if auth is not None else None
                         audit = name in _P4_AUDITED_TOOLS and auth is not None and store is not None
+                        effective_allowed = (
+                            set(auth.write_paths) | set(getattr(auth, "approved_extra_write_paths", ()))
+                            if auth is not None else set()
+                        )
                         with (AUDIT_LOCK if audit else nullcontext()):
                             if audit:
                                 preflight = reconcile_copy(
                                     root=isolated_now.copy_root,
                                     baseline=isolated_now.copied_files,
-                                    allowed_paths=set(auth.write_paths),
+                                    allowed_paths=effective_allowed,
                                     store=store, task_id=auth.task_id,
                                 )
                                 if preflight["unknown"]:
@@ -393,15 +418,16 @@ class EventBridgeMiddleware(AgentMiddleware):
                                     record_tool_changes(
                                         root=isolated_now.copy_root, before=before, after=after,
                                         before_text=before_text, baseline=isolated_now.copied_files,
-                                        allowed_paths=set(auth.write_paths), todos=todos,
+                                        allowed_paths=effective_allowed, todos=todos,
                                         store=store, task_id=auth.task_id,
                                         run_id=getattr(ctx, "run_id", "") or "",
                                         call_id=call_id, tool_name=name,
+                                        approved_extra_paths=set(getattr(auth, "approved_extra_write_paths", ())),
                                     )
                                     ctx.change_audit = reconcile_copy(
                                         root=isolated_now.copy_root,
                                         baseline=isolated_now.copied_files,
-                                        allowed_paths=set(auth.write_paths),
+                                        allowed_paths=effective_allowed,
                                         store=store, task_id=auth.task_id,
                                     )
                 else:
@@ -636,10 +662,16 @@ class EventBridgeMiddleware(AgentMiddleware):
                 if plan_mismatch_reason
                 else event_args
             )
+            wait_started = time.monotonic()
             try:
                 approved = approval_handler(name, call_id, request_args) is True
             except Exception:
                 approved = False
+            finally:
+                if hasattr(ctx, "approval_wait_ms"):
+                    ctx.approval_wait_ms = int(getattr(ctx, "approval_wait_ms", 0) or 0) + max(
+                        0, int((time.monotonic() - wait_started) * 1000),
+                    )
         try:
             check_paused(ctx)
         except TaskCancelledError:

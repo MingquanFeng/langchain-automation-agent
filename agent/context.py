@@ -227,6 +227,7 @@ class TaskPlanAuthorization:
     revoked: bool = False
     revoked_reason: str = ""
     revoked_at: float | None = None
+    approved_extra_write_paths: set[str] = field(default_factory=set)
 
     def revoke(self, reason: str = "") -> bool:
         """P3.4：撤销或失效本次开发计划授权；重复撤销返回 False。"""
@@ -1257,6 +1258,7 @@ class AgentContext:
     max_run_tokens: int | None = field(default=None, repr=False, compare=False)
     max_run_cost_usd: float | None = field(default=None, repr=False, compare=False)
     max_run_duration_seconds: int | None = field(default=None, repr=False, compare=False)
+    approval_wait_ms: int = field(default=0, repr=False, compare=False)
     max_tool_calls: int | None = field(default=None, repr=False, compare=False)
     # P5.4：任务级累计用量基线（跨探索与续跑），由运行时从 dev_tasks 恢复。
     task_baseline_usage: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
@@ -1308,8 +1310,10 @@ class AgentContext:
         else:
             total_tokens = int(base_tokens or 0) + int(cur_tokens or 0)
 
+        wall_ms = int((time.time() - float(self.run_started_at or time.time())) * 1000)
+        active_wall_ms = max(0, wall_ms - max(0, int(self.approval_wait_ms or 0)))
         elapsed_ms = max(
-            int((time.time() - float(self.run_started_at or time.time())) * 1000),
+            active_wall_ms,
             int(snap.get("model_duration_ms") or 0) + int(snap.get("tool_duration_ms") or 0),
         )
         total_duration_ms = int(base.get("used_duration_ms") or 0) + max(0, elapsed_ms)

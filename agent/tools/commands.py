@@ -119,11 +119,15 @@ def _manifest_scripts(project_root: Path) -> dict[str, str]:
 
 
 def _nearest_python_project_root(cwd: Path, root: Path) -> Path | None:
-    """识别 cwd 所属的最近 Python 项目，兼容没有 pyproject 的旧项目。"""
+    """识别 cwd 所属的最近 Python 项目，兼容只有 .venv 的空项目或旧项目。"""
     markers = ("pyproject.toml", "pytest.ini", "setup.py", "tests")
     current = cwd
     while current.is_relative_to(root):
-        if any((current / marker).exists() for marker in markers) or any(current.glob("requirements*.txt")):
+        if (
+            any((current / marker).exists() for marker in markers)
+            or any(current.glob("requirements*.txt"))
+            or (current / ".venv" / "pyvenv.cfg").is_file()
+        ):
             return current
         if current == root:
             break
@@ -165,8 +169,42 @@ def _is_trusted_python_target(resolved: Path, project_root: Path, name: str) -> 
     return any(resolved.is_relative_to(root) for root in trusted_roots)
 
 
+def _pyvenv_cfg_has_trusted_home(project_root: Path, name: str) -> bool:
+    """核验 .venv/pyvenv.cfg 的 home/executable 指向工作区外可信 Python 目录（兼容 --copies）。"""
+    cfg_path = project_root / ".venv" / "pyvenv.cfg"
+    if not cfg_path.is_file() or cfg_path.is_symlink():
+        return False
+    try:
+        lines = cfg_path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
+    values: dict[str, str] = {}
+    for line in lines:
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        values[k.strip().lower()] = v.strip()
+    raw_ref = values.get("executable") or values.get("home") or ""
+    if not raw_ref:
+        return False
+    try:
+        ref = Path(raw_ref).expanduser().resolve(strict=True)
+    except OSError:
+        return False
+    if ref.is_relative_to(project_root) or ref.is_relative_to(_workspace_root()):
+        return False
+    if ref.is_dir():
+        cand = ref / name
+        if not cand.is_file():
+            cand = ref / "python3"
+        if not cand.is_file():
+            return False
+        return _is_trusted_python_target(cand.resolve(), project_root, name)
+    return _is_trusted_python_target(ref, project_root, name)
+
+
 def _project_venv_python(project_root: Path | None, name: str) -> Path | None:
-    """仅选用项目可信虚拟环境解释器（POSIX 校验符号链接，Windows 校验 Scripts/python.exe）。"""
+    """仅选用项目可信虚拟环境解释器（POSIX 校验符号链接或 --copies，Windows 校验 Scripts/python.exe）。"""
     if project_root is None or not (project_root / ".venv" / "pyvenv.cfg").is_file():
         return None
     if os.name == "nt":
@@ -183,14 +221,17 @@ def _project_venv_python(project_root: Path | None, name: str) -> Path | None:
     if venv_bin.is_symlink():
         return None
     candidate = venv_bin / name
-    if not candidate.is_symlink():
+    if candidate.is_symlink():
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            return None
+        if _is_trusted_python_target(resolved, project_root, name):
+            return candidate
         return None
-    try:
-        resolved = candidate.resolve(strict=True)
-    except OSError:
-        return None
-    if _is_trusted_python_target(resolved, project_root, name):
-        return candidate
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        if _pyvenv_cfg_has_trusted_home(project_root, name):
+            return candidate
     return None
 
 
@@ -344,6 +385,17 @@ def _validate_argv(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[lis
             if venv_commands[name] is None:
                 venv_commands[name] = Path(trusted_py)
     venv_paths = {str(path) for path in venv_commands.values() if path is not None}
+    if python_project is not None and command not in venv_paths and ("/" in command or "\\" in command):
+        candidate_norm = Path(os.path.normpath(str(resolved_cwd / command)))
+        bin_dir = "Scripts" if os.name == "nt" else "bin"
+        for name in ("python", "python3"):
+            exe_name = f"{name}.exe" if os.name == "nt" else name
+            expected_path = Path(os.path.normpath(str(python_project / ".venv" / bin_dir / exe_name)))
+            resolved_venv_py = venv_commands.get(name) or venv_commands.get("python3") or venv_commands.get("python")
+            if candidate_norm == expected_path and resolved_venv_py is not None:
+                command = str(resolved_venv_py)
+                argv = [command, *argv[1:]]
+                break
     if command in {"pytest", sys.executable, "python", "python3"} | venv_paths:
         if command == "pytest":
             venv_py = venv_commands.get("python3") or venv_commands.get("python")
@@ -355,17 +407,23 @@ def _validate_argv(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[lis
             # python -m venv .venv 必须在创建前校验，不替换成尚未存在的 .venv 解释器
             if len(raw_suffix) >= 2 and raw_suffix[:2] == ["-m", "venv"]:
                 venv_args = raw_suffix[2:]
-                clear_flag = ["--clear"] if venv_args and venv_args[0] == "--clear" else []
-                pos_args = venv_args[1:] if clear_flag else venv_args
+                venv_flags: list[str] = []
+                pos_args: list[str] = []
+                for item in venv_args:
+                    if item in {"--clear", "--copies"}:
+                        if item not in venv_flags:
+                            venv_flags.append(item)
+                    else:
+                        pos_args.append(item)
                 if pos_args != [".venv"]:
-                    raise CommandValidationError("python -m venv 只允许在当前项目创建 `.venv`（可带 `--clear`）。")
+                    raise CommandValidationError("python -m venv 只允许在当前项目创建 `.venv`（可带 `--clear` / `--copies`）。")
                 target_venv = resolved_cwd / ".venv"
                 if target_venv.is_symlink() or (target_venv / "bin").is_symlink() or (target_venv / "Scripts").is_symlink():
                     raise CommandValidationError("项目虚拟环境目录不能是符号链接。")
                 host_py = _host_python_for_venv()
                 if host_py is None:
                     raise CommandValidationError("当前环境未找到可用的 Python 解释器以创建 .venv。")
-                return [host_py, "-I", "-m", "venv", *clear_flag, ".venv"], resolved_cwd, "python_env_local"
+                return [host_py, "-I", "-m", "venv", *venv_flags, ".venv"], resolved_cwd, "python_env_local"
             if command in venv_commands and venv_commands[command] is not None:
                 command = str(venv_commands[command])
                 argv = [command, *argv[1:]]

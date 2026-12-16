@@ -116,16 +116,20 @@ def record_tool_changes(
     run_id: str,
     call_id: str,
     tool_name: str,
+    approved_extra_paths: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """按实际摘要记入单次工具差异。命令产生的文件须在计划范围内才可交付。"""
     base = Path(root).resolve()
+    extra_paths = set(approved_extra_paths or ())
     records: list[dict[str, Any]] = []
     for path in sorted(before.keys() | after.keys()):
         old_sha, new_sha = before.get(path), after.get(path)
         if old_sha == new_sha:
             continue
         steps, criteria = _planned_links(todos, path)
-        expected = path in allowed_paths and bool(steps)
+        expected = (path in allowed_paths and bool(steps)) or (
+            tool_name in {"write_file", "edit_file", "delete_file"} and path in extra_paths
+        )
         kind = "added" if old_sha is None else "deleted" if new_sha is None else "modified"
         # 工具返回成功也不能替代写后回读：摘要来自重新扫描，而非拟写内容。
         old_bytes = before_text.get(path) if old_sha is not None else None
@@ -170,7 +174,12 @@ def reconcile_copy(
         if baseline.get(path) == current.get(path):
             continue
         row = recorded.get(path)
-        if (path in allowed_paths and row is not None
+        is_approved_tool_write = (
+            row is not None
+            and row.get("tool_name") in {"write_file", "edit_file", "delete_file"}
+            and row["classification"] == "expected"
+        )
+        if ((path in allowed_paths or is_approved_tool_write) and row is not None
                 and row["classification"] == "expected"
                 and row["after_sha256"] == current.get(path)):
             expected.append(path)

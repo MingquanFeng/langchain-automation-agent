@@ -36,7 +36,34 @@ from .isolated_copy import EXCLUDED_DIR_NAMES, ISOLATED_ENV_DIRNAME
 DEFAULT_TASK_MODEL_CALLS = 30
 DEFAULT_TASK_TOOL_CALLS = 50
 DEFAULT_TASK_TOKENS = 600_000
-DEFAULT_TASK_DURATION_SECONDS = 600
+DEFAULT_TASK_DURATION_SECONDS = 1800
+
+
+def renew_exhausted_budget_limits(
+    limits: dict[str, Any],
+    *,
+    used_model_calls: int = 0,
+    used_tool_calls: int = 0,
+    used_tokens: int | None = None,
+    used_duration_ms: int = 0,
+) -> dict[str, Any]:
+    """人工显式恢复已耗尽预算的任务时，保留历史已用记录并为超限维度授予定额增量续期。"""
+    updated = dict(limits or {})
+    max_model = int(updated.get("max_model_calls") or DEFAULT_TASK_MODEL_CALLS)
+    max_tool = int(updated.get("max_tool_calls") or DEFAULT_TASK_TOOL_CALLS)
+    max_tokens = int(updated.get("max_run_tokens") or DEFAULT_TASK_TOKENS)
+    max_dur = int(updated.get("max_run_duration_seconds") or DEFAULT_TASK_DURATION_SECONDS)
+
+    if used_model_calls >= max_model:
+        updated["max_model_calls"] = used_model_calls + 15
+    if used_tool_calls >= max_tool:
+        updated["max_tool_calls"] = used_tool_calls + 25
+    if isinstance(used_tokens, int) and used_tokens >= max_tokens:
+        updated["max_run_tokens"] = used_tokens + 300_000
+    used_dur_sec = int((max(0, int(used_duration_ms)) + 999) // 1000)
+    if used_dur_sec >= max_dur:
+        updated["max_run_duration_seconds"] = used_dur_sec + 600
+    return updated
 
 
 def calibrated_task_budget_limits(

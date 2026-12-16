@@ -379,6 +379,17 @@ async def _launch_ws_run(
     if dev_task_id and hasattr(store, "get_dev_task"):
         saved_task = store.get_dev_task(dev_task_id, workspace=workspace)
         if saved_task is not None:
+            limits = dict(saved_task.get("budget_limits") or {})
+            if saved_task.get("budget_exhausted"):
+                from agent.verification import renew_exhausted_budget_limits
+
+                limits = renew_exhausted_budget_limits(
+                    limits,
+                    used_model_calls=int(saved_task.get("used_model_calls") or 0),
+                    used_tool_calls=int(saved_task.get("used_tool_calls") or 0),
+                    used_tokens=saved_task.get("used_tokens"),
+                    used_duration_ms=int(saved_task.get("used_duration_ms") or 0),
+                )
             ctx.task_baseline_usage = {
                 "used_model_calls": saved_task.get("used_model_calls", 0),
                 "used_tool_calls": saved_task.get("used_tool_calls", 0),
@@ -386,7 +397,7 @@ async def _launch_ws_run(
                 "used_duration_ms": saved_task.get("used_duration_ms", 0),
                 "used_cost_usd": saved_task.get("used_cost_usd"),
                 "cost_known": saved_task.get("cost_known", False),
-                "budget_limits": saved_task.get("budget_limits") or {},
+                "budget_limits": limits,
             }
         if hasattr(store, "list_acceptance_checks"):
             for chk in store.list_acceptance_checks(dev_task_id, workspace=workspace):
@@ -937,6 +948,9 @@ def _record_terminal_event(store, event: BaseEvent, ctx: AgentContext | None = N
                         0,
                         int((time.time() - float(getattr(ctx, "run_started_at", time.time()) or time.time())) * 1000),
                     )
+                wait_ms = max(0, int(getattr(ctx, "approval_wait_ms", 0) or 0))
+                active_min_ms = int(snap_metrics.get("model_duration_ms") or 0) + int(snap_metrics.get("tool_duration_ms") or 0)
+                run_elapsed_ms = max(active_min_ms, max(0, run_elapsed_ms - wait_ms))
                 if hasattr(store, "accumulate_dev_task_usage"):
                     store.accumulate_dev_task_usage(
                         ctx.dev_task_id,
