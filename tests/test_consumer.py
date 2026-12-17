@@ -582,6 +582,112 @@ assert.equal(inlineTodoCards.get("run-3").details.open, false);
     )
 
 
+def test_workbench_attaches_tool_groups_to_corresponding_reply_bubble():
+    """每次分段回复触发的工具调用应直接挂载到该段回复卡片内，同一轮不同分段各自独立。"""
+    import subprocess
+
+    script = r'''
+const fs = require("node:fs");
+const assert = require("node:assert/strict");
+const src = fs.readFileSync("desktop/web/workbench.js", "utf8");
+
+const toolGroupSrc = src.slice(src.indexOf("function getToolRecordGroup(event) {"),
+                               src.indexOf("function renderNextApproval() {"));
+const showEventSrc = src.slice(src.indexOf("function showEvent(event) {"),
+                               src.indexOf("function connect() {"));
+
+function makeEl(tag) {
+  const el = {
+    tagName: tag.toUpperCase(),
+    className: "",
+    dataset: {},
+    children: [],
+    attrs: {},
+    listeners: {},
+    hidden: false,
+    open: false,
+    textContent: "",
+    parentElement: null,
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n && typeof n === "object") n.parentElement = this;
+        this.children.push(n);
+      }
+    },
+    replaceChildren(...nodes) { this.children = [...nodes]; },
+    querySelectorAll() { return []; },
+  };
+  return el;
+}
+
+const messages = makeEl("div");
+messages.classList = { remove() {} };
+const document = { createElement: makeEl };
+const bubbles = [];
+function addMessage(_role, _label, _text) {
+  const content = makeEl("div");
+  content.className = "message-content";
+  const bubble = makeEl("div");
+  bubble.className = "bubble";
+  content.append(bubble);
+  messages.append(content);
+  bubbles.push(bubble);
+  return bubble;
+}
+function setMessageContent(b, t) { b.textContent = t; }
+function scrollToBottom() {}
+function dismissApproval() {}
+function addNotice() {}
+function closePendingApprovals() {}
+function loadChecksForChat() {}
+function setBusy() {}
+function finishCurrentTask() {}
+function loadSidebarThreads() {}
+const input = { focus() {} };
+
+let activeRunId = "run-attach";
+let currentAssistantBubble = null;
+const toolCards = new Map();
+const toolRecordGroups = new Map();
+const activeStepToolGroups = new Map();
+const inlineTodoCards = new Map();
+const engineeringState = { previewCache: new Map(), files: new Map(), lastCheck: null };
+
+eval(toolGroupSrc);
+eval(showEventSrc);
+
+// 第 1 段回复 + 并行两次工具调用：应挂载到第 1 段回复所属的 message-content 下
+showEvent({ type: "model.text", run_id: "run-attach", text: "我先查看日志和源码。" });
+showEvent({ type: "tool.start", run_id: "run-attach", call_id: "c1", name: "read_file", args: { path: "a.py" } });
+showEvent({ type: "tool.start", run_id: "run-attach", call_id: "c2", name: "search_text", args: { query: "modal" } });
+showEvent({ type: "tool.end", run_id: "run-attach", call_id: "c1", ok: true, duration_ms: 10 });
+showEvent({ type: "tool.end", run_id: "run-attach", call_id: "c2", ok: true, duration_ms: 15 });
+
+// 第 2 段回复 + 一次工具调用：应挂载到第 2 段回复所属的 message-content 下
+showEvent({ type: "model.text", run_id: "run-attach", text: "现在修改前端弹窗。" });
+showEvent({ type: "tool.start", run_id: "run-attach", call_id: "c3", name: "edit_file", args: { path: "app.js" } });
+showEvent({ type: "tool.end", run_id: "run-attach", call_id: "c3", ok: true, duration_ms: 20 });
+
+assert.equal(bubbles.length, 2);
+const groups = toolRecordGroups.get("run-attach");
+assert.equal(groups.length, 2);
+assert.equal(groups[0].container.parentElement, bubbles[0].parentElement);
+assert.equal(groups[0].count, 2);
+assert.equal(groups[1].container.parentElement, bubbles[1].parentElement);
+assert.equal(groups[1].count, 1);
+
+showEvent({ type: "run.end", run_id: "run-attach", output: "全部完成" });
+assert.equal(groups[0].meta.textContent, "2 项 · 已完成");
+assert.equal(groups[1].meta.textContent, "1 项 · 已完成");
+'''
+    subprocess.run(
+        ["node", "-e", script], cwd=Path(__file__).resolve().parents[1],
+        check=True, capture_output=True, text=True,
+    )
+
+
 def test_all_events_share_the_same_run_id():
     """同一批事件共享一个 run_id —— 客户端靠它把事件归到一次执行。"""
     async def scenario():

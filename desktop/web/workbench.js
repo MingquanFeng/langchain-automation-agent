@@ -198,6 +198,7 @@ let currentTask = null;
 const recentTasks = [];
 const toolCards = new Map();
 const toolRecordGroups = new Map();
+const activeStepToolGroups = new Map();
 const pendingApprovals = new Map();
 const approvalPanel = $("#approvalPanel");
 let currentWorkingDirectory = "";
@@ -586,7 +587,7 @@ function ensureInlineTodoCard(runId) {
   dot.setAttribute("aria-hidden", "true");
   const title = document.createElement("span");
   title.className = "execution-todo-inline-title";
-  title.textContent = "执行清单";
+  title.textContent = "本轮执行清单";
   const meta = document.createElement("span");
   meta.className = "execution-todo-inline-meta";
   const caret = document.createElement("span");
@@ -627,7 +628,17 @@ function ensureInlineTodoCard(runId) {
     welcome.remove();
     messages.classList.remove("empty-state");
   }
-  messages.append(root);
+  if (runId && runId === activeRunId && typeof messages.querySelectorAll === "function") {
+    const userMsgs = messages.querySelectorAll(".message.user");
+    const lastUser = userMsgs.length ? userMsgs[userMsgs.length - 1] : null;
+    if (lastUser && typeof lastUser.after === "function") {
+      lastUser.after(root);
+    } else {
+      messages.append(root);
+    }
+  } else {
+    messages.append(root);
+  }
   scrollToBottom();
   return card;
 }
@@ -1639,6 +1650,7 @@ async function recoverThread(run, scope = "current") {
     currentAssistantBubble = null;
     toolCards.clear();
     toolRecordGroups.clear();
+    activeStepToolGroups.clear();
     inlineTodoCards.clear();
     closePendingApprovals();
     renderExecutionTodos([], 0);
@@ -2151,8 +2163,11 @@ function addNotice(text, tone = "info") {
 }
 
 function getToolRecordGroup(event) {
-  let group = toolRecordGroups.get(event.run_id);
-  if (group) return group;
+  const runId = event.run_id || activeRunId || "latest";
+  const stepGroup = activeStepToolGroups.get(runId);
+  if (stepGroup && (!currentAssistantBubble || stepGroup.bubble === currentAssistantBubble)) {
+    return stepGroup;
+  }
   const container = document.createElement("section");
   container.className = "tool-record-group";
   container.dataset.state = "running";
@@ -2161,7 +2176,7 @@ function getToolRecordGroup(event) {
   summary.className = "tool-record-summary";
   const title = document.createElement("span");
   title.className = "tool-record-title";
-  title.textContent = "工具调用记录";
+  title.textContent = "工具调用";
   const meta = document.createElement("span");
   meta.className = "tool-record-meta";
   meta.textContent = "执行中";
@@ -2170,9 +2185,19 @@ function getToolRecordGroup(event) {
   list.className = "tool-record-list";
   details.append(summary, list);
   container.append(details);
-  messages.append(container);
-  group = { container, details, list, meta, count: 0, active: 0, failed: 0 };
-  toolRecordGroups.set(event.run_id, group);
+
+  const attachedHost = currentAssistantBubble?.parentElement;
+  if (attachedHost && attachedHost !== messages) {
+    attachedHost.append(container);
+  } else {
+    messages.append(container);
+  }
+
+  const group = { container, details, list, meta, count: 0, active: 0, failed: 0, bubble: currentAssistantBubble };
+  activeStepToolGroups.set(runId, group);
+  const allGroups = toolRecordGroups.get(runId) || [];
+  allGroups.push(group);
+  toolRecordGroups.set(runId, allGroups);
   return group;
 }
 
@@ -2184,11 +2209,14 @@ function updateToolRecordGroup(group) {
 }
 
 function finishToolRecordGroup(runId, status) {
-  const group = toolRecordGroups.get(runId);
-  if (!group) return;
-  group.active = 0;
-  group.container.dataset.state = status === "error" ? "error" : "done";
-  group.meta.textContent = `${group.count} 项 · ${status === "cancelled" ? "已取消" : status === "error" ? "已中断" : group.failed ? "有失败" : "已完成"}`;
+  activeStepToolGroups.delete(runId);
+  const groups = toolRecordGroups.get(runId);
+  if (!Array.isArray(groups) || !groups.length) return;
+  for (const group of groups) {
+    group.active = 0;
+    group.container.dataset.state = status === "error" ? "error" : "done";
+    group.meta.textContent = `${group.count} 项 · ${status === "cancelled" ? "已取消" : status === "error" ? "已中断" : group.failed ? "有失败" : "已完成"}`;
+  }
 }
 
 function addToolActivity(event) {
@@ -2535,7 +2563,10 @@ function showEvent(event) {
   } else if (event.type === "model.text") {
     const chunk = event.text || "";
     if (!currentAssistantBubble && !chunk.trim()) return;
-    if (!currentAssistantBubble) currentAssistantBubble = addMessage("assistant", "Agent", "");
+    if (!currentAssistantBubble) {
+      activeStepToolGroups.delete(event.run_id || activeRunId || "latest");
+      currentAssistantBubble = addMessage("assistant", "Agent", "");
+    }
     const assistantText = (currentAssistantBubble.dataset.rawText || "") + chunk;
     currentAssistantBubble.dataset.rawText = assistantText;
     setMessageContent(currentAssistantBubble, assistantText, true);
@@ -2943,6 +2974,7 @@ newChatButton.addEventListener("click", () => {
   currentAssistantBubble = null;
   toolCards.clear();
   toolRecordGroups.clear();
+  activeStepToolGroups.clear();
   inlineTodoCards.clear();
   renderExecutionTodos([], 0);
   closePendingApprovals();

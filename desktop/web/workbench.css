@@ -186,6 +186,7 @@ main.chat-app { width: min(920px, calc(100% - 36px)); height: calc(100vh - 100px
 .activity-meta { margin-left: auto; color: #8b95a4; font: 10px var(--mono); }
 .activity-body { padding: 0 11px 10px; color: #687589; font: 10px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .tool-record-group { margin: -9px 0 18px 0; animation: arrive .2s ease-out both; }
+.message-content > .tool-record-group { margin: 8px 0 0 0; }
 .tool-record-group > details { max-width: 680px; border: 1px solid #e3e8f1; border-radius: 11px; background: #fff; }
 .tool-record-summary { display: flex; align-items: center; gap: 8px; padding: 9px 11px; cursor: pointer; color: #58677e; font-size: 10px; list-style: none; }
 .tool-record-summary::-webkit-details-marker { display: none; }
