@@ -36,7 +36,7 @@ from .isolated_copy import EXCLUDED_DIR_NAMES, ISOLATED_ENV_DIRNAME
 DEFAULT_TASK_MODEL_CALLS = 60
 DEFAULT_TASK_TOOL_CALLS = 100
 DEFAULT_TASK_TOKENS = 1_800_000
-DEFAULT_TASK_DURATION_SECONDS = 1800
+DEFAULT_TASK_DURATION_SECONDS = 3600
 
 
 def renew_exhausted_budget_limits(
@@ -62,7 +62,7 @@ def renew_exhausted_budget_limits(
         updated["max_run_tokens"] = used_tokens + 800_000
     used_dur_sec = int((max(0, int(used_duration_ms)) + 999) // 1000)
     if used_dur_sec >= max_dur:
-        updated["max_run_duration_seconds"] = used_dur_sec + 900
+        updated["max_run_duration_seconds"] = used_dur_sec + 1200
     return updated
 
 
