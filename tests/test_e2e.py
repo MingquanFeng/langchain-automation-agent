@@ -761,6 +761,30 @@ def test_long_document_context_clears_old_tools_without_changing_history(
     assert [message.content for message in persisted_tools] == [message.content for message in saved_tools]
 
 
+def test_oversized_latest_tool_edit_preserves_normal_read_in_heavy_write_thread():
+    """长会话中写文件记录本身超过 36k token 时，刚读取的普通只读结果（<60k 字符）不得被误清。"""
+    from agent import graph as graph_mod
+    from langchain_core.messages.utils import count_tokens_approximately
+
+    heavy_code = "const x = 1; // " + ("payload " * 7000)
+    messages = [
+        HumanMessage(content="继续检查项目"),
+        tool_call("write_file", {"path": "a.js", "content": heavy_code}, "w1"),
+        ToolMessage(content="已写入 a.js", name="write_file", tool_call_id="w1"),
+        tool_call("write_file", {"path": "b.js", "content": heavy_code}, "w2"),
+        ToolMessage(content="已写入 b.js", name="write_file", tool_call_id="w2"),
+        tool_call("write_file", {"path": "c.js", "content": heavy_code}, "w3"),
+        ToolMessage(content="已写入 c.js", name="write_file", tool_call_id="w3"),
+        tool_call("list_files", {}, "l1"),
+        ToolMessage(content="main.py\nstatic/index.html\nstatic/app.js", name="list_files", tool_call_id="l1"),
+    ]
+    assert count_tokens_approximately(messages) > 20_000
+    for edit in graph_mod.CONTEXT_EDITING.edits:
+        edit.apply(messages, count_tokens=count_tokens_approximately)
+    assert messages[-1].content == "main.py\nstatic/index.html\nstatic/app.js"
+    assert not (messages[-1].response_metadata or {}).get("context_editing", {}).get("cleared")
+
+
 def test_context_budget_summarizes_old_turns_without_mutating_checkpointer():
     """长会话超出预算时仅压缩本次模型输入，保留系统规则、副作用线索与 Checkpointer 原文。"""
 

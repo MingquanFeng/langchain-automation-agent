@@ -164,6 +164,25 @@ CONTEXT_CLEAR_EXCLUDED_TOOLS = (
     *(name for name, risk in TOOL_RISK_LEVELS.items() if risk != "read_only"),
 )
 
+class _OversizedLatestToolEdit(ClearToolUsesEdit):
+    """仅当最近一条未排除的只读工具结果本身超大（>60k 字符）时才执行 keep=0 清理，避免长任务续跑后误清刚读取的列表或源码。"""
+
+    def apply(self, messages, *, count_tokens):
+        excluded = set(self.exclude_tools)
+        latest_read_only = next(
+            (
+                m for m in reversed(messages)
+                if getattr(m, "type", "") == "tool"
+                and not (getattr(m, "response_metadata", {}) or {}).get("context_editing", {}).get("cleared")
+                and (getattr(m, "name", "") or "") not in excluded
+            ),
+            None,
+        )
+        if latest_read_only is None or len(str(getattr(latest_read_only, "content", "") or "")) < 60_000:
+            return
+        super().apply(messages, count_tokens=count_tokens)
+
+
 CONTEXT_EDITING = ContextEditingMiddleware(
     # edits 接收上下文编辑策略列表。
     edits=[
@@ -174,9 +193,9 @@ CONTEXT_EDITING = ContextEditingMiddleware(
             exclude_tools=CONTEXT_CLEAR_EXCLUDED_TOOLS,
             clear_tool_inputs=False,
         ),
-        ClearToolUsesEdit(
-            # 仅当单条最新结果导致上下文仍超过 36k 时才兜底清理，避免正常写文件后误清刚读取的文件。
-            trigger=36_000,
+        _OversizedLatestToolEdit(
+            # 仅当单条最新只读结果本身超过 60k 字符且总上下文超过 20k 时才兜底清理。
+            trigger=20_000,
             keep=0,
             exclude_tools=CONTEXT_CLEAR_EXCLUDED_TOOLS,
             clear_tool_inputs=False,
