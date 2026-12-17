@@ -76,6 +76,12 @@
 
     <section class="conversation-column" id="conversation">
       <section class="panel chat-panel" aria-label="Agent 聊天">
+        <div class="chat-panel-toolbar">
+          <button type="button" class="rail-drawer-toggle" id="railToggleButton" aria-expanded="false" aria-controls="assistantRail">
+            <span class="rail-drawer-dot" id="railDrawerDot" aria-hidden="true"></span>
+            <span id="railToggleLabel">交付与文件</span>
+          </button>
+        </div>
         <div class="messages empty-state" id="messages" aria-live="polite" aria-relevant="additions text">
           <div class="welcome" id="welcome">
             <img class="welcome-mark" src="./assets/automation-agent-logo.png" alt="" aria-hidden="true">
@@ -112,13 +118,9 @@
         </section>
         <div class="composer-wrap">
           <form class="composer" id="chatForm">
-            <button class="working-directory-button" id="workingDirectoryButton" type="button" aria-label="选择工作目录" title="选择工作目录">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5h6l2 2h9v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path d="M3.5 9h17"/></svg>
-              <span id="workingDirectoryName">工作目录</span>
-            </button>
             <input id="workspaceUploadInput" type="file" multiple hidden>
-            <button class="working-directory-button" id="workspaceUploadButton" type="button" aria-label="导入文件到当前工作区" title="导入文件到当前工作区（支持拖拽）">
-              <span>导入文件</span>
+            <button class="composer-icon-btn" id="workspaceUploadButton" type="button" aria-label="导入文件到当前工作区" title="导入文件到当前工作区（支持拖拽）">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
             </button>
             <span class="working-directory-status" id="workingDirectoryAnnouncement" aria-live="polite"></span>
             <textarea id="messageInput" required rows="2" placeholder="输入你的任务…"></textarea>
@@ -138,7 +140,11 @@
       </section>
     </section>
 
-    <aside class="assistant-rail" aria-label="任务与能力概览">
+    <aside class="assistant-rail" id="assistantRail" aria-label="任务与能力概览">
+      <div class="assistant-rail-drawer-head">
+        <span>任务与交付</span>
+        <button type="button" class="rail-drawer-close" id="railCloseButton" aria-label="收起侧栏">×</button>
+      </div>
       <section class="rail-card task-card" id="taskStatusCard" data-state="idle" aria-live="polite">
         <div class="rail-card-head">
           <h2><span class="task-state-dot" aria-hidden="true"></span>任务状态</h2>
@@ -149,22 +155,6 @@
           <p id="taskStateDescription">随时待命，开始你的任务吧。</p>
         </div>
         <div class="task-progress-track" id="taskProgressTrack" hidden><span></span></div>
-      </section>
-
-      <section class="rail-card execution-todo-card" id="executionTodoCard" aria-labelledby="executionTodoHeading">
-        <div class="rail-card-head">
-          <h2 id="executionTodoHeading">执行清单</h2>
-          <span class="rail-card-meta" id="executionTodoSummary">未创建</span>
-        </div>
-        <p class="execution-todo-empty" id="executionTodoEmpty">复杂任务拆解后，步骤会显示在这里。</p>
-        <details class="plan-permission-preview" id="planPermissionPreview" hidden>
-          <summary id="planPermissionSummary">权限预览</summary>
-          <pre id="planPermissionContent"></pre>
-        </details>
-        <ul class="execution-todo-list" id="executionTodoList" aria-live="polite" aria-relevant="additions text"></ul>
-        <div class="execution-todo-footer" id="executionTodoFooter" hidden>
-          <button type="button" class="execution-todo-btn danger" id="planTerminateBtn">终止后续步骤</button>
-        </div>
       </section>
 
       <section class="rail-card engineering-verify-card" id="engineeringVerifyCard" aria-labelledby="engineeringVerifyHeading">

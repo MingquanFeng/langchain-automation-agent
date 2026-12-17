@@ -166,15 +166,9 @@ const taskStateBadge = $("#taskStateBadge");
 const taskStateDescription = $("#taskStateDescription");
 const taskStateIcon = $("#taskStateIcon");
 const taskProgressTrack = $("#taskProgressTrack");
-const executionTodoCard = $("#executionTodoCard");
-const executionTodoSummary = $("#executionTodoSummary");
-const planPermissionPreview = $("#planPermissionPreview");
-const planPermissionSummary = $("#planPermissionSummary");
-const planPermissionContent = $("#planPermissionContent");
-const executionTodoEmpty = $("#executionTodoEmpty");
-const executionTodoList = $("#executionTodoList");
-const executionTodoFooter = $("#executionTodoFooter");
-const planTerminateBtn = $("#planTerminateBtn");
+const railToggleButton = $("#railToggleButton");
+const railCloseButton = $("#railCloseButton");
+const inlineTodoCards = new Map();
 let currentPlanVersion = 0;
 let currentPlanTodos = [];
 const recentTaskList = $("#recentTaskList");
@@ -361,13 +355,15 @@ function setWorkingDirectory(path, directories) {
   if (changed && historyDialog.open) void loadRunHistory(true);
   savedDirectories = Array.isArray(directories) ? directories : [];
   const directoryName = directoryLabel(currentWorkingDirectory);
-  workingDirectoryName.textContent = directoryName;
-  workingDirectoryButton.title = currentWorkingDirectory
-    ? `工作目录：${currentWorkingDirectory}；点击更改`
-    : "选择工作目录";
-  workingDirectoryButton.setAttribute("aria-label", currentWorkingDirectory
-    ? `选择工作目录，当前为 ${currentWorkingDirectory}`
-    : "选择工作目录");
+  if (workingDirectoryName) workingDirectoryName.textContent = directoryName;
+  if (workingDirectoryButton) {
+    workingDirectoryButton.title = currentWorkingDirectory
+      ? `工作目录：${currentWorkingDirectory}；点击更改`
+      : "选择工作目录";
+    workingDirectoryButton.setAttribute("aria-label", currentWorkingDirectory
+      ? `选择工作目录，当前为 ${currentWorkingDirectory}`
+      : "选择工作目录");
+  }
   workingDirectoryAnnouncement.textContent = currentWorkingDirectory
     ? `当前工作目录：${currentWorkingDirectory}`
     : "尚未收到工作目录信息";
@@ -383,7 +379,6 @@ function setWorkingDirectory(path, directories) {
   void loadArtifacts();
   if (socket?.readyState === WebSocket.OPEN) {
     void recoverInterruptedRepairs();
-    void loadInterruptedTakeovers();
   }
 }
 
@@ -489,6 +484,7 @@ function setTaskState(state, description) {
   taskStateIcon.textContent = stateIcons[state] || "✦";
   taskStateDescription.textContent = description;
   taskProgressTrack.hidden = state !== "running";
+  if (railToggleButton) railToggleButton.dataset.state = state;
 }
 
 function sendPlanAdjust(action, extra = {}) {
@@ -551,20 +547,113 @@ function sendPlanRevoke(reason = "用户在工作台撤销开发计划授权") {
   }));
 }
 
-function renderPlanPermissionPreview(preview) {
+function setRailOpen(open) {
+  const app = document.querySelector("main.chat-app");
+  if (!app) return;
+  app.dataset.railOpen = open ? "true" : "false";
+  railToggleButton?.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+railToggleButton?.addEventListener("click", () => {
+  const isOpen = document.querySelector("main.chat-app")?.dataset.railOpen === "true";
+  setRailOpen(!isOpen);
+});
+
+railCloseButton?.addEventListener("click", () => setRailOpen(false));
+
+function getActiveTodoKey(runId) {
+  return runId || activeRunId || "latest";
+}
+
+function ensureInlineTodoCard(runId) {
+  const key = getActiveTodoKey(runId);
+  let card = inlineTodoCards.get(key);
+  if (card) return card;
+
+  const root = document.createElement("section");
+  root.className = "execution-todo-inline";
+  root.dataset.state = "running";
+
+  const details = document.createElement("details");
+  details.open = true;
+
+  const summary = document.createElement("summary");
+  const dot = document.createElement("span");
+  dot.className = "execution-todo-inline-dot";
+  dot.setAttribute("aria-hidden", "true");
+  const title = document.createElement("span");
+  title.className = "execution-todo-inline-title";
+  title.textContent = "执行清单";
+  const meta = document.createElement("span");
+  meta.className = "execution-todo-inline-meta";
+  const caret = document.createElement("span");
+  caret.className = "execution-todo-inline-caret";
+  caret.setAttribute("aria-hidden", "true");
+  caret.textContent = "▸";
+  summary.append(dot, title, meta, caret);
+
+  const body = document.createElement("div");
+  body.className = "execution-todo-inline-body";
+
+  const preview = document.createElement("details");
+  preview.className = "plan-permission-preview";
+  preview.hidden = true;
+  const previewSummary = document.createElement("summary");
+  previewSummary.textContent = "权限预览";
+  const previewContent = document.createElement("pre");
+  preview.append(previewSummary, previewContent);
+
+  const list = document.createElement("ul");
+  list.className = "execution-todo-list";
+  list.setAttribute("aria-live", "polite");
+  list.setAttribute("aria-relevant", "additions text");
+
+  body.append(preview, list);
+  details.append(summary, body);
+  root.append(details);
+
+  card = { key, root, details, meta, list, preview, previewSummary, previewContent, userToggled: false, hadActive: false };
+  details.addEventListener("toggle", () => {
+    if (card.programmaticToggle) return;
+    card.userToggled = true;
+  });
+  inlineTodoCards.set(key, card);
+
+  const welcome = $("#welcome");
+  if (welcome) {
+    welcome.remove();
+    messages.classList.remove("empty-state");
+  }
+  messages.append(root);
+  scrollToBottom();
+  return card;
+}
+
+function setInlineTodoOpen(card, open) {
+  if (!card) return;
+  card.programmaticToggle = true;
+  card.details.open = Boolean(open);
+  card.programmaticToggle = false;
+}
+
+function renderPlanPermissionPreview(preview, runId = activeRunId) {
+  const key = getActiveTodoKey(runId);
+  const card = inlineTodoCards.get(key);
   if (!preview || typeof preview !== "object" || !Number.isInteger(preview.scope_version)) {
     currentPlanPermissionPreview = null;
-    planPermissionPreview.querySelectorAll(".plan-approve-btn, .plan-revoke-btn").forEach((button) => button.remove());
-    planPermissionPreview.hidden = true;
-    planPermissionContent.textContent = "";
+    if (card) {
+      card.preview.querySelectorAll(".plan-approve-btn, .plan-revoke-btn").forEach((button) => button.remove());
+      card.preview.hidden = true;
+      card.previewContent.textContent = "";
+    }
     return;
   }
   currentPlanPermissionPreview = preview;
+  if (!card) return;
   const commands = (items) => Array.isArray(items) && items.length
     ? items.map((item) => `${(item.argv || []).join(" ")}（${item.cwd || "."}）`).join("；") : "未列明";
   const values = (items) => Array.isArray(items) && items.length ? items.join("、") : "未列明";
   const budget = preview.budget || {};
-  const limit = (value, unit = "") => Number(value) > 0 ? `${value}${unit}` : "未设置";
   const used = budget.used || {};
   const rem = budget.remaining || {};
   const fmtBudget = (label, maxVal, usedVal, remVal, unit = "") => {
@@ -582,7 +671,7 @@ function renderPlanPermissionPreview(preview) {
   const statusLabel = preview.delivery_blocked
     ? "禁止交付"
     : (preview.revoked ? "已撤销" : (preview.approved ? "已授权" : "待授权"));
-  planPermissionSummary.textContent = `权限预览 · 范围 v${preview.scope_version} · ${statusLabel}`;
+  card.previewSummary.textContent = `权限预览 · 范围 v${preview.scope_version} · ${statusLabel}`;
   const lines = [
     `拟写入路径：${values(preview.write_paths)}`,
     `测试脚本：${commands(preview.test_scripts)}`,
@@ -627,8 +716,8 @@ function renderPlanPermissionPreview(preview) {
   if (preview.delivery_blocked) {
     lines.push(`交付状态：已阻止（${preview.delivery_block_reason || "用户跳过了必验步骤，须明确修改需求并重新确认"}）`);
   }
-  planPermissionContent.textContent = lines.join("\n");
-  for (const existingBtn of planPermissionPreview.querySelectorAll(".plan-approve-btn, .plan-revoke-btn")) {
+  card.previewContent.textContent = lines.join("\n");
+  for (const existingBtn of card.preview.querySelectorAll(".plan-approve-btn, .plan-revoke-btn")) {
     existingBtn.remove();
   }
   if (activeRunId && preview.approved && !preview.revoked) {
@@ -639,7 +728,7 @@ function renderPlanPermissionPreview(preview) {
     revokeBtn.addEventListener("click", () => {
       sendPlanRevoke("用户在工作台撤销开发计划授权");
     });
-    planPermissionPreview.append(revokeBtn);
+    card.preview.append(revokeBtn);
   } else if (!preview.approved && !preview.revoked && !preview.delivery_blocked && preview.scope_version > 0) {
     const approveBtn = document.createElement("button");
     approveBtn.type = "button";
@@ -648,57 +737,53 @@ function renderPlanPermissionPreview(preview) {
     approveBtn.addEventListener("click", () => {
       sendPlanApprove(preview.scope_version);
     });
-    planPermissionPreview.append(approveBtn);
+    card.preview.append(approveBtn);
   }
-  planPermissionPreview.hidden = false;
+  card.preview.hidden = false;
 }
 
-planTerminateBtn?.addEventListener("click", () => {
-  sendPlanAdjust("terminate_remaining", { reason: "用户终止后续步骤" });
-});
-
-function renderExecutionTodos(todos, planVersion = currentPlanVersion) {
+function renderExecutionTodos(todos, planVersion = currentPlanVersion, runId = activeRunId) {
   currentPlanVersion = Number.isInteger(planVersion) && planVersion > 0 ? planVersion : 0;
   const executionTodos = Array.isArray(todos)
     ? todos.filter((todo) => todo && typeof todo.content === "string").map((todo) => ({
       id: typeof todo.id === "string" ? todo.id : "",
       content: todo.content,
       status: ["pending", "in_progress", "completed", "failed", "skipped"].includes(todo.status) ? todo.status : "pending",
-      dependsOn: Array.isArray(todo.depends_on || todo.dependsOn) ? (todo.depends_on || todo.dependsOn).filter((id) => typeof id === "string") : [],
-      expectedResult: typeof (todo.expected_result ?? todo.expectedResult) === "string" ? (todo.expected_result ?? todo.expectedResult) : "",
-      actualResult: typeof (todo.actual_result ?? todo.actualResult) === "string" ? (todo.actual_result ?? todo.actualResult) : "",
       reason: typeof todo.reason === "string" ? todo.reason : "",
-      acceptanceItems: Array.isArray(todo.acceptance_items || todo.acceptanceItems) ? (todo.acceptance_items || todo.acceptanceItems).filter((item) =>
-        item && typeof item.id === "string" && typeof item.precondition === "string" &&
-        typeof item.action === "string" && typeof item.expected === "string") : [],
-      candidateFiles: Array.isArray(todo.candidate_files || todo.candidateFiles) ? (todo.candidate_files || todo.candidateFiles).filter((name) => typeof name === "string") : [],
-      requiredCommands: Array.isArray(todo.required_commands || todo.requiredCommands) ? (todo.required_commands || todo.requiredCommands).filter((command) => command && Array.isArray(command.argv) && typeof command.cwd === "string") : [],
-      launchTarget: typeof (todo.launch_target ?? todo.launchTarget) === "string" ? (todo.launch_target ?? todo.launchTarget) : "",
-      acceptanceIds: Array.isArray(todo.acceptance_ids || todo.acceptanceIds) ? (todo.acceptance_ids || todo.acceptanceIds).filter((id) => typeof id === "string") : [],
     }))
     : [];
   currentPlanTodos = executionTodos;
-  executionTodoCard.removeAttribute("data-state");
-  executionTodoList.replaceChildren();
-  executionTodoEmpty.hidden = executionTodos.length > 0;
-  executionTodoEmpty.textContent = executionTodos.length ? "" : "Agent 暂未安排待办步骤。";
-  const hasPending = executionTodos.some((todo) => todo.status === "pending");
-  if (executionTodoFooter) executionTodoFooter.hidden = !(activeRunId && hasPending);
+  const key = getActiveTodoKey(runId);
 
   if (!executionTodos.length) {
-    renderPlanPermissionPreview(null);
-    executionTodoSummary.textContent = "空清单";
+    renderPlanPermissionPreview(null, runId);
+    const existing = inlineTodoCards.get(key);
+    if (existing) {
+      existing.root.remove();
+      inlineTodoCards.delete(key);
+    }
     return;
+  }
+
+  const card = ensureInlineTodoCard(runId);
+  card.list.replaceChildren();
+  const hasActive = executionTodos.some((todo) => todo.status === "pending" || todo.status === "in_progress");
+  const failed = executionTodos.filter((todo) => todo.status === "failed").length;
+  card.root.dataset.state = failed ? "error" : (hasActive ? "running" : "done");
+
+  if (card.hadActive && !hasActive) {
+    card.userToggled = false;
+  }
+  card.hadActive = hasActive;
+  if (!card.userToggled) {
+    setInlineTodoOpen(card, hasActive);
   }
 
   const completed = executionTodos.filter((todo) => todo.status === "completed").length;
   const inProgress = executionTodos.filter((todo) => todo.status === "in_progress").length;
-  const failed = executionTodos.filter((todo) => todo.status === "failed").length;
   const skipped = executionTodos.filter((todo) => todo.status === "skipped").length;
-  const versionPrefix = currentPlanVersion > 0 ? `v${currentPlanVersion} · ` : "";
-  executionTodoSummary.textContent = `${versionPrefix}${completed}/${executionTodos.length} 已完成${inProgress ? ` · ${inProgress} 项进行中` : ""}${failed ? ` · ${failed} 项失败` : ""}${skipped ? ` · ${skipped} 项跳过` : ""}`;
+  card.meta.textContent = `${completed}/${executionTodos.length} 已完成${inProgress ? ` · ${inProgress} 项进行中` : ""}${failed ? ` · ${failed} 项失败` : ""}${skipped ? ` · ${skipped} 项跳过` : ""}`;
 
-  const labels = { pending: "待开始", in_progress: "进行中", completed: "已完成", failed: "失败", skipped: "已跳过" };
   const marks = { pending: "·", in_progress: "↗", completed: "✓", failed: "!", skipped: "–" };
   for (const todo of executionTodos) {
     const item = document.createElement("li");
@@ -711,57 +796,17 @@ function renderExecutionTodos(todos, planVersion = currentPlanVersion) {
     const copy = document.createElement("span");
     copy.className = "execution-todo-copy";
     const content = document.createElement("span");
-    content.textContent = `${todo.id ? `${todo.id} · ` : ""}${todo.content}`;
-    const status = document.createElement("small");
-    status.textContent = [labels[todo.status],
-      todo.dependsOn.length ? `依赖 ${todo.dependsOn.join("、")}` : "",
-      todo.expectedResult ? `预期：${todo.expectedResult}` : "",
-      todo.actualResult ? `结果：${todo.actualResult}` : "",
-      todo.reason ? `原因：${todo.reason}` : "",
-    ].filter(Boolean).join(" · ");
-    copy.append(content, status);
-    const scope = document.createElement("small");
-    scope.textContent = [
-      todo.candidateFiles.length ? `候选文件：${todo.candidateFiles.join("、")}` : "",
-      todo.requiredCommands.length ? `检查：${todo.requiredCommands.map((command) => `${command.argv.join(" ")}（${command.cwd}）`).join("；")}` : "",
-      todo.launchTarget ? `启动目标：${todo.launchTarget}` : "",
-      todo.acceptanceIds.length ? `关联验收：${todo.acceptanceIds.join("、")}` : "",
-    ].filter(Boolean).join(" · ");
-    if (scope.textContent) copy.append(scope);
-    for (const criterion of todo.acceptanceItems) {
-      const detail = document.createElement("small");
-      detail.textContent = `${criterion.id} · ${criterion.required ? "必验" : "可选"} · 前置：${criterion.precondition} · 操作：${criterion.action} · 预期：${criterion.expected}`;
-      copy.append(detail);
-    }
-    if (activeRunId && (todo.status === "pending" || todo.status === "in_progress") && todo.id) {
-      const actions = document.createElement("div");
-      actions.className = "execution-todo-actions";
-      if (todo.status === "pending") {
-        const editBtn = document.createElement("button");
-        editBtn.type = "button";
-        editBtn.className = "execution-todo-btn";
-        editBtn.textContent = "调整";
-        editBtn.addEventListener("click", () => {
-          const nextText = window.prompt(`调整步骤 ${todo.id} 内容：`, todo.content);
-          if (nextText && nextText.trim() && nextText.trim() !== todo.content) {
-            sendPlanAdjust("edit_step", { step_id: todo.id, content: nextText.trim() });
-          }
-        });
-        actions.append(editBtn);
-      }
-      const skipBtn = document.createElement("button");
-      skipBtn.type = "button";
-      skipBtn.className = "execution-todo-btn";
-      skipBtn.textContent = "跳过";
-      skipBtn.addEventListener("click", () => {
-        sendPlanAdjust("skip_step", { step_id: todo.id, reason: "用户跳过此步骤" });
-      });
-      actions.append(skipBtn);
-      copy.append(actions);
+    content.textContent = todo.content;
+    copy.append(content);
+    if (todo.status === "failed" && todo.reason) {
+      const reasonLine = document.createElement("small");
+      reasonLine.textContent = todo.reason;
+      copy.append(reasonLine);
     }
     item.append(mark, copy);
-    executionTodoList.append(item);
+    card.list.append(item);
   }
+  scrollToBottom();
 }
 
 const runStatusLabels = {
@@ -1591,10 +1636,9 @@ async function recoverThread(run, scope = "current") {
     currentAssistantBubble = null;
     toolCards.clear();
     toolRecordGroups.clear();
+    inlineTodoCards.clear();
     closePendingApprovals();
     renderExecutionTodos([], 0);
-    executionTodoSummary.textContent = "未创建";
-    executionTodoEmpty.textContent = "复杂任务拆解后，步骤会显示在这里。";
     messages.replaceChildren();
     messages.classList.remove("empty-state");
 
@@ -1616,8 +1660,10 @@ async function recoverThread(run, scope = "current") {
     if (run.status === "running") addNotice("历史记录仍标记为执行中；打开会话不会重新启动任务。", true);
     // 历史消息和计划快照属于同一会话；恢复时只显示最新持久化版本，避免重复追加步骤。
     if (snapshot.plan && Array.isArray(snapshot.plan.todos)) {
-      renderExecutionTodos(snapshot.plan.todos, snapshot.plan.plan_version);
-      renderPlanPermissionPreview(snapshot.plan.permission_preview);
+      renderExecutionTodos(snapshot.plan.todos, snapshot.plan.plan_version, run.run_id || "history");
+      renderPlanPermissionPreview(snapshot.plan.permission_preview, run.run_id || "history");
+      const historyCard = inlineTodoCards.get(getActiveTodoKey(run.run_id || "history"));
+      if (historyCard) setInlineTodoOpen(historyCard, false);
     }
     const reportPath = extractVerifiedReportPath(run?.output);
     if (reportPath) {
@@ -1770,7 +1816,7 @@ function setBusy(busy) {
   input.disabled = busy;
   newChatButton.disabled = busy;
   // 任务运行期间锁定目录和会话入口，避免同一轮任务跨工作区。
-  workingDirectoryButton.disabled = busy;
+  if (workingDirectoryButton) workingDirectoryButton.disabled = busy;
   sidebarChooseDirectory.disabled = busy;
   document.querySelectorAll(".saved-directory, .directory-menu-trigger, .thread-item").forEach((item) => { item.disabled = busy; });
   pauseButton.classList.toggle("hidden", !busy);
@@ -1963,10 +2009,15 @@ async function loadTakeoverCard(runId) {
   }
 }
 
+function stripVerificationFooter(text) {
+  if (typeof text !== "string") return "";
+  return text.replace(/\n{1,2}\[系统核验\][\s\S]*$/, "").trimEnd();
+}
+
 function setMessageContent(bubble, text, formatted = false) {
   if (formatted) {
     bubble.classList.add("markdown-body");
-    bubble.replaceChildren(renderMarkdown(text));
+    bubble.replaceChildren(renderMarkdown(stripVerificationFooter(text)));
   } else {
     bubble.classList.remove("markdown-body");
     bubble.textContent = text;
@@ -1981,21 +2032,11 @@ function addMessage(role, label, text = "") {
   }
   const row = document.createElement("article");
   row.className = `message ${role}`;
-  const avatar = document.createElement("div");
-  avatar.className = "avatar";
-  if (role === "user") {
-    avatar.textContent = "你";
-  } else {
-    const logo = document.createElement("img");
-    logo.src = "./assets/automation-agent-logo.png";
-    logo.alt = "";
-    avatar.append(logo);
-  }
   const content = document.createElement("div");
   content.className = "message-content";
   const caption = document.createElement("div");
   caption.className = "message-label";
-  caption.textContent = label;
+  caption.textContent = role === "user" ? "" : label;
   const bubble = document.createElement("div");
   bubble.className = "bubble";
   setMessageContent(bubble, text, role === "assistant" && label === "Agent");
@@ -2011,7 +2052,7 @@ function addMessage(role, label, text = "") {
     caption.append(editBtn);
   }
   content.append(caption, bubble);
-  row.append(avatar, content);
+  row.append(content);
   messages.append(row);
   scrollToBottom();
   return bubble;
@@ -2412,8 +2453,12 @@ function showEvent(event) {
   }
   if (event.type === "run.start") {
     activeRunId = event.run_id;
+    currentPlanTodos = [];
+    currentPlanVersion = 0;
     // 授权只在本轮有效。恢复旧计划时，审批按钮必须由新运行的权限快照生成。
-    renderPlanPermissionPreview(event.permission_preview);
+    if (typeof renderPlanPermissionPreview === "function") {
+      renderPlanPermissionPreview(event.permission_preview);
+    }
     if (pendingAutoApproveScopeVersion !== null && event.permission_preview?.scope_version === pendingAutoApproveScopeVersion) {
       const scopeToApprove = pendingAutoApproveScopeVersion;
       pendingAutoApproveScopeVersion = null;
@@ -2442,8 +2487,8 @@ function showEvent(event) {
     setMessageContent(currentAssistantBubble, assistantText, true);
     scrollToBottom();
   } else if (event.type === "plan.updated") {
-    renderExecutionTodos(event.todos, event.plan_version);
-    renderPlanPermissionPreview(event.permission_preview);
+    renderExecutionTodos(event.todos, event.plan_version, event.run_id);
+    renderPlanPermissionPreview(event.permission_preview, event.run_id);
     if (event.actor === "user" && event.summary) {
       addNotice(`计划 v${event.plan_version}：${event.summary}`);
     }
@@ -2464,12 +2509,7 @@ function showEvent(event) {
           renderExecutionTodos(card.todos);
         }
       } else if (event.type === "tool.error") {
-        executionTodoCard.dataset.state = "error";
-        executionTodoSummary.textContent = "同步失败";
-        const reason = event.message || "工具未返回错误详情。";
-        executionTodoEmpty.hidden = false;
-        executionTodoEmpty.textContent = `执行清单同步失败：${reason}`;
-        addNotice(`执行清单同步失败：${reason}`, true);
+        // 模型参数校验失败时会自动重试，不向对话流输出长段原始错误。
       }
       currentAssistantBubble = null;
       return;
@@ -2568,6 +2608,14 @@ function showEvent(event) {
     } else if (event.output) {
       addMessage("assistant", "Agent", event.output);
     }
+    const todoCard = typeof inlineTodoCards !== "undefined" && typeof getActiveTodoKey === "function"
+      ? inlineTodoCards.get(getActiveTodoKey(event.run_id))
+      : null;
+    if (todoCard) {
+      messages.append(todoCard.root);
+      todoCard.userToggled = false;
+      if (typeof setInlineTodoOpen === "function") setInlineTodoOpen(todoCard, false);
+    }
     const repairDone = event.repair_status === "succeeded";
     const repairStopped = Boolean(event.repair_status) && !repairDone;
     const reportCheck = event.report_verification;
@@ -2582,18 +2630,25 @@ function showEvent(event) {
     if (reportCheck?.status === "passed") void loadArtifacts();
     closePendingApprovals();
     activeRunId = null;
-    if (typeof planPermissionPreview !== "undefined") {
-      // 规划轮次正常结束时，保留尚未授权的权限预览，允许用户直接点击「批准范围 vN」发起实施。
-      const keepPending = currentPlanPermissionPreview
+    if (typeof renderPlanPermissionPreview === "function") {
+      // 规划轮次正常结束时，保留尚未授权的权限预览。
+      const keepPending = typeof currentPlanPermissionPreview !== "undefined"
+        && currentPlanPermissionPreview
         && !currentPlanPermissionPreview.approved
         && !currentPlanPermissionPreview.revoked
         && !currentPlanPermissionPreview.delivery_blocked
         && currentPlanPermissionPreview.scope_version > 0
         ? currentPlanPermissionPreview
         : null;
-      renderPlanPermissionPreview(keepPending);
+      renderPlanPermissionPreview(keepPending, event.run_id);
     }
-    if (typeof currentPlanTodos !== "undefined" && currentPlanTodos.length) renderExecutionTodos(currentPlanTodos, currentPlanVersion);
+    if (typeof inlineTodoCards !== "undefined" && typeof getActiveTodoKey === "function"
+      && inlineTodoCards.has(getActiveTodoKey(event.run_id))
+      && typeof currentPlanTodos !== "undefined" && currentPlanTodos.length) {
+      renderExecutionTodos(currentPlanTodos, currentPlanVersion, event.run_id);
+      const doneCard = inlineTodoCards.get(getActiveTodoKey(event.run_id));
+      if (doneCard && typeof setInlineTodoOpen === "function") setInlineTodoOpen(doneCard, false);
+    }
     void loadChecksForChat(event.run_id);
     setBusy(false);
     // run.end 仅表示模型结束本轮，任务是否达成要以答复和工具结果为准。
@@ -2608,11 +2663,9 @@ function showEvent(event) {
     closePendingApprovals();
     activeRunId = null;
     pendingAutoApproveScopeVersion = null;
-    if (typeof planPermissionPreview !== "undefined") {
-      renderPlanPermissionPreview(null);
-    }
+    renderPlanPermissionPreview(null, event.run_id);
     if (Array.isArray(event.todos) && event.todos.length && typeof renderExecutionTodos === "function") {
-      renderExecutionTodos(event.todos, event.plan_version || 0);
+      renderExecutionTodos(event.todos, event.plan_version || 0, event.run_id);
     }
     setBusy(false);
     finishCurrentTask("paused", "任务已在安全边界暂停，可接管查看结果、补充信息或继续。");
@@ -2626,10 +2679,16 @@ function showEvent(event) {
     closePendingApprovals();
     activeRunId = null;
     pendingAutoApproveScopeVersion = null;
-    if (typeof planPermissionPreview !== "undefined") {
-      renderPlanPermissionPreview(null);
+    if (typeof renderPlanPermissionPreview === "function") {
+      renderPlanPermissionPreview(null, event.run_id);
     }
-    if (typeof currentPlanTodos !== "undefined" && currentPlanTodos.length) renderExecutionTodos(currentPlanTodos, currentPlanVersion);
+    if (typeof inlineTodoCards !== "undefined" && typeof getActiveTodoKey === "function"
+      && inlineTodoCards.has(getActiveTodoKey(event.run_id))
+      && typeof currentPlanTodos !== "undefined" && currentPlanTodos.length) {
+      renderExecutionTodos(currentPlanTodos, currentPlanVersion, event.run_id);
+      const cancelCard = inlineTodoCards.get(getActiveTodoKey(event.run_id));
+      if (cancelCard && typeof setInlineTodoOpen === "function") setInlineTodoOpen(cancelCard, false);
+    }
     setBusy(false);
     finishCurrentTask("cancelled", "任务已取消；请先核对已执行操作，再决定后续指令。");
     currentAssistantBubble = null;
@@ -2646,10 +2705,16 @@ function showEvent(event) {
       finishToolRecordGroup(event.run_id || activeRunId, "error");
       closePendingApprovals();
       activeRunId = null;
-      if (typeof planPermissionPreview !== "undefined") {
-        renderPlanPermissionPreview(null);
+      if (typeof renderPlanPermissionPreview === "function") {
+        renderPlanPermissionPreview(null, event.run_id);
       }
-      if (typeof currentPlanTodos !== "undefined" && currentPlanTodos.length) renderExecutionTodos(currentPlanTodos, currentPlanVersion);
+      if (typeof inlineTodoCards !== "undefined" && typeof getActiveTodoKey === "function"
+        && inlineTodoCards.has(getActiveTodoKey(event.run_id))
+        && typeof currentPlanTodos !== "undefined" && currentPlanTodos.length) {
+        renderExecutionTodos(currentPlanTodos, currentPlanVersion, event.run_id);
+        const errCard = inlineTodoCards.get(getActiveTodoKey(event.run_id));
+        if (errCard && typeof setInlineTodoOpen === "function") setInlineTodoOpen(errCard, false);
+      }
       setBusy(false);
       finishCurrentTask("error", "任务未能完成，请查看对话中的错误信息。");
       currentAssistantBubble = null;
@@ -2689,7 +2754,6 @@ function connect() {
       void loadSidebarThreads();
       void loadArtifacts();
       void recoverInterruptedRepairs();
-      void loadInterruptedTakeovers();
       resolve(currentSocket);
     }, { once: true });
     currentSocket.addEventListener("error", () => {
@@ -2825,9 +2889,8 @@ newChatButton.addEventListener("click", () => {
   currentAssistantBubble = null;
   toolCards.clear();
   toolRecordGroups.clear();
+  inlineTodoCards.clear();
   renderExecutionTodos([], 0);
-  executionTodoSummary.textContent = "未创建";
-  executionTodoEmpty.textContent = "复杂任务拆解后，步骤会显示在这里。";
   closePendingApprovals();
   messages.innerHTML = `<div class="welcome" id="welcome"><img class="welcome-mark" src="./assets/automation-agent-logo.png" alt="" aria-hidden="true"><div class="welcome-copy"><h2>你好，我是阿序 <span aria-hidden="true">✦</span></h2><p>你的个人桌面 AI Agent，可以帮你处理本地文件、整理数据和生成通知。</p></div></div>`;
   messages.classList.add("empty-state");
@@ -3847,7 +3910,7 @@ function requestDirectory(path) {
   }
 }
 
-workingDirectoryButton.addEventListener("click", () => {
+workingDirectoryButton?.addEventListener("click", () => {
   if (savedDirectories.length > 1) directoryDialog.showModal();
   else requestDirectory();
 });
