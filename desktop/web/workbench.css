@@ -185,19 +185,25 @@ main.chat-app { width: min(920px, calc(100% - 36px)); height: calc(100vh - 100px
 .activity-tool { color: #45546a; font: 600 10px var(--mono); }
 .activity-meta { margin-left: auto; color: #8b95a4; font: 10px var(--mono); }
 .activity-body { padding: 0 11px 10px; color: #687589; font: 10px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
-.tool-record-group { margin: -9px 0 18px 0; animation: arrive .2s ease-out both; }
-.message-content > .tool-record-group { margin: 8px 0 0 0; }
-.tool-record-group > details { max-width: 680px; border: 1px solid #e3e8f1; border-radius: 11px; background: #fff; }
-.tool-record-summary { display: flex; align-items: center; gap: 8px; padding: 9px 11px; cursor: pointer; color: #58677e; font-size: 10px; list-style: none; }
+.tool-record-group { margin: 2px 0 14px 0; animation: arrive .2s ease-out both; }
+.tool-record-group > details { max-width: 680px; border: none; background: transparent; }
+.tool-record-summary { display: flex; align-items: center; gap: 8px; padding: 6px 4px; cursor: pointer; color: #3d4a5d; font-size: 12px; list-style: none; user-select: none; }
 .tool-record-summary::-webkit-details-marker { display: none; }
-.tool-record-summary::before { content: ""; width: 8px; height: 8px; border-radius: 2px; background: #8291a9; }
-.tool-record-group[data-state="running"] .tool-record-summary::before { background: var(--blue); animation: pulse 1.2s infinite; }
-.tool-record-group[data-state="error"] .tool-record-summary::before { background: var(--amber); }
-.tool-record-title { color: #45546a; font-weight: 650; }
-.tool-record-meta { margin-left: auto; color: #8b95a4; font: 10px var(--mono); }
-.tool-record-list { display: grid; gap: 7px; padding: 0 8px 8px; }
+.tool-record-title { color: #2b3546; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-record-meta { flex: 0 0 auto; color: #8b95a4; font: 11px var(--mono); }
+.tool-record-caret { flex: 0 0 auto; color: #8b95a4; font-size: 11px; transition: transform .15s ease; }
+.tool-record-group > details:not([open]) .tool-record-caret { transform: rotate(-90deg); }
+.tool-record-list { display: grid; gap: 2px; padding: 2px 0 4px 10px; border-left: 1px solid #e6eaf1; margin-left: 4px; }
+.timeline-note { padding: 4px 6px; color: #6c7789; font-size: 12px; line-height: 1.5; }
 .tool-record-list .activity { margin: 0; animation: none; }
-.tool-record-list .activity details { max-width: none; }
+.tool-record-list .activity details { max-width: none; border: none; border-radius: 6px; background: transparent; }
+.tool-record-list .activity details:hover { background: #f5f7fb; }
+.tool-record-list .activity summary { padding: 4px 6px; gap: 7px; font-size: 12px; }
+.tool-record-list .activity summary::before { display: none; }
+.activity-verb { color: #6e798c; font-weight: 500; flex: 0 0 auto; }
+.tool-record-list .activity-tool { color: #2c3749; font: 500 12px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-record-list .activity[data-state="running"] .activity-verb { color: var(--blue); }
+.tool-record-list .activity[data-state="error"] .activity-verb { color: var(--amber); }
 /* 授权卡片单独强调一次具体操作；琥珀色边线表示需要用户判断。 */
 .approval-card { display: flex; flex: 0 1 auto; flex-direction: column; min-height: 0; max-height: 42vh; margin: 0 14px 8px; border: 1px solid #ead9c3; border-left: 3px solid var(--amber); border-radius: 12px; background: #fffdf9; overflow: hidden; }
 .approval-card[hidden] { display: none; }

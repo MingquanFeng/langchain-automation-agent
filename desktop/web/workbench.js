@@ -2162,60 +2162,134 @@ function addNotice(text, tone = "info") {
   return notice;
 }
 
+function formatToolTimelineAction(name, args, state = "running") {
+  const safeArgs = args && typeof args === "object" ? args : {};
+  const shortPath = (p) => {
+    if (typeof p !== "string" || !p.trim()) return "";
+    const parts = p.trim().split("/").filter(Boolean);
+    return parts.length > 2 ? parts.slice(-2).join("/") : p.trim();
+  };
+  let verb = state === "running" ? "Running" : "Executed";
+  let target = name || "tool";
+  if (["read_file", "code_outline", "file_info", "read_json"].includes(name)) {
+    verb = state === "running" ? "Analyzing" : "Analyzed";
+    const p = shortPath(safeArgs.path);
+    const range = Number.isInteger(safeArgs.offset) && Number.isInteger(safeArgs.limit)
+      ? ` #L${safeArgs.offset}-${safeArgs.offset + safeArgs.limit}`
+      : "";
+    target = p ? `${p}${range}` : name;
+  } else if (["edit_file", "edit_files", "write_file", "append_file", "save_json", "restore_file_backup"].includes(name)) {
+    verb = state === "running" ? "Editing" : (name === "write_file" ? "Created" : "Edited");
+    if (name === "edit_files" && Array.isArray(safeArgs.edits) && safeArgs.edits.length) {
+      const first = shortPath(safeArgs.edits[0]?.path);
+      target = safeArgs.edits.length > 1 ? `${first} 等 ${safeArgs.edits.length} 个文件` : (first || name);
+    } else {
+      target = shortPath(safeArgs.path) || name;
+    }
+  } else if (["search_text", "search_files", "list_files", "directory_tree", "inspect_project_entries", "trace_call_path", "analyze_feature_impact"].includes(name)) {
+    verb = state === "running" ? "Searching" : "Searched";
+    const detail = safeArgs.query || safeArgs.pattern || safeArgs.symbol || shortPath(safeArgs.path);
+    target = detail ? `${name} · ${String(detail).slice(0, 48)}` : name;
+  } else if (name === "run_command") {
+    verb = state === "running" ? "Running" : "Ran";
+    const cmd = Array.isArray(safeArgs.argv) ? safeArgs.argv.join(" ") : "";
+    target = cmd ? cmd.slice(0, 72) : "run_command";
+  } else if (name === "run_local_acceptance") {
+    verb = state === "running" ? "Verifying" : "Verified";
+    target = `run_local_acceptance (${safeArgs.case || safeArgs.mode || "auto"})`;
+  } else if (safeArgs.path || safeArgs.query || safeArgs.title) {
+    target = `${name} · ${String(shortPath(safeArgs.path) || safeArgs.query || safeArgs.title).slice(0, 48)}`;
+  }
+  return { verb, target };
+}
+
 function getToolRecordGroup(event) {
   const runId = event.run_id || activeRunId || "latest";
-  const stepGroup = activeStepToolGroups.get(runId);
-  if (stepGroup && (!currentAssistantBubble || stepGroup.bubble === currentAssistantBubble)) {
-    return stepGroup;
-  }
+  let group = toolRecordGroups.get(runId);
+  if (group) return group;
   const container = document.createElement("section");
   container.className = "tool-record-group";
   container.dataset.state = "running";
   const details = document.createElement("details");
+  details.open = true;
   const summary = document.createElement("summary");
   summary.className = "tool-record-summary";
   const title = document.createElement("span");
   title.className = "tool-record-title";
-  title.textContent = "工具调用";
+  title.textContent = "执行过程";
   const meta = document.createElement("span");
   meta.className = "tool-record-meta";
-  meta.textContent = "执行中";
-  summary.append(title, meta);
+  meta.textContent = "进行中";
+  const caret = document.createElement("span");
+  caret.className = "tool-record-caret";
+  caret.setAttribute("aria-hidden", "true");
+  caret.textContent = "⌄";
+  summary.append(title, meta, caret);
   const list = document.createElement("div");
   list.className = "tool-record-list";
   details.append(summary, list);
   container.append(details);
 
-  const attachedHost = currentAssistantBubble?.parentElement;
-  if (attachedHost && attachedHost !== messages) {
-    attachedHost.append(container);
+  const todoCard = typeof inlineTodoCards !== "undefined" ? inlineTodoCards.get(runId) : null;
+  if (todoCard?.root && typeof todoCard.root.after === "function") {
+    todoCard.root.after(container);
   } else {
     messages.append(container);
   }
-
-  const group = { container, details, list, meta, count: 0, active: 0, failed: 0, bubble: currentAssistantBubble };
-  activeStepToolGroups.set(runId, group);
-  const allGroups = toolRecordGroups.get(runId) || [];
-  allGroups.push(group);
-  toolRecordGroups.set(runId, allGroups);
+  group = { container, details, list, title, meta, count: 0, active: 0, failed: 0, startedAt: Date.now(), userToggled: false };
+  details.addEventListener("toggle", () => {
+    if (!group.programmaticToggle) group.userToggled = true;
+  });
+  toolRecordGroups.set(runId, group);
   return group;
+}
+
+function demoteAssistantBubbleToTimeline(runId) {
+  if (!currentAssistantBubble) return;
+  const rawText = (currentAssistantBubble.dataset?.rawText || currentAssistantBubble.textContent || "").trim();
+  const messageEl = typeof currentAssistantBubble.closest === "function"
+    ? currentAssistantBubble.closest(".message")
+    : currentAssistantBubble.parentElement?.parentElement;
+  if (messageEl && typeof messageEl.remove === "function") {
+    messageEl.remove();
+  }
+  currentAssistantBubble = null;
+  if (!rawText) return;
+  const group = getToolRecordGroup({ run_id: runId });
+  const firstLine = rawText.split(/\r?\n/)[0].trim();
+  const shortLine = firstLine.length > 90 ? `${firstLine.slice(0, 89)}…` : firstLine;
+  group.title.textContent = shortLine || "执行过程";
+  const note = document.createElement("div");
+  note.className = "timeline-note";
+  note.textContent = shortLine;
+  if (rawText.length > shortLine.length) {
+    note.title = rawText;
+  }
+  group.list.append(note);
 }
 
 function updateToolRecordGroup(group) {
   group.container.dataset.state = group.active ? "running" : group.failed ? "error" : "done";
+  const elapsedSec = Math.max(0, Math.round((Date.now() - (group.startedAt || Date.now())) / 1000));
+  const timeLabel = elapsedSec >= 60 ? `${Math.floor(elapsedSec / 60)}m ${elapsedSec % 60}s` : `${elapsedSec}s`;
   group.meta.textContent = group.active
-    ? `${group.count} 项 · ${group.active} 项执行中`
-    : `${group.count} 项 · ${group.failed ? "有失败" : "已完成"}`;
+    ? `${group.count} 步 · ${timeLabel}`
+    : `${group.count} 步 · ${timeLabel}${group.failed ? " · 有失败" : ""}`;
 }
 
 function finishToolRecordGroup(runId, status) {
   activeStepToolGroups.delete(runId);
-  const groups = toolRecordGroups.get(runId);
-  if (!Array.isArray(groups) || !groups.length) return;
-  for (const group of groups) {
-    group.active = 0;
-    group.container.dataset.state = status === "error" ? "error" : "done";
-    group.meta.textContent = `${group.count} 项 · ${status === "cancelled" ? "已取消" : status === "error" ? "已中断" : group.failed ? "有失败" : "已完成"}`;
+  const group = toolRecordGroups.get(runId);
+  if (!group) return;
+  group.active = 0;
+  group.container.dataset.state = status === "error" ? "error" : "done";
+  const elapsedSec = Math.max(0, Math.round((Date.now() - (group.startedAt || Date.now())) / 1000));
+  const timeLabel = elapsedSec >= 60 ? `${Math.floor(elapsedSec / 60)}m ${elapsedSec % 60}s` : `${elapsedSec}s`;
+  group.meta.textContent = `${group.count} 步 · ${timeLabel} · ${status === "cancelled" ? "已取消" : status === "error" ? "已中断" : group.failed ? "有失败" : "已完成"}`;
+  if (!group.userToggled) {
+    group.programmaticToggle = true;
+    group.details.open = false;
+    group.programmaticToggle = false;
   }
 }
 
@@ -2225,13 +2299,17 @@ function addToolActivity(event) {
   activity.dataset.state = "running";
   const details = document.createElement("details");
   const summary = document.createElement("summary");
+  const { verb, target } = formatToolTimelineAction(event.name, event.args, "running");
+  const verbEl = document.createElement("span");
+  verbEl.className = "activity-verb";
+  verbEl.textContent = verb;
   const label = document.createElement("span");
   label.className = "activity-tool";
-  label.textContent = event.name || "工具";
+  label.textContent = target;
   const meta = document.createElement("span");
   meta.className = "activity-meta";
-  meta.textContent = "执行中";
-  summary.append(label, meta);
+  meta.textContent = "执行中 ›";
+  summary.append(verbEl, label, meta);
   details.append(summary);
   if (event.args && Object.keys(event.args).length) {
     const args = document.createElement("div");
@@ -2245,8 +2323,13 @@ function addToolActivity(event) {
   group.active++;
   updateToolRecordGroup(group);
   group.list.append(activity);
-  toolCards.set(event.call_id, { activity, details, meta, runId: event.run_id, args: event.args || {}, recordGroup: group });
-  currentAssistantBubble = null;
+  toolCards.set(event.call_id, {
+    activity, details, verbEl, label, meta,
+    name: event.name || "工具",
+    runId: event.run_id,
+    args: event.args || {},
+    recordGroup: group,
+  });
   scrollToBottom();
 }
 
@@ -2578,6 +2661,7 @@ function showEvent(event) {
       addNotice(`计划 v${event.plan_version}：${event.summary}`);
     }
   } else if (event.type === "tool.start") {
+    demoteAssistantBubbleToTimeline(event.run_id);
     if (event.name === "write_todos") {
       // 工具可能因字段校验失败而不更新状态；先暂存，成功回执后再展示。
       toolCards.set(event.call_id, { executionTodo: true, todos: event.args?.todos });
@@ -2603,10 +2687,16 @@ function showEvent(event) {
       addToolActivity(event);
       card = toolCards.get(event.call_id);
     }
-    card.activity.dataset.state = event.type === "tool.error" ? "error" : "done";
+    const finalState = event.type === "tool.error" ? "error" : "done";
+    card.activity.dataset.state = finalState;
+    if (card.verbEl && card.label) {
+      const formatted = formatToolTimelineAction(card.name || event.name, card.args, finalState);
+      card.verbEl.textContent = formatted.verb;
+      card.label.textContent = formatted.target;
+    }
     card.meta.textContent = event.type === "tool.error"
-      ? `失败${event.duration_ms == null ? "" : ` · ${event.duration_ms} ms`}`
-      : `完成 · ${event.duration_ms ?? 0} ms`;
+      ? `失败${event.duration_ms == null ? "" : ` · ${event.duration_ms} ms`} ›`
+      : `${event.duration_ms ?? 0} ms ›`;
     if (card.recordGroup && !card.recordFinished) {
       card.recordFinished = true;
       card.recordGroup.active = Math.max(0, card.recordGroup.active - 1);

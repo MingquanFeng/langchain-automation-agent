@@ -583,7 +583,7 @@ assert.equal(inlineTodoCards.get("run-3").details.open, false);
 
 
 def test_workbench_attaches_tool_groups_to_corresponding_reply_bubble():
-    """每次分段回复触发的工具调用应直接挂载到该段回复卡片内，同一轮不同分段各自独立。"""
+    """过程叙述在工具调用时收敛进统一执行时间线，以单行动作流呈现，仅保留最终答复为独立气泡。"""
     import subprocess
 
     script = r'''
@@ -591,7 +591,7 @@ const fs = require("node:fs");
 const assert = require("node:assert/strict");
 const src = fs.readFileSync("desktop/web/workbench.js", "utf8");
 
-const toolGroupSrc = src.slice(src.indexOf("function getToolRecordGroup(event) {"),
+const toolGroupSrc = src.slice(src.indexOf("function formatToolTimelineAction("),
                                src.indexOf("function renderNextApproval() {"));
 const showEventSrc = src.slice(src.indexOf("function showEvent(event) {"),
                                src.indexOf("function connect() {"));
@@ -617,6 +617,8 @@ function makeEl(tag) {
       }
     },
     replaceChildren(...nodes) { this.children = [...nodes]; },
+    remove() { this.removed = true; },
+    closest() { return this.parentElement?.parentElement || this; },
     querySelectorAll() { return []; },
   };
   return el;
@@ -625,15 +627,18 @@ function makeEl(tag) {
 const messages = makeEl("div");
 messages.classList = { remove() {} };
 const document = { createElement: makeEl };
-const bubbles = [];
+const createdMessages = [];
 function addMessage(_role, _label, _text) {
+  const row = makeEl("article");
+  row.className = "message assistant";
   const content = makeEl("div");
   content.className = "message-content";
   const bubble = makeEl("div");
   bubble.className = "bubble";
   content.append(bubble);
-  messages.append(content);
-  bubbles.push(bubble);
+  row.append(content);
+  messages.append(row);
+  createdMessages.push(row);
   return bubble;
 }
 function setMessageContent(b, t) { b.textContent = t; }
@@ -647,7 +652,7 @@ function finishCurrentTask() {}
 function loadSidebarThreads() {}
 const input = { focus() {} };
 
-let activeRunId = "run-attach";
+let activeRunId = "run-timeline";
 let currentAssistantBubble = null;
 const toolCards = new Map();
 const toolRecordGroups = new Map();
@@ -658,29 +663,32 @@ const engineeringState = { previewCache: new Map(), files: new Map(), lastCheck:
 eval(toolGroupSrc);
 eval(showEventSrc);
 
-// 第 1 段回复 + 并行两次工具调用：应挂载到第 1 段回复所属的 message-content 下
-showEvent({ type: "model.text", run_id: "run-attach", text: "我先查看日志和源码。" });
-showEvent({ type: "tool.start", run_id: "run-attach", call_id: "c1", name: "read_file", args: { path: "a.py" } });
-showEvent({ type: "tool.start", run_id: "run-attach", call_id: "c2", name: "search_text", args: { query: "modal" } });
-showEvent({ type: "tool.end", run_id: "run-attach", call_id: "c1", ok: true, duration_ms: 10 });
-showEvent({ type: "tool.end", run_id: "run-attach", call_id: "c2", ok: true, duration_ms: 15 });
+// 中间叙述 + 并行读/搜工具：中间气泡收敛进时间线，工具显示 Analyzed / Searched
+showEvent({ type: "model.text", run_id: "run-timeline", text: "我先查看日志和源码。" });
+showEvent({ type: "tool.start", run_id: "run-timeline", call_id: "c1", name: "read_file", args: { path: "src/a.py", offset: 1, limit: 50 } });
+showEvent({ type: "tool.start", run_id: "run-timeline", call_id: "c2", name: "search_text", args: { query: "modal" } });
+showEvent({ type: "tool.end", run_id: "run-timeline", call_id: "c1", ok: true, duration_ms: 10 });
+showEvent({ type: "tool.end", run_id: "run-timeline", call_id: "c2", ok: true, duration_ms: 15 });
 
-// 第 2 段回复 + 一次工具调用：应挂载到第 2 段回复所属的 message-content 下
-showEvent({ type: "model.text", run_id: "run-attach", text: "现在修改前端弹窗。" });
-showEvent({ type: "tool.start", run_id: "run-attach", call_id: "c3", name: "edit_file", args: { path: "app.js" } });
-showEvent({ type: "tool.end", run_id: "run-attach", call_id: "c3", ok: true, duration_ms: 20 });
+// 第二段中间叙述 + 编辑工具：同样收敛进同一时间线，工具显示 Edited
+showEvent({ type: "model.text", run_id: "run-timeline", text: "现在修改前端弹窗。" });
+showEvent({ type: "tool.start", run_id: "run-timeline", call_id: "c3", name: "edit_file", args: { path: "web/app.js" } });
+showEvent({ type: "tool.end", run_id: "run-timeline", call_id: "c3", ok: true, duration_ms: 20 });
 
-assert.equal(bubbles.length, 2);
-const groups = toolRecordGroups.get("run-attach");
-assert.equal(groups.length, 2);
-assert.equal(groups[0].container.parentElement, bubbles[0].parentElement);
-assert.equal(groups[0].count, 2);
-assert.equal(groups[1].container.parentElement, bubbles[1].parentElement);
-assert.equal(groups[1].count, 1);
+// 最终答复：无后续工具调用，保留为独立气泡；run.end 时时间线自动折叠
+showEvent({ type: "model.text", run_id: "run-timeline", text: "全部修复已完成。" });
+showEvent({ type: "run.end", run_id: "run-timeline", output: "全部修复已完成。" });
 
-showEvent({ type: "run.end", run_id: "run-attach", output: "全部完成" });
-assert.equal(groups[0].meta.textContent, "2 项 · 已完成");
-assert.equal(groups[1].meta.textContent, "1 项 · 已完成");
+const group = toolRecordGroups.get("run-timeline");
+assert.equal(group.count, 3);
+assert.equal(group.details.open, false);
+assert.equal(createdMessages[0].removed, true);
+assert.equal(createdMessages[1].removed, true);
+assert.equal(createdMessages[2].removed, undefined);
+assert.equal(toolCards.get("c1").verbEl.textContent, "Analyzed");
+assert.ok(toolCards.get("c1").label.textContent.includes("#L1-51"));
+assert.equal(toolCards.get("c2").verbEl.textContent, "Searched");
+assert.equal(toolCards.get("c3").verbEl.textContent, "Edited");
 '''
     subprocess.run(
         ["node", "-e", script], cwd=Path(__file__).resolve().parents[1],
