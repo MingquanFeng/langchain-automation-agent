@@ -72,6 +72,12 @@ def test_p4_change_ledger_tracks_batches_new_files_and_unknown_script_write(tmp_
                             store=store, task_id="task")
     assert "main.py" in review["unknown"]
 
+    # 测试运行时生成的临时 SQLite 数据库不应污染副本差异账本。
+    (root / "tests").mkdir(exist_ok=True)
+    (root / "tests" / "test_todo.db").write_bytes(b"sqlite-temp")
+    snap_with_db = snapshot_copy(root)
+    assert "tests/test_todo.db" not in snap_with_db
+
 
 def test_p4_audit_covers_every_workspace_write_tool():
     """新增文件管理工具时必须进入同一账本扫描入口。"""

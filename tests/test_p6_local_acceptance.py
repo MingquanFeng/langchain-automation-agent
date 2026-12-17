@@ -375,3 +375,192 @@ def test_p64_port_occupied_timeout_build_failure_and_cleanup_incomplete(tmp_path
     assert parsed["cleanup"]["cleanup_complete"] is False
     assert ctx.plan_state.delivery_blocked is True
     assert "未完成" in ctx.plan_state.delivery_block_reason
+
+
+def test_p65_generic_web_todo_kanban_e2e_and_report_linkage(tmp_path: Path, monkeypatch) -> None:
+    """通用 Web 应用（如 FastAPI + SQLite + static/index.html 待办看板）应跑通真实浏览器 E2E 并关联交付报告。"""
+    from agent import acceptance_runner as acc_mod
+    from agent.context import AgentContext, run_context_scope
+    from agent.tools import acceptance as acc_tool_mod, files as files_mod
+    from agent.workspace import workspace_scope
+    from runtime.storage import RuntimeStore
+
+    # 1. 正向：FastAPI + SQLite + static/index.html 待办看板
+    todo_ok = tmp_path / "todo_ok"
+    (todo_ok / "static").mkdir(parents=True)
+    (todo_ok / "main.py").write_text(
+        """
+import sqlite3
+from pathlib import Path
+from fastapi import FastAPI
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+
+DB_PATH = Path(__file__).resolve().parent / "todo.db"
+
+def _init_db():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS todos (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL)")
+
+_init_db()
+app = FastAPI()
+
+class TodoIn(BaseModel):
+    title: str
+
+@app.get("/")
+def index():
+    return FileResponse(Path(__file__).resolve().parent / "static" / "index.html")
+
+@app.get("/api/todos")
+def list_todos():
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute("SELECT id, title FROM todos ORDER BY id").fetchall()
+    return [{"id": r[0], "title": r[1]} for r in rows]
+
+@app.post("/api/todos")
+def create_todo(item: TodoIn):
+    with sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute("INSERT INTO todos (title) VALUES (?)", (item.title,))
+        conn.commit()
+        return {"id": cur.lastrowid, "title": item.title}
+""".strip() + "\n",
+        encoding="utf-8",
+    )
+    (todo_ok / "static" / "index.html").write_text(
+        """<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>待办看板</title></head>
+<body>
+  <h1>个人待办看板</h1>
+  <form id="todo-form">
+    <input id="todo-input" type="text" placeholder="输入待办" required />
+    <button type="submit">添加</button>
+  </form>
+  <ul id="todo-list"></ul>
+  <script>
+    async function loadTodos() {
+      const res = await fetch('/api/todos');
+      const items = await res.json();
+      document.getElementById('todo-list').innerHTML = items.map(i => `<li>${i.title}</li>`).join('');
+    }
+    document.getElementById('todo-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const input = document.getElementById('todo-input');
+      await fetch('/api/todos', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({title: input.value}),
+      });
+      input.value = '';
+      await loadTodos();
+    });
+    loadTodos();
+  </script>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+
+    ok_report = acc_mod.run_local_acceptance_suite(
+        acc_mod.AcceptanceInstanceSpec(project_root=todo_ok, mode="auto"),
+    )
+    assert ok_report["preflight"]["detected_case"] == "generic_web"
+    assert ok_report["passed"] is True
+    assert ok_report["api_result"]["passed"] is True
+    assert ok_report["web_result"]["passed"] is True
+    assert ok_report["web_result"]["checks"]["web_e2e_interaction"]["actual"]["persisted_after_reload"] is True
+    assert "initial_page" in ok_report["web_result"]["screenshots"]
+    assert "interaction_passed" in ok_report["web_result"]["screenshots"]
+    assert ok_report["cleanup"]["process_exited"] is True
+    assert ok_report["cleanup"]["port_released"] is True
+    assert ok_report["cleanup"]["browser_closed"] is True
+
+    # 2. 通过 run_local_acceptance 工具调用，验证必验项、截图归档与交付报告状态联动
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    store.initialize()
+    ctx = AgentContext(
+        task_name="p65-todo-report",
+        trigger="api",
+        run_id="run-p65",
+        thread_id="thread-p65",
+        allow_write=True,
+        workspace=str(todo_ok),
+        runtime_store=store,
+    )
+    ctx.plan_state.apply_model_todos([
+        {
+            "id": "s_web",
+            "content": "启动待办看板并完成真实浏览器交互验收",
+            "status": "in_progress",
+            "acceptance_target": "local_web",
+            "acceptance_items": [
+                {
+                    "id": "AC_WEB",
+                    "precondition": "待办看板服务已就绪",
+                    "action": "在浏览器输入待办并提交，刷新页面核对持久化",
+                    "expected": "新增待办渲染在页面且刷新后保留，零前端报错",
+                    "required": True,
+                }
+            ],
+        }
+    ])
+    task_id = ctx.persist_plan_version(actor="model", action="write_todos", summary="待办看板计划")
+    monkeypatch.setattr(files_mod, "SANDBOX", todo_ok.resolve())
+    with workspace_scope(todo_ok), run_context_scope(ctx):
+        tool_raw = acc_tool_mod.run_local_acceptance.invoke({"case": "auto", "cwd": "."})
+    tool_parsed = json.loads(tool_raw)
+    assert tool_parsed["passed"] is True
+    assert tool_parsed["detected_case"] == "generic_web"
+
+    checks = store.list_acceptance_checks(task_id, workspace=str(todo_ok))
+    assert len(checks) == 1
+    assert checks[0]["acceptance_id"] == "AC_WEB"
+    assert checks[0]["status"] == "passed"
+    assert checks[0]["effective_passed"] is True
+
+    shots = store.list_task_screenshots(task_id, workspace=str(todo_ok))
+    assert shots and all(s["acceptance_id"] == "AC_WEB" and s["status"] == "archived" for s in shots)
+
+    archived_report = store.get_task_report(task_id, workspace=str(todo_ok))
+    assert archived_report is not None
+    assert archived_report["sync_state"] == "acceptance_passed"
+    assert archived_report["report"]["acceptance_items"][0]["status"] == "passed"
+
+    # 3. 负向：提交按钮抛 JS 异常且不渲染条目，必须判失败并释放端口
+    todo_broken = tmp_path / "todo_broken"
+    todo_broken.mkdir()
+    (todo_broken / "main.py").write_text(
+        """
+from pathlib import Path
+from fastapi import FastAPI
+from fastapi.responses import FileResponse
+
+app = FastAPI()
+
+@app.get("/")
+def index():
+    return FileResponse(Path(__file__).resolve().parent / "index.html")
+""".strip() + "\n",
+        encoding="utf-8",
+    )
+    (todo_broken / "index.html").write_text(
+        """<!doctype html>
+<html><body>
+  <h1>坏掉的待办</h1>
+  <input id="inp" type="text" />
+  <button id="btn" type="button" onclick="throw new Error('broken-submit')">添加</button>
+</body></html>
+""",
+        encoding="utf-8",
+    )
+    broken_report = acc_mod.run_local_acceptance_suite(
+        acc_mod.AcceptanceInstanceSpec(project_root=todo_broken, mode="auto"),
+    )
+    assert broken_report["passed"] is False
+    assert broken_report["web_result"]["passed"] is False
+    assert broken_report["web_result"]["checks"]["web_e2e_interaction"]["passed"] is False
+    assert broken_report["web_result"]["checks"]["no_runtime_errors"]["passed"] is False
+    assert "failure_scene" in broken_report["web_result"]["screenshots"]
+    assert broken_report["cleanup"]["cleanup_complete"] is True

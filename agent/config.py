@@ -488,7 +488,7 @@ class RuntimeConfig:
     # ------------------------
 
     # 模型调用次数上限。
-    # 默认 30 次。
+    # 默认 60 次（兼顾从零全栈开发多轮上下文与防死循环）。
     #
     # 注意：
     # graph.py 中使用 thread_limit 时，
@@ -496,7 +496,7 @@ class RuntimeConfig:
     # 并不是单次 invoke 的调用次数。
     max_model_calls: int = field(
         default_factory=lambda: int(
-            _env("MAX_MODEL_CALLS", "30")
+            _env("MAX_MODEL_CALLS", "60")
         )
     )
 

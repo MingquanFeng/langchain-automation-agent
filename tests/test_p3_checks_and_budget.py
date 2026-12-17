@@ -572,3 +572,93 @@ def test_task_duration_excludes_approval_wait_and_renews_on_resume():
     )
     assert renewed["max_run_duration_seconds"] >= 1200
     assert renewed["max_model_calls"] == 30  # 未耗尽的维度保持原上限
+
+
+def test_fullstack_budget_calibration_and_web_acceptance_matching():
+    """从零全栈开发默认预算应覆盖多轮上下文重传，同时保留超限熔断与验收项匹配能力。"""
+    import pytest
+    from agent.context import AgentContext
+    from agent.middleware.custom import RunBudgetExceededError, TimingMiddleware
+    from agent.verification import (
+        DEFAULT_TASK_MODEL_CALLS,
+        DEFAULT_TASK_TOKENS,
+        DEFAULT_TASK_TOOL_CALLS,
+        calibrated_task_budget_limits,
+        match_local_acceptance_to_ids,
+        renew_exhausted_budget_limits,
+    )
+
+    assert DEFAULT_TASK_TOKENS >= 1_800_000
+    assert DEFAULT_TASK_MODEL_CALLS >= 60
+    assert DEFAULT_TASK_TOOL_CALLS >= 100
+
+    limits = calibrated_task_budget_limits()
+    assert limits["max_run_tokens"] >= 1_800_000
+    assert limits["max_model_calls"] >= 60
+    assert limits["max_tool_calls"] >= 100
+
+    # 70 万 Token 在新默认预算下不应中途暂停，但超过上限仍必须熔断
+    ctx_ok = AgentContext(run_id="r-fs1", dev_task_id="t-fs1")
+    ctx_ok.metrics.record_model({"input_tokens": 680_000, "output_tokens": 20_000, "total_tokens": 700_000}, 100)
+    TimingMiddleware._enforce_hard_budget(ctx_ok)
+
+    ctx_over = AgentContext(run_id="r-fs2", dev_task_id="t-fs2")
+    ctx_over.metrics.record_model({"input_tokens": 1_750_000, "output_tokens": 50_000, "total_tokens": 1_800_000}, 100)
+    with pytest.raises(RunBudgetExceededError, match="Token 预算已用尽"):
+        TimingMiddleware._enforce_hard_budget(ctx_over)
+
+    renewed = renew_exhausted_budget_limits(
+        limits,
+        used_model_calls=limits["max_model_calls"],
+        used_tool_calls=limits["max_tool_calls"],
+        used_tokens=limits["max_run_tokens"],
+        used_duration_ms=limits["max_run_duration_seconds"] * 1000,
+    )
+    assert renewed["max_run_tokens"] >= limits["max_run_tokens"] + 800_000
+    assert renewed["max_model_calls"] >= limits["max_model_calls"] + 20
+
+    # 验证 run_local_acceptance 结果能精准关联到前端/端到端必验项而不误关联纯后端 pytest 项
+    todos = [
+        {
+            "id": "s3",
+            "content": "运行后端单元测试",
+            "required_commands": [{"argv": ["pytest", "-q"], "cwd": "."}],
+            "acceptance_items": [{"id": "AC_API", "precondition": "p", "action": "pytest", "expected": "e", "required": True}],
+        },
+        {
+            "id": "s5",
+            "content": "启动待办看板服务并完成浏览器端到端交互验收",
+            "acceptance_target": "local_web",
+            "acceptance_items": [{"id": "AC_WEB", "precondition": "p", "action": "browser", "expected": "e", "required": True}],
+        },
+        {
+            "id": "s6",
+            "content": "收尾并核对端口与服务进程释放",
+            "candidate_files": ["DELIVERY_REPORT.md"],
+            "acceptance_items": [{"id": "AC_CLEANUP", "precondition": "p", "action": "检查验收所用端口与服务进程", "expected": "端口已释放", "required": True}],
+        },
+    ]
+    assert match_local_acceptance_to_ids(todos, "generic_web") == [
+        ("AC_WEB", "s5", True),
+        ("AC_CLEANUP", "s6", True),
+    ]
+
+    # 写入纯文档/交付报告（如 DELIVERY_REPORT.md）不应使已通过的代码/浏览器验收项失效为 stale
+    from agent.middleware.events import EventBridgeMiddleware
+
+    ctx_doc = AgentContext(run_id="r-doc", dev_task_id="t-doc")
+    ctx_doc.plan_state.apply_model_todos(todos)
+    ctx_doc.plan_state.record_acceptance_evidence(
+        acceptance_id="AC_CLEANUP",
+        step_id="s6",
+        required=True,
+        code_digest="abc",
+        cwd=".",
+        argv=["run_local_acceptance"],
+        exit_code=0,
+        status="passed",
+        summary="ok",
+    )
+    EventBridgeMiddleware._invalidate_acceptance_after_change(ctx_doc, ["DELIVERY_REPORT.md"])
+    rec = next(v for v in ctx_doc.plan_state.acceptance_checks.values() if v["acceptance_id"] == "AC_CLEANUP")
+    assert rec["status"] == "passed"

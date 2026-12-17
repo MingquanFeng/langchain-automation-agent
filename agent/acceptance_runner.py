@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -272,6 +273,21 @@ def verify_loopback_sandbox_connection(
     return True, ""
 
 
+def _has_frontend_entry(project_root: Path, main_text: str) -> bool:
+    """判断项目是否包含前端页面入口（根目录或常见静态/模板目录的 index.html 或 HTML 路由）。"""
+    for rel in (
+        "index.html",
+        "static/index.html",
+        "frontend/index.html",
+        "web/index.html",
+        "public/index.html",
+        "templates/index.html",
+    ):
+        if (project_root / rel).is_file():
+            return True
+    return any(tok in main_text for tok in ("HTMLResponse", "FileResponse", "StaticFiles", "Jinja2Templates"))
+
+
 def _detect_project_case(project_root: Path, requested_mode: str) -> tuple[str, str]:
     """识别受测项目支持的启动方式、就绪接口与样本类型。"""
     main_py = project_root / "main.py"
@@ -279,6 +295,7 @@ def _detect_project_case(project_root: Path, requested_mode: str) -> tuple[str, 
         return "", "未找到可启动的服务入口 `main.py`。"
     main_text = main_py.read_text(encoding="utf-8", errors="replace")
     has_index = (project_root / "index.html").is_file()
+    has_frontend = _has_frontend_entry(project_root, main_text)
     if requested_mode == "python_api":
         if "/events" in main_text:
             return "dates", ""
@@ -286,14 +303,14 @@ def _detect_project_case(project_root: Path, requested_mode: str) -> tuple[str, 
             return "history", ""
         return "generic_api", ""
     if requested_mode == "web_e2e":
-        if not has_index:
-            return "", "请求执行 Web 端到端验收，但项目目录缺少 `index.html`。"
-        return "history" if "/runs" in main_text else "generic_web", ""
+        if not has_frontend:
+            return "", "请求执行 Web 端到端验收，但项目目录缺少前端页面入口（如 `index.html`）。"
+        return ("history" if (has_index and "/runs" in main_text) else "generic_web"), ""
     if has_index and "/runs" in main_text:
         return "history", ""
-    if "/events" in main_text:
+    if "/events" in main_text and not has_frontend:
         return "dates", ""
-    if has_index:
+    if has_frontend:
         return "generic_web", ""
     return "generic_api", ""
 
@@ -830,6 +847,217 @@ def verify_history_web_acceptance(
     return {"passed": all_passed, "checks": checks, "screenshots": screenshots}
 
 
+def verify_generic_web_acceptance(
+    url: str,
+    client: httpx.Client,
+    *,
+    screenshot_dir: Path,
+    browser_executable: str | None,
+    phase: str = "verify",
+    context: AgentContext | None = None,
+    cleanup_out: AcceptanceCleanupStatus | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """对通用 Web 应用执行本地接口基线与真实浏览器端到端交互验收。"""
+    from playwright.sync_api import sync_playwright
+
+    screenshot_dir.mkdir(parents=True, exist_ok=True)
+    api_checks: dict[str, dict[str, Any]] = {}
+    root_resp = client.get("/")
+    doc_resp = client.get("/openapi.json")
+    root_text = root_resp.text if root_resp.status_code == 200 else ""
+    api_checks["root_page"] = {
+        "passed": root_resp.status_code == 200 and bool(root_text.strip()),
+        "expected": {"status": 200, "non_empty": True},
+        "actual": {"status": root_resp.status_code, "length": len(root_text)},
+    }
+    api_checks["openapi_ready"] = {
+        "passed": doc_resp.status_code == 200,
+        "expected": {"status": 200},
+        "actual": {"status": doc_resp.status_code},
+    }
+    api_result = {
+        "passed": all(item["passed"] for item in api_checks.values()),
+        "checks": api_checks,
+    }
+
+    web_checks: dict[str, dict[str, Any]] = {}
+    screenshots: dict[str, str] = {}
+    page_errors: list[str] = []
+    console_errors: list[str] = []
+    http_5xx: list[str] = []
+
+    browser = None
+    try:
+        with sync_playwright() as pw:
+            launch_kwargs: dict[str, Any] = {}
+            if browser_executable:
+                launch_kwargs["executable_path"] = browser_executable
+            browser = pw.chromium.launch(**launch_kwargs)
+            if cleanup_out is not None:
+                cleanup_out.browser_closed = False
+            try:
+                page = browser.new_page(service_workers="block")
+                page.set_default_timeout(3500)
+                page.on("pageerror", lambda err: page_errors.append(redact_sensitive_text(str(err))[:200]))
+                page.on(
+                    "console",
+                    lambda msg: console_errors.append(redact_sensitive_text(msg.text)[:200])
+                    if msg.type == "error"
+                    else None,
+                )
+                page.on(
+                    "response",
+                    lambda resp: http_5xx.append(f"{resp.status} {resp.url}")
+                    if resp.status >= 500
+                    else None,
+                )
+                # 严格限定浏览器仅访问本次本地实例，阻断外部请求。
+                page.route("**/*", lambda r: r.continue_() if r.request.url.startswith(url.rstrip("/") + "/") else r.abort())
+
+                check_cancelled(context)
+                page.goto(url, wait_until="domcontentloaded")
+                page.wait_for_timeout(300)
+
+                body_text = page.locator("body").inner_text().strip()
+                interactive_loc = page.locator("button, input, select, textarea, a[href], [role='button']")
+                interactive_count = interactive_loc.count()
+                if not body_text and interactive_count == 0:
+                    fail_shot = screenshot_dir / "failure_empty_page.png"
+                    page.screenshot(path=str(fail_shot))
+                    screenshots["failure_empty_page"] = str(fail_shot)
+                    web_checks["non_empty_render"] = {
+                        "passed": False,
+                        "expected": {"min_text_or_controls": 1},
+                        "actual": {"body_chars": 0, "controls": 0, "reason": "页面渲染为空"},
+                    }
+                    return api_result, {"passed": False, "checks": web_checks, "screenshots": screenshots}
+
+                web_checks["non_empty_render"] = {
+                    "passed": True,
+                    "expected": {"min_text_or_controls": 1},
+                    "actual": {"body_chars": len(body_text), "controls": interactive_count},
+                }
+                shot_init = screenshot_dir / "initial_page.png"
+                page.screenshot(path=str(shot_init))
+                screenshots["initial_page"] = str(shot_init)
+
+                # 通用端到端交互探测：优先探测表单输入+提交，其次探测可见非破坏性控件。
+                check_cancelled(context)
+                text_inputs = page.locator(
+                    "input[type='text']:visible, input:not([type]):visible, input[type='search']:visible, textarea:visible"
+                )
+                action_btn = page.locator("form button[type='submit']:visible, button[type='submit']:visible").first
+                if action_btn.count() == 0:
+                    action_btn = page.locator(
+                        "button:visible"
+                    ).filter(has_text=re.compile(r"添加|新增|创建|保存|提交|Add|Create|Submit", re.I)).first
+                if action_btn.count() == 0:
+                    action_btn = page.locator("button:visible").first
+
+                if text_inputs.count() > 0 and action_btn.count() > 0:
+                    marker = f"AXU-E2E-{uuid.uuid4().hex[:6]}"
+                    for idx in range(min(text_inputs.count(), 4)):
+                        inp = text_inputs.nth(idx)
+                        if idx == 0:
+                            inp.fill(marker)
+                        elif inp.get_attribute("required") is not None and not inp.input_value().strip():
+                            inp.fill("e2e-note")
+                    action_btn.click()
+                    page.wait_for_timeout(450)
+                    after_text = page.locator("body").inner_text()
+                    if marker not in after_text:
+                        page.wait_for_timeout(450)
+                        after_text = page.locator("body").inner_text()
+
+                    if marker in after_text:
+                        shot_created = screenshot_dir / "interaction_created.png"
+                        page.screenshot(path=str(shot_created))
+                        screenshots["interaction_created"] = str(shot_created)
+
+                        page.reload(wait_until="domcontentloaded")
+                        page.wait_for_timeout(300)
+                        persisted = marker in page.locator("body").inner_text()
+
+                        # 若存在可见复选框或筛选下拉，顺便做一次非破坏性状态交互
+                        checkbox = page.locator("input[type='checkbox']:visible").first
+                        if checkbox.count() > 0:
+                            checkbox.click()
+                            page.wait_for_timeout(200)
+
+                        web_checks["web_e2e_interaction"] = {
+                            "passed": True,
+                            "expected": {"marker_rendered": marker},
+                            "actual": {"marker_rendered": True, "persisted_after_reload": persisted},
+                        }
+                    else:
+                        fail_shot = screenshot_dir / "failure_scene.png"
+                        page.screenshot(path=str(fail_shot))
+                        screenshots["failure_scene"] = str(fail_shot)
+                        web_checks["web_e2e_interaction"] = {
+                            "passed": False,
+                            "expected": {"marker_rendered": marker},
+                            "actual": {
+                                "marker_rendered": False,
+                                "page_errors": page_errors[:3],
+                                "http_5xx": http_5xx[:3],
+                            },
+                        }
+                elif interactive_count > 0:
+                    safe_btn = page.locator("button:visible").first
+                    if safe_btn.count() > 0:
+                        safe_btn.click()
+                        page.wait_for_timeout(250)
+                    web_checks["web_e2e_interaction"] = {
+                        "passed": len(page_errors) == 0 and len(http_5xx) == 0,
+                        "expected": {"interactive_without_errors": True},
+                        "actual": {"controls": interactive_count, "page_errors": len(page_errors), "http_5xx": len(http_5xx)},
+                    }
+                else:
+                    web_checks["web_e2e_interaction"] = {
+                        "passed": True,
+                        "expected": {"mode": "no_interactive_controls"},
+                        "actual": {"mode": "no_interactive_controls"},
+                    }
+
+                runtime_ok = len(page_errors) == 0 and len(http_5xx) == 0
+                web_checks["no_runtime_errors"] = {
+                    "passed": runtime_ok,
+                    "expected": {"page_errors": 0, "http_5xx": 0},
+                    "actual": {
+                        "page_errors": page_errors[:5],
+                        "http_5xx": http_5xx[:5],
+                        "console_errors": console_errors[:3],
+                    },
+                }
+                all_web_ok = all(item["passed"] for item in web_checks.values())
+                final_name = (
+                    "reverify_passed.png"
+                    if (all_web_ok and phase == "reverify")
+                    else ("interaction_passed.png" if all_web_ok else "failure_scene.png")
+                )
+                final_shot = screenshot_dir / final_name
+                page.screenshot(path=str(final_shot))
+                screenshots[final_name.removesuffix(".png")] = str(final_shot)
+            finally:
+                try:
+                    browser.close()
+                finally:
+                    if cleanup_out is not None:
+                        cleanup_out.browser_closed = True
+    except TaskCancelledError:
+        raise
+    except Exception as exc:
+        if "web_e2e_interaction" not in web_checks:
+            web_checks["browser_session"] = {
+                "passed": False,
+                "expected": "独立浏览器会话成功完成",
+                "actual": redact_sensitive_text(f"{type(exc).__name__}: {exc}")[:400],
+            }
+
+    all_passed = all(item["passed"] for item in web_checks.values())
+    return api_result, {"passed": all_passed, "checks": web_checks, "screenshots": screenshots}
+
+
 # ============================================================
 # 6. 统一受控验收入口
 # ============================================================
@@ -894,6 +1122,19 @@ def run_local_acceptance_suite(
                 )
                 report["web_result"] = web_res
                 report["passed"] = web_res["passed"]
+            elif case == "generic_web":
+                api_res, web_res = verify_generic_web_acceptance(
+                    url,
+                    client,
+                    screenshot_dir=screenshot_dir,
+                    browser_executable=preflight.get("browser_path"),
+                    phase=spec.phase,
+                    context=context,
+                    cleanup_out=cleanup,
+                )
+                report["api_result"] = api_res
+                report["web_result"] = web_res
+                report["passed"] = bool(api_res["passed"] and web_res["passed"])
             else:
                 doc_resp = client.get("/openapi.json")
                 report["api_result"] = {

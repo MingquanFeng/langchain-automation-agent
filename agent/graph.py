@@ -290,8 +290,8 @@ LIMITS = [
     # ------------------------
 
     ToolCallLimitMiddleware(
-        # 单次运行最多调用 50 次工具，跨轮总次数由 dev_tasks 预算控制。
-        run_limit=50,
+        # 单次运行最多调用 100 次工具，跨轮总次数由 dev_tasks 预算控制。
+        run_limit=100,
     ),
 ]
 

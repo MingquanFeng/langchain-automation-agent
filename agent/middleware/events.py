@@ -82,6 +82,7 @@ from ..verification import (
     compute_code_and_config_digest,
     extract_failed_test_ids,
     extract_failure_behavior,
+    is_tracked_code_or_config,
     match_command_to_acceptance_ids,
     resolve_affected_acceptance_ids,
 )
@@ -795,8 +796,11 @@ class EventBridgeMiddleware(AgentMiddleware):
         """P5.2：代码或关键配置变更后，将相关或全部必验项证据置为待复验。"""
         if ctx is None or not hasattr(ctx, "plan_state"):
             return
+        tracked_paths = [p for p in changed_paths if is_tracked_code_or_config(p)]
+        if not tracked_paths:
+            return
         todos = ctx.plan_state.snapshot().get("todos", [])
-        affected_ids, all_required = resolve_affected_acceptance_ids(todos, changed_paths)
+        affected_ids, all_required = resolve_affected_acceptance_ids(todos, tracked_paths)
         reason = "源码或关键配置已修改，原验证结果已失效，须重新验证。"
         ctx.plan_state.mark_acceptance_stale(
             acceptance_ids=affected_ids or None,

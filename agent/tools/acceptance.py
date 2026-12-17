@@ -101,6 +101,51 @@ def run_local_acceptance(
         ws = str(getattr(ctx, "workspace", "") or "")
         if dev_task_id and store is not None and ws:
             from ..task_delivery import archive_acceptance_screenshots, build_and_archive_task_report
+            from ..verification import compute_code_and_config_digest, match_local_acceptance_to_ids
+
+            detected_case = str((report.get("preflight") or {}).get("detected_case") or case)
+            todos = ctx.plan_state.snapshot().get("todos", []) if hasattr(ctx, "plan_state") else []
+            matches = match_local_acceptance_to_ids(todos, detected_case)
+            primary_acc_id = next((acc_id for acc_id, _, req in matches if req), matches[0][0])
+
+            if spec.phase != "preflight" and not report.get("blocked"):
+                code_digest, _ = compute_code_and_config_digest(project_root)
+                passed = bool(report.get("passed"))
+                acc_status = "passed" if passed else "failed"
+                acc_argv = ["run_local_acceptance", f"--case={detected_case}", f"--phase={spec.phase}"]
+                acc_summary = redact_sensitive_text(
+                    f"受控本地验收（{detected_case}/{spec.phase}）："
+                    f"{'通过' if passed else '未通过'}"
+                    + (f"（{report['blocked_reason']}）" if report.get("blocked_reason") else "")
+                )
+                for acc_id, step_id, required in matches:
+                    if hasattr(ctx, "plan_state") and ctx.plan_state is not None:
+                        ctx.plan_state.record_acceptance_evidence(
+                            acceptance_id=acc_id,
+                            step_id=step_id,
+                            required=required,
+                            code_digest=code_digest,
+                            cwd=cwd,
+                            argv=acc_argv,
+                            exit_code=0 if passed else 1,
+                            status=acc_status,
+                            summary=acc_summary,
+                        )
+                    if hasattr(store, "record_acceptance_check"):
+                        store.record_acceptance_check(
+                            task_id=dev_task_id,
+                            run_id=getattr(ctx, "run_id", "") or "",
+                            call_id=f"acc-{detected_case}-{spec.phase}",
+                            acceptance_id=acc_id,
+                            step_id=step_id,
+                            required=required,
+                            code_digest=code_digest,
+                            cwd=cwd,
+                            argv=acc_argv,
+                            exit_code=0 if passed else 1,
+                            status=acc_status,
+                            summary=acc_summary,
+                        )
 
             archive_acceptance_screenshots(
                 store,
@@ -108,6 +153,7 @@ def run_local_acceptance(
                 run_id=getattr(ctx, "run_id", "") or "",
                 workspace=ws,
                 acceptance_report=report,
+                acceptance_id=primary_acc_id,
             )
             build_and_archive_task_report(store, task_id=dev_task_id, workspace=ws)
 

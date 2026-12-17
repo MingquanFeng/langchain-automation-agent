@@ -17,6 +17,19 @@ from .redaction import redact_sensitive_text
 
 
 _SKIP_DIRS = EXCLUDED_DIR_NAMES | {ISOLATED_ENV_DIRNAME}
+_SKIP_SUFFIXES = (
+    ".sqlite",
+    ".sqlite3",
+    ".db",
+    ".sqlite-wal",
+    ".sqlite-shm",
+    ".sqlite3-wal",
+    ".sqlite3-shm",
+    ".db-wal",
+    ".db-shm",
+    ".pyc",
+    ".pyo",
+)
 _MAX_FILES = 20_000
 _MAX_DIFF_BYTES = 1_000_000
 # LangGraph 可并行执行同一轮工具；扫描与写入必须按副本串行，避免读到半成品。
@@ -42,6 +55,8 @@ def snapshot_copy(root: str | Path) -> dict[str, str]:
         if path.is_symlink():
             raise ValueError(f"副本出现符号链接：{rel.as_posix()}")
         if not path.is_file():
+            continue
+        if path.name.lower().endswith(_SKIP_SUFFIXES):
             continue
         if len(result) >= _MAX_FILES:
             raise ValueError("副本文件过多，无法完成完整差异核对")

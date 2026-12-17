@@ -29,13 +29,13 @@ from .isolated_copy import EXCLUDED_DIR_NAMES, ISOLATED_ENV_DIRNAME
 # 1. P0 校准的任务总预算初值与剩余量计算（P5.4）
 # ============================================================
 
-# 依据 evals/results/complex-baseline-2026-12-13.md 校准：
-# - P0 真实模型 6 次单轮 Token 范围 176,741 ~ 306,711（均值 252,827），桌面实测 247,281；
-# - 桌面端含审批总耗时 128s，模型调用平均 30~45s；
-# - 保留已有安全限额（MAX_MODEL_CALLS=30、ToolCallLimit=50），为开发任务提供显式非零预算初值。
-DEFAULT_TASK_MODEL_CALLS = 30
-DEFAULT_TASK_TOOL_CALLS = 50
-DEFAULT_TASK_TOKENS = 600_000
+# 依据 evals/results/complex-baseline-2026-12-13.md 与从零全栈开发实测校准：
+# - 早期 P0 较小任务单轮均值约 25 万 Token，而从零全栈开发因多轮工具调用累计重传上下文，
+#   往往在 s4/s5 自然超过 60 万 Token；
+# - 提高默认任务级预算初值与续期增量，同时保留模型/工具调用上限、时长上限与 3 轮修复熔断。
+DEFAULT_TASK_MODEL_CALLS = 60
+DEFAULT_TASK_TOOL_CALLS = 100
+DEFAULT_TASK_TOKENS = 1_800_000
 DEFAULT_TASK_DURATION_SECONDS = 1800
 
 
@@ -55,14 +55,14 @@ def renew_exhausted_budget_limits(
     max_dur = int(updated.get("max_run_duration_seconds") or DEFAULT_TASK_DURATION_SECONDS)
 
     if used_model_calls >= max_model:
-        updated["max_model_calls"] = used_model_calls + 15
+        updated["max_model_calls"] = used_model_calls + 20
     if used_tool_calls >= max_tool:
-        updated["max_tool_calls"] = used_tool_calls + 25
+        updated["max_tool_calls"] = used_tool_calls + 40
     if isinstance(used_tokens, int) and used_tokens >= max_tokens:
-        updated["max_run_tokens"] = used_tokens + 300_000
+        updated["max_run_tokens"] = used_tokens + 800_000
     used_dur_sec = int((max(0, int(used_duration_ms)) + 999) // 1000)
     if used_dur_sec >= max_dur:
-        updated["max_run_duration_seconds"] = used_dur_sec + 600
+        updated["max_run_duration_seconds"] = used_dur_sec + 900
     return updated
 
 
@@ -474,6 +474,97 @@ def match_command_to_acceptance_ids(
         for acc_id in acc_ids:
             matches.append((acc_id, step_id, required_map.get(acc_id, False)))
     return matches, bool(matches)
+
+
+_WEB_ACCEPTANCE_KEYWORDS = (
+    "浏览器",
+    "端到端",
+    "页面",
+    "界面",
+    "交互",
+    "前端",
+    "看板",
+    "待办",
+    "验收",
+    "playwright",
+    "e2e",
+    "web",
+    "ui",
+    "run_local_acceptance",
+    "本地服务",
+    "端口",
+    "服务进程",
+    "释放",
+)
+
+
+def match_local_acceptance_to_ids(
+    todos: list[dict[str, Any]],
+    detected_case: str,
+) -> list[tuple[str, str, bool]]:
+    """将受控本地验收（run_local_acceptance）结果关联到计划中的验收项。
+
+    优先匹配显式声明了 `acceptance_target` 的步骤；若未声明，则匹配无 `required_commands`
+    或语义指向浏览器/Web/本地服务验收的 `acceptance_items`。
+    """
+    required_map: dict[str, bool] = {}
+    for step in todos:
+        for crit in (step.get("acceptance_items") or []):
+            if isinstance(crit, dict) and isinstance(crit.get("id"), str) and crit["id"].strip():
+                required_map[crit["id"].strip()] = bool(crit.get("required", True))
+
+    def _collect_step_matches(step: dict[str, Any]) -> list[tuple[str, str, bool]]:
+        step_id = str(step.get("id") or "").strip()
+        acc_ids = [
+            str(a).strip()
+            for a in (step.get("acceptance_ids") or [])
+            if isinstance(a, str) and a.strip()
+        ]
+        for crit in (step.get("acceptance_items") or []):
+            if isinstance(crit, dict) and isinstance(crit.get("id"), str) and crit["id"].strip():
+                cid = crit["id"].strip()
+                if cid not in acc_ids:
+                    acc_ids.append(cid)
+        return [(acc_id, step_id, required_map.get(acc_id, True)) for acc_id in acc_ids]
+
+    target_matches: list[tuple[str, str, bool]] = []
+    semantic_matches: list[tuple[str, str, bool]] = []
+    for step in todos:
+        if not isinstance(step, dict):
+            continue
+        step_matches = _collect_step_matches(step)
+        if not step_matches:
+            continue
+        if str(step.get("acceptance_target") or "").strip():
+            target_matches.extend(step_matches)
+            continue
+        has_cmds = bool(step.get("required_commands"))
+        text_blob = " ".join([
+            str(step.get("content") or ""),
+            *[
+                " ".join([
+                    str(c.get("action") or ""),
+                    str(c.get("expected") or ""),
+                ])
+                for c in (step.get("acceptance_items") or [])
+                if isinstance(c, dict)
+            ],
+        ]).lower()
+        if not has_cmds or any(kw in text_blob for kw in _WEB_ACCEPTANCE_KEYWORDS):
+            semantic_matches.extend(step_matches)
+
+    chosen = [*target_matches, *semantic_matches]
+    if chosen:
+        deduped: list[tuple[str, str, bool]] = []
+        seen: set[str] = set()
+        for acc_id, step_id, req in chosen:
+            if acc_id not in seen:
+                seen.add(acc_id)
+                deduped.append((acc_id, step_id, req))
+        return deduped
+    if detected_case == "history":
+        return [("H01", "", False)]
+    return [("local_acceptance", "", False)]
 
 
 def resolve_affected_acceptance_ids(
