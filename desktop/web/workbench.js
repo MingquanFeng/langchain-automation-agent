@@ -479,11 +479,14 @@ function setConnection(state, label) {
 function setTaskState(state, description) {
   const stateLabels = { idle: "空闲中", connecting: "连接中", running: "执行中", pausing: "正在暂停", paused: "已暂停", cancelling: "正在取消", done: "本轮结束", cancelled: "已取消", error: "需检查" };
   const stateIcons = { idle: "✦", connecting: "◌", running: "↗", pausing: "◌", paused: "Ⅱ", cancelling: "◌", done: "✓", cancelled: "Ⅱ", error: "!" };
-  taskStatusCard.dataset.state = state;
-  taskStateBadge.textContent = stateLabels[state] || "空闲中";
-  taskStateIcon.textContent = stateIcons[state] || "✦";
-  taskStateDescription.textContent = description;
-  taskProgressTrack.hidden = state !== "running";
+  if (taskStatusCard) taskStatusCard.dataset.state = state;
+  if (taskStateBadge) {
+    taskStateBadge.textContent = stateLabels[state] || "空闲中";
+    taskStateBadge.dataset.state = state;
+  }
+  if (taskStateIcon) taskStateIcon.textContent = stateIcons[state] || "✦";
+  if (taskStateDescription) taskStateDescription.textContent = description;
+  if (taskProgressTrack) taskProgressTrack.hidden = state !== "running";
   if (railToggleButton) railToggleButton.dataset.state = state;
 }
 
@@ -1643,10 +1646,56 @@ async function recoverThread(run, scope = "current") {
     messages.classList.remove("empty-state");
 
     const historyMessages = Array.isArray(snapshot.messages) ? snapshot.messages : [];
+    const historyPlans = Array.isArray(snapshot.plans) && snapshot.plans.length
+      ? snapshot.plans
+      : (snapshot.plan && Array.isArray(snapshot.plan.todos) ? [snapshot.plan] : []);
+    const usedPlans = new Set();
+
+    const renderHistoryPlanForTurn = (userText, hasTodoSignal, isLastTurn) => {
+      let matchedIndex = -1;
+      const trimmedUser = (userText || "").trim();
+      if (trimmedUser) {
+        matchedIndex = historyPlans.findIndex((p, idx) => !usedPlans.has(idx) && (p.run_instruction || "").trim() === trimmedUser);
+      }
+      if (matchedIndex === -1 && hasTodoSignal) {
+        matchedIndex = historyPlans.findIndex((_, idx) => !usedPlans.has(idx));
+      }
+      if (matchedIndex === -1 && isLastTurn && historyPlans.length === 1 && !usedPlans.has(0)) {
+        matchedIndex = 0;
+      }
+      if (matchedIndex === -1) return;
+      usedPlans.add(matchedIndex);
+      const planItem = historyPlans[matchedIndex];
+      if (!planItem || !Array.isArray(planItem.todos) || !planItem.todos.length) return;
+      const planKey = planItem.run_id || `history-${matchedIndex}`;
+      renderExecutionTodos(planItem.todos, planItem.plan_version, planKey);
+      if (isLastTurn) {
+        renderPlanPermissionPreview(planItem.permission_preview, planKey);
+      }
+      const historyCard = inlineTodoCards.get(getActiveTodoKey(planKey));
+      if (historyCard) setInlineTodoOpen(historyCard, false);
+    };
+
+    const turns = [];
     for (const message of historyMessages) {
-      if (message.role === "user") addMessage("user", "你", message.content || "");
-      else addMessage("assistant", message.role === "tool" ? `工具 · ${message.name || "调用"}` : "Agent", message.content || "");
+      if (message.role === "user" || !turns.length) {
+        turns.push({ userText: message.role === "user" ? (message.content || "") : "", messages: [message], hasTodo: false });
+      } else {
+        const curTurn = turns[turns.length - 1];
+        curTurn.messages.push(message);
+        if ((message.role === "tool" && message.name === "write_todos")
+          || (message.role === "assistant" && typeof message.content === "string" && message.content.includes("write_todos("))) {
+          curTurn.hasTodo = true;
+        }
+      }
     }
+    turns.forEach((turn, idx) => {
+      for (const message of turn.messages) {
+        if (message.role === "user") addMessage("user", "你", message.content || "");
+        else addMessage("assistant", message.role === "tool" ? `工具 · ${message.name || "调用"}` : "Agent", message.content || "");
+      }
+      renderHistoryPlanForTurn(turn.userText, turn.hasTodo, idx === turns.length - 1);
+    });
     if (!historyMessages.length) {
       addMessage("user", "你", run.instruction || "（没有任务指令）");
       if (run.output) addMessage("assistant", "Agent", run.output);
@@ -1658,13 +1707,17 @@ async function recoverThread(run, scope = "current") {
     if (run.status === "interrupted") addNotice("这次运行在服务重启时中断；当前展示的是已保存内容。已执行操作不会回滚。", true);
     if (run.status === "cancelled") addNotice("这次运行已取消；已执行操作不会回滚，请先核对成果再继续。", true);
     if (run.status === "running") addNotice("历史记录仍标记为执行中；打开会话不会重新启动任务。", true);
-    // 历史消息和计划快照属于同一会话；恢复时只显示最新持久化版本，避免重复追加步骤。
-    if (snapshot.plan && Array.isArray(snapshot.plan.todos)) {
-      renderExecutionTodos(snapshot.plan.todos, snapshot.plan.plan_version, run.run_id || "history");
-      renderPlanPermissionPreview(snapshot.plan.permission_preview, run.run_id || "history");
-      const historyCard = inlineTodoCards.get(getActiveTodoKey(run.run_id || "history"));
+    // 若仍有未匹配到具体轮次的计划快照，按时间顺序补挂在末尾并折叠。
+    historyPlans.forEach((planItem, idx) => {
+      if (usedPlans.has(idx) || !planItem || !Array.isArray(planItem.todos) || !planItem.todos.length) return;
+      const planKey = planItem.run_id || `history-${idx}`;
+      renderExecutionTodos(planItem.todos, planItem.plan_version, planKey);
+      if (idx === historyPlans.length - 1) {
+        renderPlanPermissionPreview(planItem.permission_preview, planKey);
+      }
+      const historyCard = inlineTodoCards.get(getActiveTodoKey(planKey));
       if (historyCard) setInlineTodoOpen(historyCard, false);
-    }
+    });
     const reportPath = extractVerifiedReportPath(run?.output);
     if (reportPath) {
       const notice = addNotice(`已记录报告成果：${reportPath}`);
@@ -1706,6 +1759,7 @@ async function clearRunHistory() {
 }
 
 function renderRecentTasks() {
+  if (!recentTaskList) return;
   recentTaskList.replaceChildren();
   if (!recentTasks.length) {
     const empty = document.createElement("li");

@@ -179,12 +179,8 @@ CONTEXT_EDITING = ContextEditingMiddleware(
             keep=1,
             exclude_tools=CONTEXT_CLEAR_EXCLUDED_TOOLS,
 
-            # 清理旧工具内容时，
-            # 同时清理对应的工具输入参数。
-            #
-            # 对于输入参数较大的工具，
-            # 可以进一步减少上下文占用。
-            clear_tool_inputs=True,
+            # 保留工具输入参数（只读工具参数极短），避免历史中大量 args={} 诱导模型模仿发出空参数调用。
+            clear_tool_inputs=False,
         ),
         ClearToolUsesEdit(
             # 单条最新工具结果本身过大时，最后也清理它，
@@ -192,7 +188,7 @@ CONTEXT_EDITING = ContextEditingMiddleware(
             trigger=20_000,
             keep=0,
             exclude_tools=CONTEXT_CLEAR_EXCLUDED_TOOLS,
-            clear_tool_inputs=True,
+            clear_tool_inputs=False,
         ),
     ]
 )

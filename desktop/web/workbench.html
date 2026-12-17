@@ -140,22 +140,14 @@
       </section>
     </section>
 
-    <aside class="assistant-rail" id="assistantRail" aria-label="任务与能力概览">
+    <aside class="assistant-rail" id="assistantRail" aria-label="交付与文件">
       <div class="assistant-rail-drawer-head">
-        <span>任务与交付</span>
-        <button type="button" class="rail-drawer-close" id="railCloseButton" aria-label="收起侧栏">×</button>
-      </div>
-      <section class="rail-card task-card" id="taskStatusCard" data-state="idle" aria-live="polite">
-        <div class="rail-card-head">
-          <h2><span class="task-state-dot" aria-hidden="true"></span>任务状态</h2>
+        <span>交付与文件</span>
+        <div style="display:flex;align-items:center;gap:6px;">
           <span class="task-state-badge" id="taskStateBadge">空闲中</span>
+          <button type="button" class="rail-drawer-close" id="railCloseButton" aria-label="收起侧栏">×</button>
         </div>
-        <div class="task-state-copy">
-          <span class="task-state-icon" id="taskStateIcon" aria-hidden="true">✦</span>
-          <p id="taskStateDescription">随时待命，开始你的任务吧。</p>
-        </div>
-        <div class="task-progress-track" id="taskProgressTrack" hidden><span></span></div>
-      </section>
+      </div>
 
       <section class="rail-card engineering-verify-card" id="engineeringVerifyCard" aria-labelledby="engineeringVerifyHeading">
         <div class="rail-card-head">
@@ -178,15 +170,6 @@
         <ul class="engineering-file-list" id="engineeringFileList" aria-live="polite"></ul>
       </section>
 
-      <section class="rail-card recent-card" id="recentTasks">
-        <div class="rail-card-head">
-          <h2>最近任务</h2>
-          <span class="rail-card-meta">本次运行</span>
-        </div>
-        <ul class="recent-task-list" id="recentTaskList" aria-live="polite">
-          <li class="recent-empty">完成的任务会显示在这里</li>
-        </ul>
-      </section>
       <section class="rail-card artifact-card" aria-labelledby="artifactHeading">
         <div class="rail-card-head">
           <h2 id="artifactHeading">成果文件</h2>

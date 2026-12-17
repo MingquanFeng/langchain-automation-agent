@@ -208,6 +208,77 @@ def _command_result(ctx: object, call_id: str, result: Any) -> dict[str, Any] | 
 # 2. 辅助函数
 # ============================================================
 
+_TOOL_SCHEMA_CACHE: dict[str, Any] | None = None
+
+
+def _get_tool_schema_info(name: str, request: Any = None) -> tuple[list[tuple[str, str, str]], dict[str, Any]]:
+    """提取工具必填字段及最小示例参数，供空参/校验失败时生成自愈提示。"""
+    global _TOOL_SCHEMA_CACHE
+    tool = getattr(request, "tool", None)
+    if tool is None and name:
+        if _TOOL_SCHEMA_CACHE is None:
+            try:
+                from ..tools import ALL_TOOLS
+                _TOOL_SCHEMA_CACHE = {t.name: t for t in ALL_TOOLS}
+            except Exception:
+                _TOOL_SCHEMA_CACHE = {}
+        tool = _TOOL_SCHEMA_CACHE.get(name)
+    schema = getattr(tool, "args_schema", None)
+    model_fields = getattr(schema, "model_fields", None) if schema is not None else None
+    if not isinstance(model_fields, dict):
+        return [], {}
+    required: list[tuple[str, str, str]] = []
+    example: dict[str, Any] = {}
+    for fname, finfo in model_fields.items():
+        if not (hasattr(finfo, "is_required") and finfo.is_required()):
+            continue
+        ann = getattr(finfo, "annotation", Any)
+        type_name = getattr(ann, "__name__", None) or str(ann).replace("typing.", "")
+        desc = (getattr(finfo, "description", None) or "").strip()
+        required.append((fname, type_name, desc))
+        if ann is int:
+            example[fname] = 1
+        elif ann is bool:
+            example[fname] = True
+        elif "list" in type_name.lower():
+            example[fname] = []
+        else:
+            example[fname] = f"<{fname}>"
+    return required, example
+
+
+def _is_schema_validation_error(args: dict[str, Any], raw_error: str) -> bool:
+    """判断错误是否源于空参数或工具入参 Schema 校验失败。"""
+    text = (raw_error or "").casefold()
+    if "error invoking tool" in text and (
+        "field required" in text or "validation error" in text or "input should be" in text
+    ):
+        return True
+    if not args and ("field required" in text or "validation error" in text):
+        return True
+    return False
+
+
+def _format_missing_args_guidance(name: str, args: dict[str, Any], raw_error: str, request: Any = None) -> str:
+    """将英文 Pydantic 校验报错改写为带必填字段与 JSON 示例的中文自愈引导。"""
+    import json
+
+    required, example = _get_tool_schema_info(name, request)
+    lines = [f"工具 `{name}` 参数校验失败（传入参数为空 `{{}}` 或缺少必填字段），本次未执行。"]
+    if required:
+        fields_desc = "、".join(
+            f"`{fname}` ({ftype})" + (f"：{desc[:40]}" if desc else "")
+            for fname, ftype, desc in required[:6]
+        )
+        lines.append(f"必填参数：{fields_desc}。")
+        if example:
+            lines.append(f"最小示例：{json.dumps(example, ensure_ascii=False)}")
+    elif raw_error:
+        lines.append(f"校验详情：{' '.join(raw_error.split())[:220]}")
+    lines.append("请补全上述必填参数后重试；若不需要该工具，请改用 `list_files`、`read_file` 或 `run_command` 等工具继续下一步。")
+    return "\n".join(lines)
+
+
 def _preview(result: Any) -> str:
     """从工具执行结果里取一段文本预览。
 
@@ -274,8 +345,13 @@ class EventBridgeMiddleware(AgentMiddleware):
         if ctx is not None:
             max_total = getattr(ctx, "max_consecutive_tool_failures", 5)
             max_same = getattr(ctx, "max_same_tool_failures", 3)
+            max_schema = getattr(ctx, "max_consecutive_schema_errors", 8)
             if max_total > 0 and getattr(ctx, "consecutive_tool_failures", 0) >= max_total:
                 msg = f"本轮工具已连续失败 {ctx.consecutive_tool_failures} 次，触发防死循环熔断；请停止调用工具并向用户说明当前阻塞点。"
+                self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": msg})
+                return ToolMessage(content=msg, name=name, tool_call_id=call_id, status="error")
+            if max_schema > 0 and getattr(ctx, "consecutive_schema_errors", 0) >= max_schema:
+                msg = f"本轮工具参数校验已连续失败 {ctx.consecutive_schema_errors} 次，触发防死循环熔断；请停止调用工具并向用户说明当前阻塞点。"
                 self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": msg})
                 return ToolMessage(content=msg, name=name, tool_call_id=call_id, status="error")
             if max_same > 0 and getattr(ctx, "last_failed_tool", "") == name and getattr(ctx, "same_tool_failures", 0) >= max_same:
@@ -468,13 +544,26 @@ class EventBridgeMiddleware(AgentMiddleware):
 
         backup_ids = getattr(ctx, "edit_backup_ids", {}).pop(call_id, None)
         if getattr(result, "status", None) == "error":
-            self._record_plan_receipt(ctx, name, ok=False, message=str(getattr(result, "content", "")))
-            self._record_tool_failure(ctx, name)
+            raw_err = str(getattr(result, "content", ""))
+            if _is_schema_validation_error(args, raw_err):
+                guided_err = _format_missing_args_guidance(name, args, raw_err, request)
+                result = (
+                    result.model_copy(update={"content": guided_err})
+                    if hasattr(result, "model_copy")
+                    else ToolMessage(content=guided_err, name=name, tool_call_id=call_id, status="error")
+                )
+                self._record_plan_receipt(ctx, name, ok=False, message=guided_err)
+                self._record_schema_error(ctx, name)
+                err_msg = guided_err
+            else:
+                self._record_plan_receipt(ctx, name, ok=False, message=raw_err)
+                self._record_tool_failure(ctx, name)
+                err_msg = raw_err
             self._emit({
                 "type": "tool.error",
                 "name": name,
                 "call_id": call_id,
-                "message": redact_sensitive_text(str(getattr(result, "content", ""))),
+                "message": redact_sensitive_text(err_msg),
                 "duration_ms": duration_ms,
                 "command_result": command_result,
                 **_repair_payload(session),
@@ -533,12 +622,25 @@ class EventBridgeMiddleware(AgentMiddleware):
         ctx.last_failed_tool = name
 
     @staticmethod
+    def _record_schema_error(ctx: object | None, name: str) -> None:
+        """空参/Schema 校验失败仅计入单工具失败与独立校验上限，避免提前锁死其他有效工具。"""
+        if ctx is None:
+            return
+        if hasattr(ctx, "consecutive_schema_errors"):
+            ctx.consecutive_schema_errors += 1
+        if hasattr(ctx, "same_tool_failures"):
+            ctx.same_tool_failures = (ctx.same_tool_failures + 1) if getattr(ctx, "last_failed_tool", "") == name else 1
+            ctx.last_failed_tool = name
+
+    @staticmethod
     def _reset_tool_failures(ctx: object | None) -> None:
         if ctx is None or not hasattr(ctx, "consecutive_tool_failures"):
             return
         ctx.consecutive_tool_failures = 0
         ctx.same_tool_failures = 0
         ctx.last_failed_tool = ""
+        if hasattr(ctx, "consecutive_schema_errors"):
+            ctx.consecutive_schema_errors = 0
 
     def _check_single_attempt_quota(self, ctx: object | None, name: str, call_id: str) -> ToolMessage | None:
         """强制单次命令或单次依赖安装的原子调用上限。"""

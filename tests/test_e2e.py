@@ -749,7 +749,8 @@ def test_long_document_context_clears_old_tools_without_changing_history(
     }
     assert model_calls["todo-1"]["args"]["todos"][0]["id"] == "classify"
     assert model_calls["write-1"]["args"]["path"] == "approved.txt"
-    assert model_calls["read-0"]["args"] == {}
+    # 保留只读工具入参（clear_tool_inputs=False），避免历史中 args={} 诱导模型发出空参数调用
+    assert model_calls["read-0"]["args"] == {"path": "document-0.md"}
     saved_tools = [message for message in result["messages"] if isinstance(message, ToolMessage)]
     assert [message.content for message in saved_tools] == [
         "当前清单：归类文档进行中", "已审批写入 approved.txt", *originals,

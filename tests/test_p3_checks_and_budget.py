@@ -662,3 +662,70 @@ def test_fullstack_budget_calibration_and_web_acceptance_matching():
     EventBridgeMiddleware._invalidate_acceptance_after_change(ctx_doc, ["DELIVERY_REPORT.md"])
     rec = next(v for v in ctx_doc.plan_state.acceptance_checks.values() if v["acceptance_id"] == "AC_CLEANUP")
     assert rec["status"] == "passed"
+
+
+def test_empty_args_schema_error_self_healing_and_isolated_circuit_breaker(tmp_path):
+    """空参数校验失败应返回中文必填字段与示例引导，不污染全局执行熔断计数，同时保留单工具与校验上限熔断。"""
+    from agent import graph as graph_mod
+    from agent.middleware.events import EventBridgeMiddleware
+
+    # 上下文清理不应把历史只读工具入参抹成 {}，避免诱导模型模仿空参数调用
+    for edit_rule in graph_mod.CONTEXT_EDITING.edits:
+        assert edit_rule.clear_tool_inputs is False
+
+    ctx = AgentContext(workspace=tmp_path.resolve())
+    eb = EventBridgeMiddleware()
+
+    def _schema_err_handler(req):
+        name = req.tool_call["name"]
+        return ToolMessage(
+            content=f"Error invoking tool '{name}' with kwargs {{}} with error:\n query: Field required\n Please fix the error and try again.",
+            name=name,
+            tool_call_id=req.tool_call["id"],
+            status="error",
+        )
+
+    def _ok_handler(req):
+        return ToolMessage(content="ok", name=req.tool_call["name"], tool_call_id=req.tool_call["id"])
+
+    # 交替调用不同搜索工具传空参共 5 次（不超过单工具 3 次），应给出中文参数引导且不触发全局 5 次熔断
+    for i, tool_name in enumerate(["search_text", "search_files", "search_text", "search_files", "search_text"]):
+        req = SimpleNamespace(
+            tool_call={"name": tool_name, "id": f"s{i}", "args": {}},
+            runtime=SimpleNamespace(context=ctx, store=None),
+        )
+        res = eb.wrap_tool_call(req, _schema_err_handler)
+        assert res.status == "error"
+        assert "参数校验失败" in res.content
+        assert "`query`" in res.content
+        assert "最小示例" in res.content
+
+    assert ctx.consecutive_tool_failures == 0
+    assert ctx.consecutive_schema_errors == 5
+
+    # 此时同一批里的有效工具（如 list_files）仍可正常执行并清空校验失败计数
+    ok_req = SimpleNamespace(
+        tool_call={"name": "list_files", "id": "ok1", "args": {}},
+        runtime=SimpleNamespace(context=ctx, store=None),
+    )
+    ok_res = eb.wrap_tool_call(ok_req, _ok_handler)
+    assert getattr(ok_res, "status", None) != "error"
+    assert ctx.consecutive_schema_errors == 0
+    assert ctx.same_tool_failures == 0
+
+    # 同一工具连续 3 次空参数后，第 4 次仍触发单工具防死循环熔断
+    for i in range(3):
+        req = SimpleNamespace(
+            tool_call={"name": "search_text", "id": f"st{i}", "args": {}},
+            runtime=SimpleNamespace(context=ctx, store=None),
+        )
+        eb.wrap_tool_call(req, _schema_err_handler)
+    blocked = eb.wrap_tool_call(
+        SimpleNamespace(
+            tool_call={"name": "search_text", "id": "st3", "args": {}},
+            runtime=SimpleNamespace(context=ctx, store=None),
+        ),
+        _ok_handler,
+    )
+    assert blocked.status == "error"
+    assert "防死循环熔断" in blocked.content

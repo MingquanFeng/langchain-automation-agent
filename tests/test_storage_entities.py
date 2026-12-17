@@ -101,7 +101,49 @@ def test_thread_history_restores_latest_plan_snapshot(tmp_path: Path, monkeypatc
     assert snapshot["plan"]["scope_version"] == 1
     assert snapshot["plan"]["todos"][0]["status"] == "completed"
     assert snapshot["plan"]["permission_preview"]["write_paths"] == ["app.py"]
+    assert len(snapshot["plans"]) == 1
+    assert snapshot["plans"][0]["run_id"] == "run-history-plan"
     assert routes_history.get_thread_messages("thread-old")["plan"] is None
+    assert routes_history.get_thread_messages("thread-old")["plans"] == []
+
+
+def test_thread_history_restores_multi_turn_plan_snapshots(tmp_path: Path, monkeypatch) -> None:
+    """同一会话多轮任务各自生成的计划版本应按轮次顺序完整返回，不互相覆盖。"""
+    from runtime import routes_history, server as server_mod
+
+    workspace = str(tmp_path / "ws")
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    store.start_run(
+        run_id="run-turn-1", thread_id="thread-multi", task_name="第一轮",
+        trigger="ws", instruction="搭建后端", workspace=workspace,
+    )
+    store.record_plan_version(
+        run_id="run-turn-1", thread_id="thread-multi", workspace=workspace,
+        plan_version=1, scope_version=1, actor="model", action="write_todos",
+        todos=[{"id": "s1", "content": "写后端", "status": "completed"}],
+    )
+    store.start_run(
+        run_id="run-turn-2", thread_id="thread-multi", task_name="第二轮",
+        trigger="ws", instruction="补充前端", workspace=workspace,
+    )
+    store.record_plan_version(
+        run_id="run-turn-2", thread_id="thread-multi", workspace=workspace,
+        plan_version=2, scope_version=1, actor="model", action="write_todos",
+        todos=[{"id": "s2", "content": "写前端", "status": "completed"}],
+    )
+    monkeypatch.setattr(server_mod.app.state, "runtime_store", store, raising=False)
+    monkeypatch.setattr(routes_history, "_check_thread_scope", lambda *_: None)
+    monkeypatch.setattr(routes_history, "_history_workspace", lambda *_: workspace)
+    monkeypatch.setattr(
+        routes_history, "_serialize_checkpoint_messages",
+        lambda thread_id: {"thread_id": thread_id, "messages": []},
+    )
+
+    snapshot = routes_history.get_thread_messages("thread-multi")
+    assert [p["run_id"] for p in snapshot["plans"]] == ["run-turn-1", "run-turn-2"]
+    assert [p["run_instruction"] for p in snapshot["plans"]] == ["搭建后端", "补充前端"]
+    assert snapshot["plans"][0]["todos"][0]["id"] == "s1"
+    assert snapshot["plans"][1]["todos"][0]["id"] == "s2"
 
 
 def test_routes_run_tasks_and_artifacts(tmp_path: Path, monkeypatch) -> None:

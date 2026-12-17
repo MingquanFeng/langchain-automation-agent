@@ -925,9 +925,14 @@ def get_thread_messages(
     _check_thread_scope(thread_id, scope)
     from runtime import server as server_mod
 
+    store = server_mod.app.state.runtime_store
+    workspace = _history_workspace(scope)
     snapshot = _serialize_checkpoint_messages(thread_id)
-    snapshot["plan"] = server_mod.app.state.runtime_store.get_latest_plan_version(
-        thread_id=thread_id, workspace=_history_workspace(scope),
+    snapshot["plan"] = store.get_latest_plan_version(
+        thread_id=thread_id, workspace=workspace,
+    )
+    snapshot["plans"] = store.list_thread_plan_snapshots(
+        thread_id=thread_id, workspace=workspace,
     )
     return snapshot
 

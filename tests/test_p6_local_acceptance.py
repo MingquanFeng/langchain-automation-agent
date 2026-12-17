@@ -564,3 +564,136 @@ def index():
     assert broken_report["web_result"]["checks"]["no_runtime_errors"]["passed"] is False
     assert "failure_scene" in broken_report["web_result"]["screenshots"]
     assert broken_report["cleanup"]["cleanup_complete"] is True
+
+
+def test_p66_generic_web_modal_multistep_confirm_and_async_filter(tmp_path: Path) -> None:
+    """generic_web 应自动探测并跑通 Modal 弹窗、多步表单、二次确认框与异步列表筛选。"""
+    from agent import acceptance_runner as acc_mod
+
+    app_dir = tmp_path / "rich_web"
+    (app_dir / "static").mkdir(parents=True)
+    (app_dir / "main.py").write_text(
+        """
+import sqlite3
+from pathlib import Path
+from fastapi import FastAPI
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+
+DB_PATH = Path(__file__).resolve().parent / "rich.db"
+
+def _init_db():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, note TEXT, status TEXT DEFAULT 'doing')")
+
+_init_db()
+app = FastAPI()
+
+class ItemIn(BaseModel):
+    title: str
+    note: str = ""
+
+@app.get("/")
+def index():
+    return FileResponse(Path(__file__).resolve().parent / "static" / "index.html")
+
+@app.get("/api/items")
+def list_items(status: str = "all"):
+    with sqlite3.connect(DB_PATH) as conn:
+        if status and status != "all":
+            rows = conn.execute("SELECT id, title, note, status FROM items WHERE status = ? ORDER BY id", (status,)).fetchall()
+        else:
+            rows = conn.execute("SELECT id, title, note, status FROM items ORDER BY id").fetchall()
+    return [{"id": r[0], "title": r[1], "note": r[2], "status": r[3]} for r in rows]
+
+@app.post("/api/items")
+def create_item(item: ItemIn):
+    with sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute("INSERT INTO items (title, note, status) VALUES (?, ?, 'doing')", (item.title, item.note))
+        conn.commit()
+        return {"id": cur.lastrowid, "title": item.title, "note": item.note, "status": "doing"}
+""".strip() + "\n",
+        encoding="utf-8",
+    )
+    (app_dir / "static" / "index.html").write_text(
+        """<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>富交互任务台</title></head>
+<body>
+  <h1>富交互任务台</h1>
+  <div>
+    <button id="open-modal-btn" type="button">新建任务</button>
+    <button type="button" role="tab" onclick="loadItems('all')">全部</button>
+    <button type="button" role="tab" onclick="loadItems('doing')">进行中</button>
+  </div>
+  <ul id="item-list"></ul>
+
+  <div id="create-modal" role="dialog" style="display:none">
+    <div id="step-1">
+      <input id="item-title" type="text" placeholder="任务标题" />
+      <button id="next-btn" type="button" onclick="goStep2()">下一步</button>
+    </div>
+    <div id="step-2" style="display:none">
+      <textarea id="item-note" placeholder="补充说明"></textarea>
+      <button id="submit-btn" type="button" onclick="openConfirm()">提交</button>
+    </div>
+  </div>
+
+  <div id="confirm-modal" role="dialog" style="display:none">
+    <p>确认创建该任务吗？</p>
+    <button id="confirm-btn" type="button" onclick="confirmCreate()">确认</button>
+  </div>
+
+  <script>
+    async function loadItems(status = 'all') {
+      const res = await fetch('/api/items?status=' + encodeURIComponent(status));
+      const items = await res.json();
+      document.getElementById('item-list').innerHTML = items.map(i => `<li>${i.title} - ${i.note}</li>`).join('');
+    }
+    document.getElementById('open-modal-btn').addEventListener('click', () => {
+      document.getElementById('create-modal').style.display = 'block';
+      document.getElementById('step-1').style.display = 'block';
+      document.getElementById('step-2').style.display = 'none';
+    });
+    function goStep2() {
+      document.getElementById('step-1').style.display = 'none';
+      document.getElementById('step-2').style.display = 'block';
+    }
+    function openConfirm() {
+      document.getElementById('create-modal').style.display = 'none';
+      document.getElementById('confirm-modal').style.display = 'block';
+    }
+    async function confirmCreate() {
+      const title = document.getElementById('item-title').value;
+      const note = document.getElementById('item-note').value;
+      await fetch('/api/items', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({title, note}),
+      });
+      document.getElementById('confirm-modal').style.display = 'none';
+      await loadItems('all');
+    }
+    loadItems('all');
+  </script>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+
+    report = acc_mod.run_local_acceptance_suite(
+        acc_mod.AcceptanceInstanceSpec(project_root=app_dir, mode="auto"),
+    )
+    assert report["preflight"]["detected_case"] == "generic_web"
+    assert report["passed"] is True
+    web_checks = report["web_result"]["checks"]
+    assert web_checks["web_e2e_interaction"]["passed"] is True
+    assert web_checks["web_e2e_interaction"]["actual"]["persisted_after_reload"] is True
+    assert web_checks["web_e2e_interaction"]["actual"]["steps_completed"] == 2
+    assert web_checks["modal_and_confirm_interaction"]["passed"] is True
+    assert web_checks["modal_and_confirm_interaction"]["actual"]["modal_opened"] is True
+    assert web_checks["modal_and_confirm_interaction"]["actual"]["confirm_triggered"] is True
+    assert web_checks["async_list_filtering"]["passed"] is True
+    assert web_checks["async_list_filtering"]["actual"]["kind"] == "tabs"
+    assert report["cleanup"]["cleanup_complete"] is True

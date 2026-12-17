@@ -847,6 +847,94 @@ def verify_history_web_acceptance(
     return {"passed": all_passed, "checks": checks, "screenshots": screenshots}
 
 
+def _find_visible_dialog(page: Any) -> Any | None:
+    """探测当前页面可见的 Modal / Dialog 弹窗容器。"""
+    for selector in (
+        "[role='dialog']:visible",
+        "dialog[open]:visible",
+        "[aria-modal='true']:visible",
+        ".modal:visible",
+    ):
+        loc = page.locator(selector)
+        if loc.count() > 0:
+            return loc.first
+    return None
+
+
+def _fill_visible_form_fields(scope: Any, marker: str, *, marker_written: bool = False) -> bool:
+    """在指定作用域（弹窗或页面）内填充可见文本/数字/下拉字段，返回是否已写入 marker。"""
+    text_inputs = scope.locator(
+        "input[type='text']:visible, input:not([type]):visible, input[type='search']:visible, "
+        "input[type='email']:visible, textarea:visible"
+    )
+    for idx in range(min(text_inputs.count(), 5)):
+        inp = text_inputs.nth(idx)
+        if not marker_written:
+            inp.fill(marker)
+            marker_written = True
+        elif not inp.input_value().strip():
+            input_type = (inp.get_attribute("type") or "text").lower()
+            inp.fill("e2e@example.com" if input_type == "email" else "e2e-note")
+
+    num_inputs = scope.locator("input[type='number']:visible")
+    for idx in range(min(num_inputs.count(), 3)):
+        num = num_inputs.nth(idx)
+        if not num.input_value().strip():
+            num.fill("1")
+
+    selects = scope.locator("select:visible")
+    for idx in range(min(selects.count(), 3)):
+        sel = selects.nth(idx)
+        options = sel.locator("option")
+        if options.count() > 1 and not sel.input_value().strip():
+            val = options.nth(1).get_attribute("value")
+            if val is not None:
+                sel.select_option(val)
+    return marker_written
+
+
+def _exercise_async_list_filter(page: Any) -> dict[str, Any] | None:
+    """探测并执行一次非破坏性的异步列表筛选交互。"""
+    filter_tabs = page.locator("button:visible, [role='tab']:visible").filter(
+        has_text=re.compile(r"^(全部|待办|进行中|已完成|All|Active|Todo|Doing|Done|Completed)$", re.I)
+    )
+    if filter_tabs.count() >= 2:
+        initial_text = page.locator("body").inner_text()
+        filter_tabs.nth(1).click()
+        page.wait_for_timeout(300)
+        filtered_text = page.locator("body").inner_text()
+        filter_tabs.nth(0).click()
+        page.wait_for_timeout(250)
+        return {
+            "passed": True,
+            "expected": {"filter_tabs_interactive": True},
+            "actual": {
+                "kind": "tabs",
+                "tabs_count": filter_tabs.count(),
+                "dom_updated": filtered_text != initial_text,
+            },
+        }
+
+    filter_select = page.locator("select:visible").first
+    if filter_select.count() > 0:
+        options = filter_select.locator("option")
+        if options.count() >= 2:
+            first_val = options.nth(0).get_attribute("value") or ""
+            second_val = options.nth(1).get_attribute("value") or ""
+            if second_val:
+                filter_select.select_option(second_val)
+                page.wait_for_timeout(300)
+            if first_val:
+                filter_select.select_option(first_val)
+                page.wait_for_timeout(250)
+            return {
+                "passed": True,
+                "expected": {"filter_select_interactive": True},
+                "actual": {"kind": "select", "options_count": options.count()},
+            }
+    return None
+
+
 def verify_generic_web_acceptance(
     url: str,
     client: httpx.Client,
@@ -885,6 +973,7 @@ def verify_generic_web_acceptance(
     page_errors: list[str] = []
     console_errors: list[str] = []
     http_5xx: list[str] = []
+    native_dialogs: list[str] = []
 
     browser = None
     try:
@@ -899,6 +988,10 @@ def verify_generic_web_acceptance(
                 page = browser.new_page(service_workers="block")
                 page.set_default_timeout(3500)
                 page.on("pageerror", lambda err: page_errors.append(redact_sensitive_text(str(err))[:200]))
+                page.on(
+                    "dialog",
+                    lambda dialog: (native_dialogs.append(dialog.message[:120]), dialog.accept()),
+                )
                 page.on(
                     "console",
                     lambda msg: console_errors.append(redact_sensitive_text(msg.text)[:200])
@@ -941,29 +1034,80 @@ def verify_generic_web_acceptance(
                 page.screenshot(path=str(shot_init))
                 screenshots["initial_page"] = str(shot_init)
 
-                # 通用端到端交互探测：优先探测表单输入+提交，其次探测可见非破坏性控件。
+                # 通用端到端交互探测：自动探测 Modal/Dialog 弹窗、多步表单、二次确认框、异步列表筛选与持久化。
                 check_cancelled(context)
-                text_inputs = page.locator(
-                    "input[type='text']:visible, input:not([type]):visible, input[type='search']:visible, textarea:visible"
+                text_input_selector = (
+                    "input[type='text']:visible, input:not([type]):visible, "
+                    "input[type='search']:visible, input[type='email']:visible, textarea:visible"
                 )
-                action_btn = page.locator("form button[type='submit']:visible, button[type='submit']:visible").first
-                if action_btn.count() == 0:
-                    action_btn = page.locator(
-                        "button:visible"
-                    ).filter(has_text=re.compile(r"添加|新增|创建|保存|提交|Add|Create|Submit", re.I)).first
-                if action_btn.count() == 0:
-                    action_btn = page.locator("button:visible").first
+                active_dialog = _find_visible_dialog(page)
+                modal_opened = active_dialog is not None
+                if not modal_opened and page.locator(text_input_selector).count() == 0:
+                    modal_trigger = page.locator("button:visible").filter(
+                        has_text=re.compile(r"新增|新建|添加|创建|打开|弹窗|Modal|Dialog|New|Add|Create", re.I)
+                    ).first
+                    if modal_trigger.count() > 0:
+                        modal_trigger.click()
+                        page.wait_for_timeout(250)
+                        active_dialog = _find_visible_dialog(page)
+                        modal_opened = active_dialog is not None
 
-                if text_inputs.count() > 0 and action_btn.count() > 0:
+                form_scope = active_dialog if active_dialog is not None else page
+                text_inputs = form_scope.locator(text_input_selector)
+
+                def _find_submit_btn(scope: Any) -> Any:
+                    btn = scope.locator("form button[type='submit']:visible, button[type='submit']:visible").first
+                    if btn.count() == 0:
+                        btn = scope.locator("button:visible").filter(
+                            has_text=re.compile(r"添加|新增|创建|保存|提交|完成|Add|Create|Submit|Save|Finish", re.I)
+                        ).first
+                    return btn
+
+                action_btn = _find_submit_btn(form_scope)
+                next_btn = form_scope.locator("button:visible").filter(
+                    has_text=re.compile(r"下一步|继续|Next|Continue", re.I)
+                ).first
+                if action_btn.count() == 0 and next_btn.count() == 0:
+                    action_btn = form_scope.locator("button:visible").first
+
+                if text_inputs.count() > 0 and (action_btn.count() > 0 or next_btn.count() > 0):
                     marker = f"AXU-E2E-{uuid.uuid4().hex[:6]}"
-                    for idx in range(min(text_inputs.count(), 4)):
-                        inp = text_inputs.nth(idx)
-                        if idx == 0:
-                            inp.fill(marker)
-                        elif inp.get_attribute("required") is not None and not inp.input_value().strip():
-                            inp.fill("e2e-note")
-                    action_btn.click()
-                    page.wait_for_timeout(450)
+                    marker_written = False
+                    steps_completed = 1
+                    for _ in range(4):
+                        marker_written = _fill_visible_form_fields(
+                            form_scope, marker, marker_written=marker_written,
+                        )
+                        cur_next = form_scope.locator("button:visible").filter(
+                            has_text=re.compile(r"下一步|继续|Next|Continue", re.I)
+                        ).first
+                        cur_submit = _find_submit_btn(form_scope)
+                        if cur_next.count() > 0 and cur_submit.count() == 0:
+                            cur_next.click()
+                            page.wait_for_timeout(250)
+                            steps_completed += 1
+                            continue
+                        break
+
+                    final_btn = _find_submit_btn(form_scope)
+                    if final_btn.count() == 0:
+                        final_btn = form_scope.locator("button:visible").first
+                    if final_btn.count() > 0:
+                        final_btn.click()
+                        page.wait_for_timeout(350)
+
+                    # 二次确认框探测：若提交后出现确认弹窗（且无文本输入框），自动点击确认按钮
+                    confirm_triggered = bool(native_dialogs)
+                    confirm_dialog = _find_visible_dialog(page)
+                    if confirm_dialog is not None and confirm_dialog.locator(text_input_selector).count() == 0:
+                        confirm_btn = confirm_dialog.locator("button:visible").filter(
+                            has_text=re.compile(r"确认|确定|是|Confirm|OK|Yes", re.I)
+                        ).first
+                        if confirm_btn.count() > 0:
+                            confirm_btn.click()
+                            confirm_triggered = True
+                            page.wait_for_timeout(350)
+
                     after_text = page.locator("body").inner_text()
                     if marker not in after_text:
                         page.wait_for_timeout(450)
@@ -978,16 +1122,34 @@ def verify_generic_web_acceptance(
                         page.wait_for_timeout(300)
                         persisted = marker in page.locator("body").inner_text()
 
-                        # 若存在可见复选框或筛选下拉，顺便做一次非破坏性状态交互
+                        # 若存在可见复选框，顺便做一次非破坏性状态交互
                         checkbox = page.locator("input[type='checkbox']:visible").first
                         if checkbox.count() > 0:
                             checkbox.click()
                             page.wait_for_timeout(200)
 
+                        filter_check = _exercise_async_list_filter(page)
+                        if filter_check is not None:
+                            web_checks["async_list_filtering"] = filter_check
+                        if modal_opened or confirm_triggered:
+                            web_checks["modal_and_confirm_interaction"] = {
+                                "passed": True,
+                                "expected": {"modal_or_confirm_handled": True},
+                                "actual": {
+                                    "modal_opened": modal_opened,
+                                    "confirm_triggered": confirm_triggered,
+                                    "native_dialogs": native_dialogs[:3],
+                                },
+                            }
+
                         web_checks["web_e2e_interaction"] = {
                             "passed": True,
                             "expected": {"marker_rendered": marker},
-                            "actual": {"marker_rendered": True, "persisted_after_reload": persisted},
+                            "actual": {
+                                "marker_rendered": True,
+                                "persisted_after_reload": persisted,
+                                "steps_completed": steps_completed,
+                            },
                         }
                     else:
                         fail_shot = screenshot_dir / "failure_scene.png"
@@ -998,6 +1160,8 @@ def verify_generic_web_acceptance(
                             "expected": {"marker_rendered": marker},
                             "actual": {
                                 "marker_rendered": False,
+                                "steps_completed": steps_completed,
+                                "modal_opened": modal_opened,
                                 "page_errors": page_errors[:3],
                                 "http_5xx": http_5xx[:3],
                             },

@@ -478,6 +478,110 @@ assert.equal(locatedPath, "/tmp/out/summary.md");
     )
 
 
+def test_workbench_strip_footer_and_inline_todo_cards_isolation_and_collapse():
+    """验证 stripVerificationFooter、按 run_id 隔离的 inlineTodoCards 及终态自动折叠逻辑。"""
+    import subprocess
+
+    script = r'''
+const fs = require("node:fs");
+const assert = require("node:assert/strict");
+const src = fs.readFileSync("desktop/web/workbench.js", "utf8");
+
+const stripSrc = src.slice(src.indexOf("function stripVerificationFooter(text) {"),
+                           src.indexOf("function setMessageContent("));
+const todoSrc = src.slice(src.indexOf("function getActiveTodoKey(runId) {"),
+                          src.indexOf("function renderPlanPermissionPreview("));
+const renderSrc = src.slice(src.indexOf("function renderExecutionTodos("),
+                            src.indexOf("function renderExecutionTodos(") + 3200);
+const renderEnd = renderSrc.slice(0, renderSrc.indexOf("\nfunction "));
+const showEventSrc = src.slice(src.indexOf("function showEvent(event) {"),
+                               src.indexOf("function connect() {"));
+
+function makeEl(tag) {
+  const el = {
+    tagName: tag.toUpperCase(),
+    className: "",
+    dataset: {},
+    children: [],
+    attrs: {},
+    listeners: {},
+    hidden: false,
+    open: false,
+    textContent: "",
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = [...nodes]; },
+    remove() { this.removed = true; },
+    querySelectorAll() { return []; },
+  };
+  return el;
+}
+
+const messages = {
+  children: [],
+  classList: { remove() {} },
+  append(...nodes) { this.children.push(...nodes); },
+};
+const document = {
+  createElement: makeEl,
+};
+function $(sel) { return sel === "#welcome" ? null : null; }
+function scrollToBottom() {}
+function renderPlanPermissionPreview() {}
+function finishToolRecordGroup() {}
+function addNotice() {}
+function closePendingApprovals() {}
+function loadChecksForChat() {}
+function setBusy() {}
+function finishCurrentTask() {}
+function loadSidebarThreads() {}
+function addMessage() {}
+const input = { focus() {} };
+
+let activeRunId = "run-1";
+let currentPlanVersion = 0;
+let currentPlanTodos = [];
+let currentAssistantBubble = null;
+const inlineTodoCards = new Map();
+
+eval(stripSrc);
+eval(todoSrc);
+eval(renderEnd);
+eval(showEventSrc);
+
+// 1. stripVerificationFooter 应剥离末尾 [系统核验] 区块并保留正文
+assert.equal(stripVerificationFooter("已完成开发。\n\n[系统核验] 已通过\n文件：/tmp/a.md"), "已完成开发。");
+assert.equal(stripVerificationFooter("普通正文\n第二行"), "普通正文\n第二行");
+
+// 2. inlineTodoCards 按 run_id 隔离，不同轮次互不覆盖
+renderExecutionTodos([{ id: "s1", content: "第一轮步骤", status: "in_progress" }], 1, "run-1");
+renderExecutionTodos([{ id: "s2", content: "第二轮步骤", status: "in_progress" }], 1, "run-2");
+assert.equal(inlineTodoCards.size, 2);
+assert.equal(inlineTodoCards.get("run-1").details.open, true);
+assert.equal(inlineTodoCards.get("run-2").details.open, true);
+
+// 3. 全部完成后自动折叠，且 run.end / run.cancelled 终态强制折叠
+renderExecutionTodos([{ id: "s1", content: "第一轮步骤", status: "completed" }], 1, "run-1");
+assert.equal(inlineTodoCards.get("run-1").details.open, false);
+
+activeRunId = "run-2";
+currentPlanTodos = [{ id: "s2", content: "第二轮步骤", status: "in_progress" }];
+showEvent({ type: "run.end", run_id: "run-2", output: "ok" });
+assert.equal(inlineTodoCards.get("run-2").details.open, false);
+
+renderExecutionTodos([{ id: "s3", content: "第三轮步骤", status: "in_progress" }], 1, "run-3");
+activeRunId = "run-3";
+currentPlanTodos = [{ id: "s3", content: "第三轮步骤", status: "in_progress" }];
+showEvent({ type: "run.cancelled", run_id: "run-3", reason: "cancel" });
+assert.equal(inlineTodoCards.get("run-3").details.open, false);
+'''
+    subprocess.run(
+        ["node", "-e", script], cwd=Path(__file__).resolve().parents[1],
+        check=True, capture_output=True, text=True,
+    )
+
+
 def test_all_events_share_the_same_run_id():
     """同一批事件共享一个 run_id —— 客户端靠它把事件归到一次执行。"""
     async def scenario():

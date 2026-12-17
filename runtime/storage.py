@@ -2544,6 +2544,47 @@ class RuntimeStore:
             ).fetchone()
         return self._serialize_plan_version(row) if row is not None else None
 
+    def list_thread_plan_snapshots(
+        self,
+        *,
+        thread_id: str,
+        workspace: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """按轮次（run_id）升序返回会话中每一轮的最新计划快照，供历史会话按轮次内联还原。"""
+        self.initialize()
+        ws_filter = " AND dt.workspace = ?" if workspace is not None else ""
+        ws_filter_sub = " AND dt2.workspace = ?" if workspace is not None else ""
+        params: tuple[Any, ...] = (
+            (thread_id, workspace, thread_id, workspace)
+            if workspace is not None
+            else (thread_id, thread_id)
+        )
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT pv.*, ar.instruction AS run_instruction
+                FROM plan_versions pv
+                JOIN dev_tasks dt ON dt.task_id = pv.task_id
+                LEFT JOIN agent_runs ar ON ar.run_id = pv.run_id
+                WHERE dt.thread_id = ?{ws_filter}
+                  AND pv.rowid IN (
+                      SELECT MAX(pv2.rowid)
+                      FROM plan_versions pv2
+                      JOIN dev_tasks dt2 ON dt2.task_id = pv2.task_id
+                      WHERE dt2.thread_id = ?{ws_filter_sub}
+                      GROUP BY COALESCE(NULLIF(pv2.run_id, ''), pv2.task_id)
+                  )
+                ORDER BY pv.created_at ASC, pv.plan_version ASC
+                """,
+                params,
+            ).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            serialized = self._serialize_plan_version(row)
+            serialized["run_instruction"] = row["run_instruction"] or ""
+            items.append(serialized)
+        return items
+
     def list_plan_versions(
         self,
         *,
