@@ -657,3 +657,48 @@ def test_reauthorize_resume_restores_file_digests_baseline(isolated_store, monke
         task_id=task_id,
     )
     assert audit["unknown"] == []
+
+
+def test_baseline_warnings_check_isolated_copy_root_before_source(isolated_store, tmp_path, monkeypatch):
+    """隔离副本内已写入但尚未同步回原目录的文件，接管校验时不得误报“已被删除”。"""
+    from agent.tools import edits as edits_mod
+
+    source = tmp_path / "src"
+    copy_root = tmp_path / "copy"
+    source.mkdir()
+    copy_root.mkdir()
+    (copy_root / "static").mkdir()
+    (copy_root / "static" / "app.js").write_text("console.log(2);\n", encoding="utf-8")
+
+    ws = str(source.resolve())
+    run_id = "run-copy-baseline"
+    thread_id = "thread-copy-baseline"
+    isolated_store.start_run(
+        run_id=run_id, thread_id=thread_id, task_name="基线核对",
+        trigger="api", instruction="写 app.js", started_at=1.0, workspace=ws,
+    )
+    task_id = isolated_store.record_plan_version(
+        run_id=run_id, thread_id=thread_id, workspace=ws, title="基线核对",
+        plan_version=1, scope_version=1, actor="model", action="write_todos",
+        todos=[], authorized_scope_version=1,
+        authorized_scope={"write_paths": ["static/app.js"], "required_commands": [], "acceptance_targets": []},
+    )
+    isolated_store.record_plan_authorization(
+        authorization_id="auth-copy-base", task_id=task_id, run_id=run_id,
+        thread_id=thread_id, workspace=ws, scope_version=1, plan_version=1,
+        write_paths=["static/app.js"], commands=[], acceptance_targets=[], budget={},
+        copy_root=str(copy_root.resolve()), source_baseline={"file_digests": {}},
+    )
+    isolated_store.record_approval(
+        run_id, "call-1", "edit_file", "workspace_write", "approved", 2.0,
+    )
+    isolated_store.record_approved_tool_result(
+        run_id, "call-1", status="succeeded", backup_ids=["bak-1"],
+    )
+    monkeypatch.setattr(
+        edits_mod, "_load_backup",
+        lambda bid: ({"path": "static/app.js", "after": "console.log(2);\n"}, None),
+    )
+
+    warnings = isolated_store.get_run_baseline_warnings(run_id, workspace=ws)
+    assert warnings == []

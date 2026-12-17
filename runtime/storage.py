@@ -1780,6 +1780,14 @@ class RuntimeStore:
         if not backup_ids:
             return []
 
+        copy_root_dir: Path | None = None
+        task = self.get_dev_task_for_run(run_id, workspace=workspace)
+        if task is not None:
+            latest_auth = self.get_latest_plan_authorization(task["task_id"], workspace=workspace)
+            raw_copy_root = (latest_auth or {}).get("copy_root") or ""
+            if raw_copy_root and Path(raw_copy_root).is_dir():
+                copy_root_dir = Path(raw_copy_root)
+
         warnings: list[dict] = []
         ctx_mgr = workspace_scope(Path(workspace)) if workspace else None
         if ctx_mgr is not None:
@@ -1790,18 +1798,31 @@ class RuntimeStore:
                 if record is None:
                     warnings.append({"backup_id": bid, "path": "", "reason": err or "无法读取备份基线"})
                     continue
-                target_path = Path(str(record.get("path") or ""))
+                raw_path = str(record.get("path") or "")
+                target_path = Path(raw_path)
                 expected_after = record.get("after")
-                if not target_path.exists():
-                    warnings.append({"backup_id": bid, "path": str(target_path), "reason": "目标文件在暂停/中断后已被删除"})
+                resolved_path: Path | None = None
+                if target_path.is_absolute():
+                    if target_path.exists():
+                        resolved_path = target_path
+                else:
+                    candidates: list[Path] = []
+                    if copy_root_dir is not None:
+                        candidates.append(copy_root_dir / target_path)
+                    if workspace:
+                        candidates.append(Path(workspace) / target_path)
+                    candidates.append(target_path)
+                    resolved_path = next((c for c in candidates if c.exists()), None)
+                if resolved_path is None:
+                    warnings.append({"backup_id": bid, "path": raw_path, "reason": "目标文件在暂停/中断后已被删除"})
                     continue
                 try:
-                    current = target_path.read_text(encoding="utf-8")
+                    current = resolved_path.read_text(encoding="utf-8")
                 except OSError:
-                    warnings.append({"backup_id": bid, "path": str(target_path), "reason": "无法读取目标文件以校验基线"})
+                    warnings.append({"backup_id": bid, "path": raw_path, "reason": "无法读取目标文件以校验基线"})
                     continue
                 if expected_after is not None and current != expected_after:
-                    warnings.append({"backup_id": bid, "path": str(target_path), "reason": "文件自暂停/中断后已在外部被修改"})
+                    warnings.append({"backup_id": bid, "path": raw_path, "reason": "文件自暂停/中断后已在外部被修改"})
         finally:
             if ctx_mgr is not None:
                 ctx_mgr.__exit__(None, None, None)

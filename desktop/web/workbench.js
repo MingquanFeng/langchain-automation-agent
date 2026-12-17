@@ -2063,7 +2063,7 @@ async function loadTakeoverCard(runId) {
       }
       resumeBtn.disabled = true;
       await launchTakeoverResume(data.run, {
-        instruction: note || (reauth ? "确认恢复并先核对当前磁盘结果与证据后再继续。" : ""),
+        instruction: note || (reauth ? "确认恢复授权，请直接基于当前已完成的清单进度继续执行剩余未完成步骤（仅在必要时局部核对变更文件）。" : ""),
         planTodos: editableTodos.length ? editableTodos : null,
         planVersion: typeof currentPlanVersion === "number" ? currentPlanVersion : null,
         reauthorizePlan: reauth,
