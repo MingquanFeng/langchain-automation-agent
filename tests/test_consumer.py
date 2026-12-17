@@ -420,6 +420,7 @@ function finishToolRecordGroup() {}
 function addNotice(_message, level) { noticeLevel = level; }
 function closePendingApprovals() {}
 function loadChecksForChat() {}
+function renderEngineeringVerify() {}
 function setBusy() {}
 function finishCurrentTask(state) { taskState = state; }
 function loadSidebarThreads() {}
@@ -457,6 +458,7 @@ function addNotice(message, level) { noticeText = message; noticeLevel = level; 
 function appendReportLocation(_notice, path) { locatedPath = path; }
 function closePendingApprovals() {}
 function loadChecksForChat() {}
+function renderEngineeringVerify() {}
 function setBusy() {}
 function finishCurrentTask(state) { taskState = state; }
 function loadSidebarThreads() {}
@@ -533,6 +535,7 @@ function finishToolRecordGroup() {}
 function addNotice() {}
 function closePendingApprovals() {}
 function loadChecksForChat() {}
+function renderEngineeringVerify() {}
 function setBusy() {}
 function finishCurrentTask() {}
 function loadSidebarThreads() {}
@@ -591,7 +594,7 @@ const fs = require("node:fs");
 const assert = require("node:assert/strict");
 const src = fs.readFileSync("desktop/web/workbench.js", "utf8");
 
-const toolGroupSrc = src.slice(src.indexOf("function formatToolTimelineAction("),
+const toolGroupSrc = src.slice(src.indexOf("function updateLiveThinking("),
                                src.indexOf("function renderNextApproval() {"));
 const showEventSrc = src.slice(src.indexOf("function showEvent(event) {"),
                                src.indexOf("function connect() {"));
@@ -647,21 +650,33 @@ function dismissApproval() {}
 function addNotice() {}
 function closePendingApprovals() {}
 function loadChecksForChat() {}
+function renderEngineeringVerify() {}
 function setBusy() {}
+function setTaskState() {}
 function finishCurrentTask() {}
 function loadSidebarThreads() {}
 const input = { focus() {} };
+let currentTask = null;
+let pendingAutoApproveScopeVersion = null;
+let threadId = "t1";
 
 let activeRunId = "run-timeline";
 let currentAssistantBubble = null;
 const toolCards = new Map();
 const toolRecordGroups = new Map();
 const activeStepToolGroups = new Map();
+let liveThinkingEl = null;
+let liveThinkingTimer = null;
+let liveThinkingStartedAt = 0;
 const inlineTodoCards = new Map();
 const engineeringState = { previewCache: new Map(), files: new Map(), lastCheck: null };
 
 eval(toolGroupSrc);
 eval(showEventSrc);
+
+showEvent({ type: "run.start", run_id: "run-timeline" });
+assert.ok(liveThinkingEl !== null);
+assert.equal(liveThinkingEl._textEl.textContent, "正在思考…");
 
 // 中间叙述 + 并行读/搜工具：中间气泡收敛进时间线，工具显示 Analyzed / Searched
 showEvent({ type: "model.text", run_id: "run-timeline", text: "我先查看日志和源码。" });
@@ -669,15 +684,17 @@ showEvent({ type: "tool.start", run_id: "run-timeline", call_id: "c1", name: "re
 showEvent({ type: "tool.start", run_id: "run-timeline", call_id: "c2", name: "search_text", args: { query: "modal" } });
 showEvent({ type: "tool.end", run_id: "run-timeline", call_id: "c1", ok: true, duration_ms: 10 });
 showEvent({ type: "tool.end", run_id: "run-timeline", call_id: "c2", ok: true, duration_ms: 15 });
+assert.equal(liveThinkingEl._textEl.textContent, "正在思考下一步…");
 
 // 第二段中间叙述 + 编辑工具：同样收敛进同一时间线，工具显示 Edited
 showEvent({ type: "model.text", run_id: "run-timeline", text: "现在修改前端弹窗。" });
 showEvent({ type: "tool.start", run_id: "run-timeline", call_id: "c3", name: "edit_file", args: { path: "web/app.js" } });
 showEvent({ type: "tool.end", run_id: "run-timeline", call_id: "c3", ok: true, duration_ms: 20 });
 
-// 最终答复：无后续工具调用，保留为独立气泡；run.end 时时间线自动折叠
+// 最终答复：无后续工具调用，保留为独立气泡；run.end 时时间线自动折叠并清除思考指示器
 showEvent({ type: "model.text", run_id: "run-timeline", text: "全部修复已完成。" });
 showEvent({ type: "run.end", run_id: "run-timeline", output: "全部修复已完成。" });
+assert.equal(liveThinkingEl, null);
 
 const group = toolRecordGroups.get("run-timeline");
 assert.equal(group.count, 3);

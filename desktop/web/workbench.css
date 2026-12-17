@@ -204,6 +204,14 @@ main.chat-app { width: min(920px, calc(100% - 36px)); height: calc(100vh - 100px
 .tool-record-list .activity-tool { color: #2c3749; font: 500 12px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool-record-list .activity[data-state="running"] .activity-verb { color: var(--blue); }
 .tool-record-list .activity[data-state="error"] .activity-verb { color: var(--amber); }
+.live-thinking-indicator { display: flex; align-items: center; gap: 8px; margin: 4px 0 16px; padding: 6px 8px; color: #6c7789; font-size: 12px; }
+.live-thinking-dots { display: inline-flex; align-items: center; gap: 3px; }
+.live-thinking-dots span { width: 5px; height: 5px; border-radius: 50%; background: var(--blue); opacity: .35; animation: liveDot 1.2s infinite ease-in-out; }
+.live-thinking-dots span:nth-child(2) { animation-delay: .2s; }
+.live-thinking-dots span:nth-child(3) { animation-delay: .4s; }
+.live-thinking-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.live-thinking-time { margin-left: auto; color: #96a0b0; font: 11px var(--mono); flex: 0 0 auto; }
+@keyframes liveDot { 0%, 80%, 100% { opacity: .25; transform: scale(.85); } 40% { opacity: 1; transform: scale(1.1); } }
 /* 授权卡片单独强调一次具体操作；琥珀色边线表示需要用户判断。 */
 .approval-card { display: flex; flex: 0 1 auto; flex-direction: column; min-height: 0; max-height: 42vh; margin: 0 14px 8px; border: 1px solid #ead9c3; border-left: 3px solid var(--amber); border-radius: 12px; background: #fffdf9; overflow: hidden; }
 .approval-card[hidden] { display: none; }

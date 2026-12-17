@@ -199,6 +199,9 @@ const recentTasks = [];
 const toolCards = new Map();
 const toolRecordGroups = new Map();
 const activeStepToolGroups = new Map();
+let liveThinkingEl = null;
+let liveThinkingTimer = null;
+let liveThinkingStartedAt = 0;
 const pendingApprovals = new Map();
 const approvalPanel = $("#approvalPanel");
 let currentWorkingDirectory = "";
@@ -1651,6 +1654,7 @@ async function recoverThread(run, scope = "current") {
     toolCards.clear();
     toolRecordGroups.clear();
     activeStepToolGroups.clear();
+    clearLiveThinking();
     inlineTodoCards.clear();
     closePendingApprovals();
     renderExecutionTodos([], 0);
@@ -2162,6 +2166,48 @@ function addNotice(text, tone = "info") {
   return notice;
 }
 
+function updateLiveThinking(label = "正在思考下一步…") {
+  if (!liveThinkingEl) {
+    liveThinkingEl = document.createElement("div");
+    liveThinkingEl.className = "live-thinking-indicator";
+    const dots = document.createElement("span");
+    dots.className = "live-thinking-dots";
+    dots.setAttribute("aria-hidden", "true");
+    dots.innerHTML = "<span></span><span></span><span></span>";
+    const textEl = document.createElement("span");
+    textEl.className = "live-thinking-text";
+    const timeEl = document.createElement("span");
+    timeEl.className = "live-thinking-time";
+    liveThinkingEl.append(dots, textEl, timeEl);
+    liveThinkingEl._textEl = textEl;
+    liveThinkingEl._timeEl = timeEl;
+    liveThinkingStartedAt = Date.now();
+  }
+  if (liveThinkingEl._textEl) liveThinkingEl._textEl.textContent = label;
+  const refreshTime = () => {
+    if (!liveThinkingEl?._timeEl) return;
+    const sec = Math.max(0, Math.round((Date.now() - liveThinkingStartedAt) / 1000));
+    liveThinkingEl._timeEl.textContent = sec >= 60 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${sec}s`;
+  };
+  refreshTime();
+  if (!liveThinkingTimer && typeof setInterval === "function") {
+    liveThinkingTimer = setInterval(refreshTime, 1000);
+  }
+  messages.append(liveThinkingEl);
+  scrollToBottom();
+}
+
+function clearLiveThinking() {
+  if (liveThinkingTimer && typeof clearInterval === "function") {
+    clearInterval(liveThinkingTimer);
+  }
+  liveThinkingTimer = null;
+  if (liveThinkingEl && typeof liveThinkingEl.remove === "function") {
+    liveThinkingEl.remove();
+  }
+  liveThinkingEl = null;
+}
+
 function formatToolTimelineAction(name, args, state = "running") {
   const safeArgs = args && typeof args === "object" ? args : {};
   const shortPath = (p) => {
@@ -2643,6 +2689,7 @@ function showEvent(event) {
     }
     setTaskState("running", "Agent 正在处理任务，执行过程会显示在对话中。");
     addNotice(`开始运行 · ${event.run_id}`);
+    if (typeof updateLiveThinking === "function") updateLiveThinking("正在思考…");
   } else if (event.type === "model.text") {
     const chunk = event.text || "";
     if (!currentAssistantBubble && !chunk.trim()) return;
@@ -2653,6 +2700,7 @@ function showEvent(event) {
     const assistantText = (currentAssistantBubble.dataset.rawText || "") + chunk;
     currentAssistantBubble.dataset.rawText = assistantText;
     setMessageContent(currentAssistantBubble, assistantText, true);
+    if (typeof updateLiveThinking === "function") updateLiveThinking("正在输出…");
     scrollToBottom();
   } else if (event.type === "plan.updated") {
     renderExecutionTodos(event.todos, event.plan_version, event.run_id);
@@ -2665,8 +2713,11 @@ function showEvent(event) {
     if (event.name === "write_todos") {
       // 工具可能因字段校验失败而不更新状态；先暂存，成功回执后再展示。
       toolCards.set(event.call_id, { executionTodo: true, todos: event.args?.todos });
+      if (typeof updateLiveThinking === "function") updateLiveThinking("正在更新执行清单…");
     } else {
       addToolActivity(event);
+      const act = formatToolTimelineAction(event.name, event.args, "running");
+      if (typeof updateLiveThinking === "function") updateLiveThinking(`${act.verb} ${act.target}…`);
     }
     dismissApproval(event);
   } else if (event.type === "tool.end" || event.type === "tool.error") {
@@ -2760,6 +2811,9 @@ function showEvent(event) {
       addNotice(event.repair_message || "受控修复已结束。", event.repair_status === "succeeded" ? "success" : "warning");
     }
     currentAssistantBubble = null;
+    if (!card.recordGroup || card.recordGroup.active === 0) {
+      if (typeof updateLiveThinking === "function") updateLiveThinking("正在思考下一步…");
+    }
   } else if (event.type === "approval.request") {
     if (event.run_id !== activeRunId || cancelButton.disabled || pendingApprovals.has(event.call_id)) return;
     if (event.args && (event.args.diff || event.args.files || event.args.path)) {
@@ -2777,6 +2831,7 @@ function showEvent(event) {
     }
     dismissApproval(event);
   } else if (event.type === "run.end") {
+    if (typeof clearLiveThinking === "function") clearLiveThinking();
     finishToolRecordGroup(event.run_id, "done");
     if (currentAssistantBubble) {
       setMessageContent(currentAssistantBubble, event.output || currentAssistantBubble.dataset.rawText || "（没有文本输出）", true);
@@ -2787,7 +2842,6 @@ function showEvent(event) {
       ? inlineTodoCards.get(getActiveTodoKey(event.run_id))
       : null;
     if (todoCard) {
-      messages.append(todoCard.root);
       todoCard.userToggled = false;
       if (typeof setInlineTodoOpen === "function") setInlineTodoOpen(todoCard, false);
     }
@@ -2833,6 +2887,7 @@ function showEvent(event) {
     void loadSidebarThreads();
     input.focus();
   } else if (event.type === "run.paused") {
+    if (typeof clearLiveThinking === "function") clearLiveThinking();
     finishToolRecordGroup(event.run_id, "cancelled");
     addNotice(event.reason || "已在安全边界暂停；已完成的操作已保留。", "warning");
     closePendingApprovals();
@@ -2849,6 +2904,7 @@ function showEvent(event) {
     void loadTakeoverCard(event.run_id);
     input.focus();
   } else if (event.type === "run.cancelled") {
+    if (typeof clearLiveThinking === "function") clearLiveThinking();
     finishToolRecordGroup(event.run_id, "cancelled");
     addNotice(event.reason || "本轮已取消；已执行操作不会回滚。");
     closePendingApprovals();
@@ -2877,6 +2933,7 @@ function showEvent(event) {
       event.recoverable ? "warning" : "error",
     );
     if (!event.recoverable && (!event.run_id || event.run_id === activeRunId)) {
+      if (typeof clearLiveThinking === "function") clearLiveThinking();
       finishToolRecordGroup(event.run_id || activeRunId, "error");
       closePendingApprovals();
       activeRunId = null;
@@ -3065,6 +3122,7 @@ newChatButton.addEventListener("click", () => {
   toolCards.clear();
   toolRecordGroups.clear();
   activeStepToolGroups.clear();
+  clearLiveThinking();
   inlineTodoCards.clear();
   renderExecutionTodos([], 0);
   closePendingApprovals();
