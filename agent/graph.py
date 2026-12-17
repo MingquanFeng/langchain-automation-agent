@@ -168,24 +168,15 @@ CONTEXT_EDITING = ContextEditingMiddleware(
     # edits 接收上下文编辑策略列表。
     edits=[
         ClearToolUsesEdit(
-            # 上下文达到指定 token 阈值时触发清理。
-            #
-            # 以框架近似 token 计数在 14k 提前清理，为 60 个工具 Schema（约 10k token）、
-            # 系统提示词及模型输出留足空间，避免每轮重复发送旧只读工具结果。
+            # 上下文达到 14k 时清理较早的只读工具结果，至少保留最近 1 条供模型完成当前编辑。
             trigger=14_000,
-
-            # 保留最近 1 条符合策略的工具结果。
-            # 较旧的工具调用内容可以被清理。
             keep=1,
             exclude_tools=CONTEXT_CLEAR_EXCLUDED_TOOLS,
-
-            # 保留工具输入参数（只读工具参数极短），避免历史中大量 args={} 诱导模型模仿发出空参数调用。
             clear_tool_inputs=False,
         ),
         ClearToolUsesEdit(
-            # 单条最新工具结果本身过大时，最后也清理它，
-            # 避免因 keep=1 把超长内容继续送给模型。
-            trigger=20_000,
+            # 仅当单条最新结果导致上下文仍超过 36k 时才兜底清理，避免正常写文件后误清刚读取的文件。
+            trigger=36_000,
             keep=0,
             exclude_tools=CONTEXT_CLEAR_EXCLUDED_TOOLS,
             clear_tool_inputs=False,
