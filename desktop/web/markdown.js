@@ -31,12 +31,44 @@ function renderMathInto(element, tex, displayMode) {
   }
 }
 
+function createSafeLinkElement(href, label, isCode = false) {
+  const link = document.createElement("a");
+  link.className = isCode ? "md-link md-link-code" : "md-link";
+  link.href = href;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  link.textContent = label;
+  return link;
+}
+
 export function appendInlineMarkdown(parent, text) {
-  const pattern = /(\*\*[^*]+\*\*|(?<![\p{L}\p{N}_])__[^_\n]+__(?![\p{L}\p{N}_]|\.[A-Za-z0-9_])|`[^`]+`|\$[^$\n]+\$|\*[^*\n]+\*|(?<![\p{L}\p{N}_])_[^_\n]+_(?![\p{L}\p{N}_]|\.[A-Za-z0-9_]))/gu;
+  const pattern = /(\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*]+\*\*|(?<![\p{L}\p{N}_])__[^_\n]+__(?![\p{L}\p{N}_]|\.[A-Za-z0-9_])|`[^`]+`|\$[^$\n]+\$|\*[^*\n]+\*|(?<![\p{L}\p{N}_])_[^_\n]+_(?![\p{L}\p{N}_]|\.[A-Za-z0-9_])|https?:\/\/[^\s<>()]+)/gu;
   let offset = 0;
   for (const match of text.matchAll(pattern)) {
     parent.append(document.createTextNode(text.slice(offset, match.index)));
     const token = match[0];
+    if (token.startsWith("[")) {
+      const sep = token.indexOf("](");
+      const label = token.slice(1, sep);
+      const href = token.slice(sep + 2, -1);
+      parent.append(createSafeLinkElement(href, label, false));
+      offset = match.index + token.length;
+      continue;
+    }
+    if (token.startsWith("http://") || token.startsWith("https://")) {
+      parent.append(createSafeLinkElement(token, token, false));
+      offset = match.index + token.length;
+      continue;
+    }
+    if (token.startsWith("`")) {
+      const inner = token.slice(1, -1);
+      if (/^https?:\/\/\S+$/i.test(inner.trim())) {
+        const cleanUrl = inner.trim();
+        parent.append(createSafeLinkElement(cleanUrl, cleanUrl, true));
+        offset = match.index + token.length;
+        continue;
+      }
+    }
     const content = token.slice(
       token.startsWith("**") || token.startsWith("__") ? 2 : 1,
       token.startsWith("**") || token.startsWith("__") ? -2 : -1,

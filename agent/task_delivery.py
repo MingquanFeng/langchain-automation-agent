@@ -835,6 +835,14 @@ def preflight_sync_to_source(
         build_and_archive_task_report(store, task_id=task_id, workspace=workspace, sync_state="sync_blocked", sync_block_reason=reason)
         return {"ok": False, "sync_state": "sync_blocked", "reason": reason, "conflicts": []}
 
+    from .preview_manager import PREVIEW_MANAGER
+
+    active_preview = PREVIEW_MANAGER.has_active_preview(workspace)
+    if active_preview is not None:
+        reason = f"工作区仍有常驻预览服务运行中（127.0.0.1:{active_preview['port']}），请先停止预览服务后再同步。"
+        build_and_archive_task_report(store, task_id=task_id, workspace=workspace, sync_state="sync_blocked", sync_block_reason=reason)
+        return {"ok": False, "sync_state": "sync_blocked", "reason": reason, "conflicts": []}
+
     # 核对必验项是否在最新版本通过
     current_digest, _ = compute_code_and_config_digest(copy_root)
     checks = store.list_acceptance_checks(task_id, workspace=workspace)

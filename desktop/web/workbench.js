@@ -168,6 +168,11 @@ const taskStateIcon = $("#taskStateIcon");
 const taskProgressTrack = $("#taskProgressTrack");
 const railToggleButton = $("#railToggleButton");
 const railCloseButton = $("#railCloseButton");
+const previewServiceBar = $("#previewServiceBar");
+const previewServiceLabel = $("#previewServiceLabel");
+const previewServiceOpen = $("#previewServiceOpen");
+const previewServiceStop = $("#previewServiceStop");
+let activePreviewService = null;
 const inlineTodoCards = new Map();
 let currentPlanVersion = 0;
 let currentPlanTodos = [];
@@ -381,6 +386,7 @@ function setWorkingDirectory(path, directories) {
   historyScope.hidden = !currentWorkingDirectory;
   if (changed) void loadSidebarThreads();
   void loadArtifacts();
+  void refreshPreviewServices();
   if (socket?.readyState === WebSocket.OPEN) {
     void recoverInterruptedRepairs();
   }
@@ -492,6 +498,9 @@ function setTaskState(state, description) {
   if (taskStateDescription) taskStateDescription.textContent = description;
   if (taskProgressTrack) taskProgressTrack.hidden = state !== "running";
   if (railToggleButton) railToggleButton.dataset.state = state;
+  if (state === "done" || state === "idle" || state === "cancelled" || state === "error") {
+    void refreshPreviewServices();
+  }
 }
 
 function sendPlanAdjust(action, extra = {}) {
@@ -2304,7 +2313,6 @@ function demoteAssistantBubbleToTimeline(runId) {
   const group = getToolRecordGroup({ run_id: runId });
   const firstLine = rawText.split(/\r?\n/)[0].trim();
   const shortLine = firstLine.length > 90 ? `${firstLine.slice(0, 89)}…` : firstLine;
-  group.title.textContent = shortLine || "执行过程";
   const note = document.createElement("div");
   note.className = "timeline-note";
   note.textContent = shortLine;
@@ -2721,6 +2729,7 @@ function showEvent(event) {
     }
     dismissApproval(event);
   } else if (event.type === "tool.end" || event.type === "tool.error") {
+    demoteAssistantBubbleToTimeline(event.run_id);
     let card = toolCards.get(event.call_id);
     if (card?.executionTodo || event.name === "write_todos") {
       toolCards.delete(event.call_id);
@@ -2816,6 +2825,7 @@ function showEvent(event) {
     }
   } else if (event.type === "approval.request") {
     if (event.run_id !== activeRunId || cancelButton.disabled || pendingApprovals.has(event.call_id)) return;
+    demoteAssistantBubbleToTimeline(event.run_id);
     if (event.args && (event.args.diff || event.args.files || event.args.path)) {
       engineeringState.previewCache.set(event.call_id, {
         diff: event.args.diff || "",
@@ -2888,6 +2898,7 @@ function showEvent(event) {
     input.focus();
   } else if (event.type === "run.paused") {
     if (typeof clearLiveThinking === "function") clearLiveThinking();
+    if (typeof toolRecordGroups !== "undefined" && toolRecordGroups.has(event.run_id)) demoteAssistantBubbleToTimeline(event.run_id);
     finishToolRecordGroup(event.run_id, "cancelled");
     addNotice(event.reason || "已在安全边界暂停；已完成的操作已保留。", "warning");
     closePendingApprovals();
@@ -2905,6 +2916,7 @@ function showEvent(event) {
     input.focus();
   } else if (event.type === "run.cancelled") {
     if (typeof clearLiveThinking === "function") clearLiveThinking();
+    if (typeof toolRecordGroups !== "undefined" && toolRecordGroups.has(event.run_id)) demoteAssistantBubbleToTimeline(event.run_id);
     finishToolRecordGroup(event.run_id, "cancelled");
     addNotice(event.reason || "本轮已取消；已执行操作不会回滚。");
     closePendingApprovals();
@@ -2934,7 +2946,9 @@ function showEvent(event) {
     );
     if (!event.recoverable && (!event.run_id || event.run_id === activeRunId)) {
       if (typeof clearLiveThinking === "function") clearLiveThinking();
-      finishToolRecordGroup(event.run_id || activeRunId, "error");
+      const targetRunId = event.run_id || activeRunId;
+      if (typeof toolRecordGroups !== "undefined" && toolRecordGroups.has(targetRunId)) demoteAssistantBubbleToTimeline(targetRunId);
+      finishToolRecordGroup(targetRunId, "error");
       closePendingApprovals();
       activeRunId = null;
       if (typeof renderPlanPermissionPreview === "function") {
@@ -4349,6 +4363,90 @@ async function openTaskReportDialog() {
     taskReportStatus.textContent = error.message;
   }
 }
+
+async function refreshPreviewServices() {
+  if (!previewServiceBar || !previewServiceLabel || !previewServiceOpen) return;
+  try {
+    const query = currentWorkingDirectory ? `?workspace=${encodeURIComponent(currentWorkingDirectory)}` : "";
+    const resp = await serviceFetch(`/previews${query}`);
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const items = Array.isArray(data.items) ? data.items : [];
+    const active = items[0] || null;
+    activePreviewService = active;
+    if (!active) {
+      previewServiceBar.hidden = true;
+      return;
+    }
+    previewServiceLabel.textContent = `预览中 :${active.port}`;
+    previewServiceOpen.href = active.url;
+    previewServiceOpen.title = active.url;
+    previewServiceBar.hidden = false;
+  } catch {
+    // 忽略连接尚未就绪时的静默刷新失败
+  }
+}
+
+async function openExternalUrl(url) {
+  if (!url || !/^https?:\/\//i.test(url)) return;
+  const tauriInvoke = window.__TAURI__?.core?.invoke || window.parent?.__TAURI__?.core?.invoke;
+  if (typeof tauriInvoke === "function") {
+    try {
+      await tauriInvoke("open_external_url", { url });
+      return;
+    } catch {
+      // 回退到服务端或浏览器打开
+    }
+  }
+  try {
+    const resp = await serviceFetch("/previews/open", {
+      method: "POST",
+      body: { url },
+    });
+    if (resp.ok) return;
+  } catch {
+    // 回退到浏览器默认打开方式
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
+previewServiceOpen?.addEventListener("click", (event) => {
+  const href = previewServiceOpen.getAttribute("href");
+  if (!href || href === "#") return;
+  event.preventDefault();
+  void openExternalUrl(href);
+});
+
+messages?.addEventListener("click", (event) => {
+  const link = event.target?.closest?.("a.md-link");
+  if (!link) return;
+  const href = link.getAttribute("href");
+  if (!href || !/^https?:\/\//i.test(href)) return;
+  event.preventDefault();
+  void openExternalUrl(href);
+});
+
+previewServiceStop?.addEventListener("click", async () => {
+  if (!activePreviewService) return;
+  previewServiceStop.disabled = true;
+  try {
+    const resp = await serviceFetch("/previews/stop", {
+      method: "POST",
+      body: { service_id: activePreviewService.service_id, workspace: activePreviewService.workspace },
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || data.stopped === false) {
+      addNotice(data.reason || "停止本地预览服务失败。", true);
+    } else {
+      addNotice(`已停止本地预览服务（127.0.0.1:${activePreviewService.port}）。`);
+    }
+    await refreshPreviewServices();
+  } catch (error) {
+    addNotice(error.message || "停止本地预览服务失败。", true);
+  } finally {
+    previewServiceStop.disabled = false;
+  }
+});
 
 if (openTaskReportButton) openTaskReportButton.addEventListener("click", () => { void openTaskReportDialog(); });
 if (closeTaskReportDialogButton) closeTaskReportDialogButton.addEventListener("click", () => taskReportDialog?.close());

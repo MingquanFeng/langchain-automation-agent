@@ -729,3 +729,21 @@ def test_empty_args_schema_error_self_healing_and_isolated_circuit_breaker(tmp_p
     )
     assert blocked.status == "error"
     assert "防死循环熔断" in blocked.content
+
+
+def test_renew_budget_guarantees_minimum_remaining_headroom():
+    """仅某一项耗尽而其他维度只剩极少余量时，续期应同步补足最小缓冲余量。"""
+    from agent.verification import renew_exhausted_budget_limits
+
+    limits = {"max_model_calls": 60, "max_tool_calls": 100, "max_run_tokens": 1_800_000, "max_run_duration_seconds": 5400}
+    renewed = renew_exhausted_budget_limits(
+        limits,
+        used_model_calls=55,   # 只剩 5 次 (< 12)
+        used_tool_calls=92,    # 只剩 8 次 (< 20)
+        used_tokens=1_814_147, # 已耗尽
+        used_duration_ms=1_200_000,
+    )
+    assert renewed["max_run_tokens"] >= 1_814_147 + 800_000
+    assert renewed["max_model_calls"] >= 55 + 12
+    assert renewed["max_tool_calls"] >= 92 + 20
+    assert renewed["max_run_duration_seconds"] == 5400

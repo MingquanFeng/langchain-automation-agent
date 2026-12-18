@@ -104,6 +104,8 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     "run_command": "workspace_command",
     "install_python_dependency": "workspace_command",
     "run_local_acceptance": "workspace_command",
+    "start_local_preview": "workspace_command",
+    "stop_local_preview": "workspace_command",
 
     # 通知工具：可能向 webhook 接收方投递消息。
     "notify": "external_effect",
@@ -147,6 +149,8 @@ ALWAYS_PER_CALL_APPROVAL_TOOLS: frozenset[str] = frozenset({
     "delete_directory",
     "install_python_dependency",
     "run_local_acceptance",
+    "start_local_preview",
+    "stop_local_preview",
     "install_skill",
     "configure_mcp_server",
     "git_stage",
@@ -309,8 +313,8 @@ def decide_tool_permission(
     定时任务和旧版 WebSocket 客户端，显式设为 True 时仍放行工具；
     当前桌面工作台不发送这个开关，而是通过 `approval_handler` 对有副作用的
     工具逐次确认。未分类工具即使有旧入口的整轮授权也始终拒绝。
-    当存在活跃开发计划（`has_active_plan=True`）时，不得借 `allow_all`
-    绕过任务边界；绑定计划授权（`has_plan_authorization=True`）时，
+    用户显式选择 `allow_all`（完全允许）时直接放行已登记工具；
+    非 `allow_all` 模式下绑定计划授权（`has_plan_authorization=True`）时，
     有副作用工具必须逐次核对任务边界并记录批准依据。
     """
     name = tool_name or ""
@@ -324,11 +328,10 @@ def decide_tool_permission(
         return "deny"
     if risk_level in {"read_only", "internal_state"}:
         return "allow"
-    # P3.1：已绑定计划授权，或有活跃开发计划时的 allow_all 模式，均不得绕过任务边界。
-    if has_plan_authorization or (has_active_plan and execution_mode == "allow_all"):
-        return "require_approval"
     if execution_mode == "allow_all":
         return "allow"
+    if has_plan_authorization:
+        return "require_approval"
     # 命令执行不能被旧的整轮 allow_write 绕过：它只在工作台获得本次授权
     # 后才会执行；没有 approval_handler 的入口默认拒绝。
     if risk_level in {"workspace_command", "external_read", "capability_config", "git_write"}:

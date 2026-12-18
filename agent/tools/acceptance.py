@@ -17,6 +17,7 @@ from ..acceptance_runner import (
     AcceptanceInstanceSpec,
     run_local_acceptance_suite,
 )
+from ..preview_manager import PREVIEW_MANAGER
 from ..context import check_cancelled, get_current_context
 from ..redaction import redact_sensitive_text
 from . import files as files_mod
@@ -171,4 +172,58 @@ def run_local_acceptance(
     return redact_sensitive_text(json.dumps(summary_payload, ensure_ascii=False, indent=2))
 
 
-ACCEPTANCE_TOOLS = [run_local_acceptance]
+def _resolve_preview_dir(cwd: str, ctx: Any) -> Path:
+    source_ws = getattr(ctx, "workspace", None) if ctx is not None else None
+    root = Path(source_ws).expanduser().resolve() if source_ws else files_mod.workspace_root()
+    candidate = (root / (cwd or ".")).resolve()
+    if not candidate.is_relative_to(root) or not candidate.is_dir():
+        raise ValueError("cwd 必须是当前工作目录内已存在的目录。")
+    return candidate
+
+
+@tool(parse_docstring=True)
+def start_local_preview(
+    cwd: str = ".",
+    port: int = 0,
+    startup_timeout_seconds: int = 12,
+) -> str:
+    """在 127.0.0.1 沙箱隔离下启动常驻本地预览服务（不会在工具返回后自动退出）。每次调用均需逐次审批。
+
+    Args:
+        cwd: 相对于原工作目录的子项目路径，默认 "."。
+        port: 回环监听端口，0 表示自动分配空闲端口，或指定 1024-65535 的端口。
+        startup_timeout_seconds: 服务启动就绪超时秒数（1-30，默认 12）。
+    """
+    ctx = get_current_context()
+    check_cancelled(ctx)
+    try:
+        project_root = _resolve_preview_dir(cwd, ctx)
+        result = PREVIEW_MANAGER.start_preview(
+            project_root,
+            port=port,
+            startup_timeout_seconds=float(startup_timeout_seconds),
+            context=ctx,
+        )
+    except (ValueError, RuntimeError, TimeoutError) as exc:
+        return redact_sensitive_text(json.dumps({"started": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+    return redact_sensitive_text(json.dumps({"started": True, **result}, ensure_ascii=False, indent=2))
+
+
+@tool(parse_docstring=True)
+def stop_local_preview(cwd: str = ".") -> str:
+    """停止指定工作区正在运行的常驻本地预览服务并释放端口。每次调用均需逐次审批。
+
+    Args:
+        cwd: 相对于原工作目录的子项目路径，默认 "."。
+    """
+    ctx = get_current_context()
+    check_cancelled(ctx)
+    try:
+        project_root = _resolve_preview_dir(cwd, ctx)
+        result = PREVIEW_MANAGER.stop_preview(workspace=project_root)
+    except ValueError as exc:
+        return redact_sensitive_text(json.dumps({"stopped": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+    return redact_sensitive_text(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+ACCEPTANCE_TOOLS = [run_local_acceptance, start_local_preview, stop_local_preview]

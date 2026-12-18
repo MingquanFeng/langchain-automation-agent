@@ -56,13 +56,25 @@ def renew_exhausted_budget_limits(
 
     if used_model_calls >= max_model:
         updated["max_model_calls"] = used_model_calls + 20
+    elif max_model - used_model_calls < 12:
+        updated["max_model_calls"] = used_model_calls + 12
+
     if used_tool_calls >= max_tool:
         updated["max_tool_calls"] = used_tool_calls + 40
-    if isinstance(used_tokens, int) and used_tokens >= max_tokens:
-        updated["max_run_tokens"] = used_tokens + 800_000
+    elif max_tool - used_tool_calls < 20:
+        updated["max_tool_calls"] = used_tool_calls + 20
+
+    if isinstance(used_tokens, int):
+        if used_tokens >= max_tokens:
+            updated["max_run_tokens"] = used_tokens + 800_000
+        elif max_tokens - used_tokens < 400_000:
+            updated["max_run_tokens"] = used_tokens + 400_000
+
     used_dur_sec = int((max(0, int(used_duration_ms)) + 999) // 1000)
     if used_dur_sec >= max_dur:
         updated["max_run_duration_seconds"] = used_dur_sec + 1800
+    elif max_dur - used_dur_sec < 600:
+        updated["max_run_duration_seconds"] = used_dur_sec + 600
     return updated
 
 

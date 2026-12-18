@@ -697,3 +697,42 @@ def create_item(item: ItemIn):
     assert web_checks["async_list_filtering"]["passed"] is True
     assert web_checks["async_list_filtering"]["actual"]["kind"] == "tabs"
     assert report["cleanup"]["cleanup_complete"] is True
+
+
+def test_generic_web_acceptance_detects_invisible_svg_stroke(tmp_path: Path) -> None:
+    """通用 Web 验收应检出引用未定义 CSS 变量导致描边和填充均无效的 SVG 图形。"""
+    from agent import acceptance_runner as acc_mod
+
+    ok, _, _ = acc_mod.check_browser_driver_available()
+    if not ok:
+        pytest.skip("无可用浏览器驱动，跳过真实 SVG 样式检查测试")
+
+    app_dir = tmp_path / "svg_app"
+    app_dir.mkdir()
+    (app_dir / "main.py").write_text(
+        """
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
+
+app = FastAPI()
+
+@app.get("/")
+def index():
+    return HTMLResponse('''<!doctype html>
+<html><body>
+  <button>提交</button>
+  <svg width="200" height="80">
+    <line class="flow-edge" x1="10" y1="40" x2="180" y2="40" style="stroke: var(--missing-accent); fill: none;" />
+  </svg>
+</body></html>''')
+""",
+        encoding="utf-8",
+    )
+    report = acc_mod.run_local_acceptance_suite(
+        acc_mod.AcceptanceInstanceSpec(project_root=app_dir, mode="auto"),
+    )
+    assert report["passed"] is False
+    svg_chk = report["web_result"]["checks"]["svg_graphic_visibility"]
+    assert svg_chk["passed"] is False
+    assert svg_chk["actual"]["invisible_shapes"] >= 1
+    assert "line.flow-edge" in svg_chk["actual"]["elements"]

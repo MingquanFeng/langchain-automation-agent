@@ -757,3 +757,46 @@ def test_p4_approved_extra_write_path_does_not_fail_preflight(tmp_path):
     )
     assert mw.wrap_tool_call(req3, write_test) == "ok"
     assert ctx_reloaded.change_audit["unknown"] == []
+
+
+def test_edit_rstrip_fallback_and_line_hint_on_mismatch(edit_workspace):
+    """精确匹配因行尾空白差一点失败时，若行尾归一化后全文件唯一匹配应成功；仍失败时应给出行号提示。"""
+    workspace, _ = edit_workspace
+    target = workspace / "app.js"
+    target.write_text("function a() {   \n  return 1;\n}\nfunction b() {\n  return 2;\n}\n", encoding="utf-8")
+    context = AgentContext()
+
+    # 1. old_text 少了行尾空格，但按 rstrip 全文件唯一匹配，应成功替换
+    preview = _prepare_edit(
+        context,
+        "rstrip-ok",
+        path="app.js",
+        old="function a() {\n  return 1;\n}",
+        new="function a() {\n  return 10;\n}",
+    )
+    assert preview.error is None
+    res = edits_mod.edit_file.func(
+        path="app.js",
+        old_text="function a() {\n  return 1;\n}",
+        new_text="function a() {\n  return 10;\n}",
+        replace_all=False,
+        runtime=_runtime(context, "rstrip-ok"),
+    )
+    assert res.startswith("已编辑 ")
+    assert "return 10;" in target.read_text(encoding="utf-8")
+
+    # 2. 仍不匹配时，应提示总行数与相近行号，且 edit_files 标明 edits[idx]
+    group_res = edits_mod.prepare_approval_preview(
+        "edit_files",
+        "group-hint",
+        {
+            "edits": [
+                {"path": "app.js", "old_text": "function b() {\n  return 999;\n}", "new_text": "x"},
+            ]
+        },
+        context,
+    )
+    assert group_res.error is not None
+    assert "edits[1] (app.js)" in group_res.error
+    assert "共 6 行" in group_res.error
+    assert "第 4 行附近" in group_res.error

@@ -5,18 +5,20 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import webbrowser
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from secrets import compare_digest
 from urllib.parse import unquote
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.cors import CORSMiddleware
 
 from agent.config import DATA_DIR, MODEL, RUNTIME
+from agent.preview_manager import PREVIEW_MANAGER
 from agent.redaction import install_log_redaction
 from agent.workspace import (
     current_workspace,
@@ -113,6 +115,7 @@ async def lifespan(app: FastAPI):
     for handle in app.state.run_manager.active():
         app.state.run_manager.cancel(handle.run_id, disconnect=True)
     stop_scheduler()
+    PREVIEW_MANAGER.stop_all_previews()
     app.state.desktop_access = None
 
 
@@ -284,6 +287,33 @@ async def reload_active_model() -> dict[str, str]:
         "provider": MODEL.provider,
         "model": MODEL.model,
     }
+
+
+@app.get("/previews")
+def list_previews_route(workspace: str | None = None) -> dict[str, Any]:
+    """列出当前由 Runtime 托管的常驻本地预览服务。"""
+    return {"items": PREVIEW_MANAGER.list_previews(workspace=workspace)}
+
+
+@app.post("/previews/stop")
+def stop_preview_route(payload: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+    """停止指定的常驻本地预览服务。"""
+    data = payload or {}
+    return PREVIEW_MANAGER.stop_preview(
+        workspace=data.get("workspace"),
+        service_id=data.get("service_id"),
+    )
+
+
+@app.post("/previews/open")
+def open_preview_route(payload: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+    """使用系统默认浏览器打开指定的本地预览或 HTTP(S) 链接。"""
+    data = payload or {}
+    raw_url = str(data.get("url") or "").strip()
+    if not (raw_url.startswith("http://") or raw_url.startswith("https://")):
+        raise HTTPException(status_code=400, detail="仅支持打开 http:// 或 https:// 链接。")
+    opened = webbrowser.open(raw_url, new=2)
+    return {"opened": bool(opened), "url": raw_url}
 
 
 app.include_router(tasks_router)

@@ -177,6 +177,60 @@ def _read_editable(path: str) -> tuple[Path | None, str | None, str]:
     return target, text, ""
 
 
+def _rstrip_line_replace(current: str, old_text: str, new_text: str) -> str | None:
+    """当精确匹配失败时，仅在忽略行尾空白后全文件唯一匹配 1 次的情况下安全替换。"""
+    old_lines = old_text.splitlines()
+    if not old_lines or not any(line.strip() for line in old_lines):
+        return None
+    cur_lines = current.splitlines(keepends=True)
+    n = len(old_lines)
+    if len(cur_lines) < n:
+        return None
+    norm_old = [line.rstrip(" \t\r\n") for line in old_lines]
+    matches: list[int] = []
+    for idx in range(len(cur_lines) - n + 1):
+        if [cur_lines[idx + j].rstrip(" \t\r\n") for j in range(n)] == norm_old:
+            matches.append(idx)
+            if len(matches) > 1:
+                return None
+    if len(matches) != 1:
+        return None
+    start = matches[0]
+    before = "".join(cur_lines[:start])
+    matched_block = "".join(cur_lines[start : start + n])
+    after = "".join(cur_lines[start + n :])
+    # 若原 old_text 不含末尾换行而文件对应行有换行，保留该换行避免粘连下一行
+    suffix_nl = ""
+    if not old_text.endswith(("\n", "\r")) and matched_block.endswith(("\r\n", "\n")) and not new_text.endswith(("\n", "\r")):
+        suffix_nl = "\r\n" if matched_block.endswith("\r\n") else "\n"
+    return before + new_text + suffix_nl + after
+
+
+def _missing_old_text_hint(current: str, old_text: str) -> str:
+    """生成带总行数与相近行号的定位提示，避免模型盲目分段重读整个文件。"""
+    cur_lines = current.splitlines()
+    total_lines = len(cur_lines)
+    probe = ""
+    for line in old_text.splitlines():
+        stripped = line.strip()
+        if len(stripped) >= 4:
+            probe = stripped
+            break
+        if not probe and stripped:
+            probe = stripped
+    hits: list[int] = []
+    if probe:
+        for lineno, line in enumerate(cur_lines, 1):
+            if probe in line:
+                hits.append(lineno)
+                if len(hits) >= 3:
+                    break
+    if hits:
+        locs = "、".join(str(h) for h in hits)
+        return f"文件中找不到 old_text（共 {total_lines} 行）；首段相近内容出现在第 {locs} 行附近，请用 read_file 读取该范围后使用完全一致的原文。"
+    return f"文件中找不到 old_text（共 {total_lines} 行）；请先用 read_file 读取目标范围后使用完全一致的原文。"
+
+
 def _replacement(
     current: str,
     old_text: str,
@@ -190,7 +244,11 @@ def _replacement(
         return None, "old_text 与 new_text 相同，没有需要保存的变化。"
     occurrences = current.count(old_text)
     if occurrences == 0:
-        return None, "文件中找不到 old_text；请重新读取文件后使用完全一致的原文。"
+        if not replace_all:
+            relaxed = _rstrip_line_replace(current, old_text, new_text)
+            if relaxed is not None and relaxed != current:
+                return relaxed, ""
+        return None, _missing_old_text_hint(current, old_text)
     if occurrences > 1 and not replace_all:
         return None, (
             f"old_text 在文件中出现 {occurrences} 次。请扩大上下文使它唯一，"
@@ -413,17 +471,17 @@ def _prepare_edit_group(edits: object) -> tuple[_PreparedGroup | None, str]:
         return None, "整组编辑需要 1-20 处修改。"
     original: dict[Path, str] = {}
     proposed: dict[Path, str] = {}
-    for edit in edits:
+    for idx, edit in enumerate(edits, 1):
         if not isinstance(edit, dict):
-            return None, "整组编辑的每一项必须包含 path、old_text 和 new_text。"
+            return None, f"整组编辑第 {idx} 项必须包含 path、old_text 和 new_text。"
         path = edit.get("path")
         old_text = edit.get("old_text")
         new_text = edit.get("new_text")
         replace_all = edit.get("replace_all", False)
         if not all(isinstance(value, str) for value in (path, old_text, new_text)):
-            return None, "整组编辑的 path、old_text、new_text 必须是字符串。"
+            return None, f"整组编辑第 {idx} 项的 path、old_text、new_text 必须是字符串。"
         if type(replace_all) is not bool:
-            return None, "整组编辑的 replace_all 必须是布尔值。"
+            return None, f"整组编辑第 {idx} 项的 replace_all 必须是布尔值。"
         target, current, err = _read_editable(path)
         if target is None or current is None:
             return None, err
@@ -434,7 +492,7 @@ def _prepare_edit_group(edits: object) -> tuple[_PreparedGroup | None, str]:
             return None, "文件在生成整组预览时发生变化，请重新读取。"
         updated, err = _replacement(proposed[target], old_text, new_text, replace_all)
         if updated is None:
-            return None, f"{path}：{err}"
+            return None, f"edits[{idx}] ({path})：{err}"
         proposed[target] = updated
 
     changes = []

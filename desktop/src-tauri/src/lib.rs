@@ -483,6 +483,45 @@ fn reveal_workspace_file(path: String, state: State<'_, Arc<RuntimeState>>) -> R
     }
 }
 
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("仅支持打开合法的 http:// 或 https:// 链接。".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|error| format!("无法打开默认浏览器：{error}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .spawn()
+            .map_err(|error| format!("无法打开默认浏览器：{error}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|error| format!("无法打开默认浏览器：{error}"))?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = trimmed;
+        Err("当前平台暂不支持打开外部链接。".into())
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DesktopSettings {
@@ -1135,7 +1174,8 @@ pub fn run() {
             save_desktop_settings,
             set_working_directory,
             remove_working_directory,
-            reveal_workspace_file
+            reveal_workspace_file,
+            open_external_url
         ])
         .setup(|app| {
             let state = create_runtime_state(app.handle())

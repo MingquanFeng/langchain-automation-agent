@@ -1030,6 +1030,37 @@ def verify_generic_web_acceptance(
                     "expected": {"min_text_or_controls": 1},
                     "actual": {"body_chars": len(body_text), "controls": interactive_count},
                 }
+                svg_check = page.evaluate("""() => {
+                  const svgs = Array.from(document.querySelectorAll('svg'));
+                  if (!svgs.length) return { has_svg: false, invisible: [] };
+                  const invisible = [];
+                  for (const svg of svgs) {
+                    const style = window.getComputedStyle(svg);
+                    if (style.display === 'none' || style.visibility === 'hidden') continue;
+                    const shapes = svg.querySelectorAll('line, path, polyline, polygon, rect, circle');
+                    for (const el of shapes) {
+                      const s = window.getComputedStyle(el);
+                      const rect = el.getBoundingClientRect();
+                      if (rect.width === 0 && rect.height === 0) continue;
+                      const stroke = (s.stroke || '').trim();
+                      const fill = (s.fill || '').trim();
+                      const noStroke = !stroke || stroke === 'none' || stroke === 'rgba(0, 0, 0, 0)' || stroke === 'transparent';
+                      const noFill = !fill || fill === 'none' || fill === 'rgba(0, 0, 0, 0)' || fill === 'transparent';
+                      if (noStroke && noFill) {
+                        const cls = el.getAttribute('class');
+                        invisible.push(el.tagName.toLowerCase() + (cls ? '.' + cls.trim().split(/\\s+/).join('.') : ''));
+                      }
+                    }
+                  }
+                  return { has_svg: true, invisible };
+                }""")
+                if svg_check.get("has_svg"):
+                    invisible_items = list(svg_check.get("invisible") or [])
+                    web_checks["svg_graphic_visibility"] = {
+                        "passed": len(invisible_items) == 0,
+                        "expected": {"invisible_shapes": 0},
+                        "actual": {"invisible_shapes": len(invisible_items), "elements": invisible_items[:8]},
+                    }
                 shot_init = screenshot_dir / "initial_page.png"
                 page.screenshot(path=str(shot_init))
                 screenshots["initial_page"] = str(shot_init)

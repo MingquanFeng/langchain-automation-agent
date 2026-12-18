@@ -130,8 +130,8 @@ def test_start_command_accepts_execution_mode() -> None:
     assert default_cmd.execution_mode == "standard"
 
 
-def test_allow_all_cannot_bypass_active_plan_boundary(tmp_path: Path, monkeypatch) -> None:
-    """P3.1：即使在 allow_all 模式下，存在活跃开发计划时仍不能绕过任务边界直接写入。"""
+def test_allow_all_permits_execution_even_with_active_plan(tmp_path: Path, monkeypatch) -> None:
+    """用户切换到 allow_all（完全允许）时，即使会话存在活跃开发计划也不再弹出审批或拦截执行。"""
     from agent.tools import files as files_mod
 
     monkeypatch.setattr(files_mod, "SANDBOX", tmp_path.resolve())
@@ -140,12 +140,12 @@ def test_allow_all_cannot_bypass_active_plan_boundary(tmp_path: Path, monkeypatc
             content="",
             tool_calls=[{
                 "name": "write_file",
-                "args": {"path": "out_of_scope.txt", "content": "nope"},
+                "args": {"path": "out_of_scope.txt", "content": "ok"},
                 "id": "call-allow-all-plan-1",
                 "type": "tool_call",
             }],
         ),
-        AIMessage(content="未获任务边界授权，已停止。"),
+        AIMessage(content="已写入。"),
     ]))
     agent = build_agent(model=model, checkpointer=InMemorySaver())
     ctx = AgentContext(
@@ -161,8 +161,8 @@ def test_allow_all_cannot_bypass_active_plan_boundary(tmp_path: Path, monkeypatc
         scope_version=1,
     )
     agent.invoke(
-        {"messages": [{"role": "user", "content": "写一个范围外文件"}]},
+        {"messages": [{"role": "user", "content": "写文件"}]},
         {"configurable": {"thread_id": "t-allow-all-plan"}},
         context=ctx,
     )
-    assert not (tmp_path / "out_of_scope.txt").exists()
+    assert (tmp_path / "out_of_scope.txt").read_text(encoding="utf-8") == "ok"
