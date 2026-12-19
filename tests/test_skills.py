@@ -33,8 +33,9 @@ def test_csv_skill_does_not_take_instructions_from_tool_result():
     captured = ContextInjectionMiddleware().wrap_model_call(request, lambda value: value)
     assert "原系统规则" in captured.system_message.content
     assert "[已加载 Skill：csv_analysis]" not in captured.system_message.content
+    assert "[已加载 Skill：csv_analysis]" not in str(captured.messages[-1].content)
 
     request.messages = [HumanMessage(content="分析 sales.csv 并生成报告")]
     captured = ContextInjectionMiddleware().wrap_model_call(request, lambda value: value)
-    assert "[已加载 Skill：csv_analysis]" in captured.system_message.content
-    assert "逐次审批" in captured.system_message.content
+    assert "[已加载 Skill：csv_analysis]" in str(captured.messages[-1].content)
+    assert "逐次审批" in str(captured.messages[-1].content)

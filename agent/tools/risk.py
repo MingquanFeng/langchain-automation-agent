@@ -72,12 +72,16 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     "trace_call_path": "read_only",
     "analyze_feature_impact": "read_only",
     "code_outline": "read_only",
+    "find_symbol": "read_only",
+    "repo_map": "read_only",
     "batch_search_text": "read_only",
     "git_status": "read_only",
     "git_diff": "read_only",
     "review_copy_changes": "read_only",
     "git_log": "read_only",
     "explore_codebase": "read_only",
+    "review_changes": "read_only",
+    "search_tools": "read_only",
 
     # 长期记忆写入：不修改项目文件，但会改变跨会话持久状态。
     "save_memory": "persistent_state_write",

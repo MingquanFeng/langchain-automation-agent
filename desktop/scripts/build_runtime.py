@@ -86,6 +86,12 @@ def build_pyinstaller_args(python: Path) -> list[str]:
         # jsonschema 的 URL 格式校验依赖 rfc3987_syntax 的 Lark 语法文件。
         "--collect-data",
         "rfc3987_syntax",
+        "--collect-data",
+        "tree_sitter_language_pack",
+        "--hidden-import",
+        "tree_sitter",
+        "--hidden-import",
+        "tree_sitter_language_pack",
         "--hidden-import",
         "langchain_deepseek",
         "--hidden-import",

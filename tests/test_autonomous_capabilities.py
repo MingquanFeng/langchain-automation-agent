@@ -312,8 +312,10 @@ def test_approved_skill_is_recalled_in_next_turn(isolated_cap_env):
     )
     request.override = lambda **kwargs: SimpleNamespace(**kwargs)
     captured = ContextInjectionMiddleware().wrap_model_call(request, lambda value: value)
-    assert "[已加载 Skill：release_checklist" in captured.system_message.content
-    assert "确认所有测试通过。" in captured.system_message.content
+    hint_msg = captured.messages[-1]
+    assert getattr(hint_msg, "name", None) == "context_hint"
+    assert "[已加载 Skill：release_checklist" in hint_msg.content
+    assert "确认所有测试通过。" in hint_msg.content
 
 
 def test_approved_skill_from_https_url_and_mcp_callable_in_next_turn(isolated_cap_env, monkeypatch):

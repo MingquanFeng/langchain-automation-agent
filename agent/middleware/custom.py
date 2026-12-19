@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 # Any：typing 的任意类型标注，用于描述钩子的返回值。
+import json
 from typing import Any
 import logging
 import re
@@ -37,6 +38,7 @@ from langchain.agents.middleware import AgentMiddleware, AgentState, hook_config
 # ToolMessage：工具执行结果消息。
 from langchain.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
+from langchain_core.utils.function_calling import convert_to_openai_tool
 
 # Runtime：LangGraph 的运行时对象，
 # runtime.context 就是 invoke 时传进来的 AgentContext。
@@ -350,9 +352,11 @@ def _compact_messages_for_budget(
     file_digests: dict[str, dict[str, Any]] | None = None,
     stale_files: list[str] | None = None,
     constraints: list[str] | None = None,
+    extra_messages: list[Any] | None = None,
 ) -> list[Any]:
     """当单次请求消息与系统提示超过预算时，仅对本次请求压缩较早轮次。"""
-    if count_tokens_approximately([system_message, *messages]) <= budget:
+    tail = list(extra_messages or [])
+    if count_tokens_approximately([system_message, *messages, *tail]) <= budget:
         return messages
 
     groups = _split_turn_groups(messages)
@@ -375,7 +379,7 @@ def _compact_messages_for_budget(
             ),
             name="context_summary",
         )
-        if count_tokens_approximately([system_message, summary_preview, *candidate_kept]) > budget:
+        if count_tokens_approximately([system_message, summary_preview, *candidate_kept, *tail]) > budget:
             break
         kept_groups.insert(0, candidate_group)
         split_index -= 1
@@ -393,6 +397,119 @@ def _compact_messages_for_budget(
         name="context_summary",
     )
     return [summary_message, *(msg for group in kept_groups for msg in group)]
+
+
+_CORE_READ_TOOLS = frozenset({
+    "directory_tree", "search_files", "search_text", "search_knowledge",
+    "list_files", "file_info", "read_file", "read_json", "read_csv",
+    "list_memories", "save_memory", "search_tools", "write_todos",
+})
+_CORE_WRITE_TOOLS = frozenset({"write_file", "edit_file", "edit_files", "run_command"})
+_CODING_TOOLS = frozenset({
+    "inspect_project_entries", "trace_call_path", "analyze_feature_impact",
+    "code_outline", "find_symbol", "repo_map", "batch_search_text", "git_status", "git_diff",
+    "review_copy_changes", "git_log", "list_file_backups", "restore_file_backup",
+    "run_command", "install_python_dependency", "run_local_acceptance",
+    "start_local_preview", "stop_local_preview", "git_stage", "git_commit",
+    "git_branch", "explore_codebase", "review_changes", "create_directory", "move_file", "delete_file",
+})
+_FILE_MGMT_TOOLS = frozenset({
+    "append_file", "save_json", "create_directory", "copy_file", "move_file",
+    "delete_file", "copy_directory", "move_directory", "delete_directory",
+})
+_DOC_TOOLS = frozenset({"read_docx", "read_xlsx", "read_pdf", "ocr_document"})
+_CHART_TOOLS = frozenset({"generate_chart"})
+_WEB_TOOLS = frozenset({"web_search", "fetch_web_page", "github_source", "deepwiki_structure", "deepwiki_question"})
+_MCP_CAP_TOOLS = frozenset({"install_skill", "configure_mcp_server", "call_mcp_tool", "read_mcp_resource", "get_mcp_prompt"})
+_NOTIFY_TOOLS = frozenset({"notify", "notify_summary"})
+_MEMORY_ADMIN_TOOLS = frozenset({"delete_memory"})
+
+_CODING_HINT_RE = re.compile(
+    r"(?:开发|实现|修复|重构|调试|代码|源码|函数|接口|后端|前端|测试|依赖|项目|功能|仓库|"
+    r"bug|fix|feat|test|pytest|npm|cargo|git|python|typescript|javascript|rust|api|sql|页面|组件|模块)",
+    re.IGNORECASE,
+)
+_FILE_MGMT_HINT_RE = re.compile(r"(?:整理|归类|移动|复制|重命名|删除|清理目录|创建目录|追加|json)", re.IGNORECASE)
+_DOC_HINT_RE = re.compile(r"(?:word|docx|excel|xlsx|pdf|ocr|扫描|图片文字|表格|文档解析)", re.IGNORECASE)
+_CHART_HINT_RE = re.compile(r"(?:图表|chart|svg|柱状图|折线图|饼图|可视化|画图)", re.IGNORECASE)
+_WEB_HINT_RE = re.compile(r"(?:网页|联网|搜索|检索|url|https?://|github|deepwiki|官网|文档查证)", re.IGNORECASE)
+_CAP_HINT_RE = re.compile(r"(?:skill|技能|mcp)", re.IGNORECASE)
+_NOTIFY_HINT_RE = re.compile(r"(?:通知|提醒|webhook|推送)", re.IGNORECASE)
+_MEMORY_DEL_HINT_RE = re.compile(r"(?:删除记忆|清理记忆|忘记|移除记忆)", re.IGNORECASE)
+_BACKUP_HINT_RE = re.compile(r"(?:备份|恢复|回滚|backup|restore)", re.IGNORECASE)
+
+_TOOL_SCHEMA_CHAR_CACHE: dict[tuple[str, int], int] = {}
+
+
+def _tool_schema_chars(tools: list[Any]) -> int:
+    total = 0
+    for tool in tools:
+        name = str(getattr(tool, "name", "") or "")
+        desc_len = len(str(getattr(tool, "description", "") or ""))
+        key = (name, desc_len)
+        cached = _TOOL_SCHEMA_CHAR_CACHE.get(key)
+        if cached is None:
+            try:
+                cached = len(json.dumps(convert_to_openai_tool(tool), ensure_ascii=False))
+            except Exception:
+                cached = len(name) + desc_len
+            _TOOL_SCHEMA_CHAR_CACHE[key] = cached
+        total += cached
+    return total
+
+
+def _select_run_tool_profile(instruction: str, ctx: AgentContext) -> tuple[str, frozenset[str]]:
+    """Run 启动前确定性工具分流：整次 Run 内保持工具列表稳定以命中前缀缓存。"""
+    mode = getattr(ctx, "execution_mode", "standard")
+    if mode == "readonly":
+        readonly_base = {
+            name for name, level in TOOL_RISK_LEVELS.items()
+            if level == "read_only" and name not in _DOC_TOOLS
+        }
+        readonly_base.add("search_tools")
+        readonly_base.add("write_todos")
+        if _DOC_HINT_RE.search(instruction):
+            readonly_base.update(_DOC_TOOLS)
+        return "readonly", frozenset(readonly_base)
+
+    is_coding = bool(
+        _CODING_HINT_RE.search(instruction)
+        or ctx.plan_state.todos
+        or getattr(ctx, "dev_task_id", "")
+        or getattr(ctx, "isolated_copy", None) is not None
+        or ctx.repair_session is not None
+    )
+    selected = set(_CORE_READ_TOOLS) | set(_CORE_WRITE_TOOLS)
+    profile = "lightweight"
+    if is_coding:
+        selected.update(_CODING_TOOLS)
+        profile = "coding"
+
+    has_office = False
+    if _FILE_MGMT_HINT_RE.search(instruction):
+        selected.update(_FILE_MGMT_TOOLS)
+    if _DOC_HINT_RE.search(instruction):
+        selected.update(_DOC_TOOLS)
+        has_office = True
+    if _CHART_HINT_RE.search(instruction):
+        selected.update(_CHART_TOOLS)
+        has_office = True
+    if _WEB_HINT_RE.search(instruction):
+        selected.update(_WEB_TOOLS)
+    if _CAP_HINT_RE.search(instruction):
+        selected.update(_MCP_CAP_TOOLS)
+    elif mcp_context_for():
+        selected.update({"call_mcp_tool", "read_mcp_resource", "get_mcp_prompt"})
+    if _NOTIFY_HINT_RE.search(instruction):
+        selected.update(_NOTIFY_TOOLS)
+    if _MEMORY_DEL_HINT_RE.search(instruction):
+        selected.update(_MEMORY_ADMIN_TOOLS)
+    if _BACKUP_HINT_RE.search(instruction):
+        selected.update({"list_file_backups", "restore_file_backup"})
+
+    if profile == "lightweight" and has_office:
+        profile = "office"
+    return profile, frozenset(selected)
 
 
 class ContextInjectionMiddleware(AgentMiddleware):
@@ -418,6 +535,8 @@ class ContextInjectionMiddleware(AgentMiddleware):
             r"(?:只|仅)调用(?:一|1)次\s*install_python_dependency", instruction,
         ))
         ctx.command_attempted = False
+        ctx.unlocked_tools.clear()
+        ctx.tool_profile, ctx.base_tool_names = _select_run_tool_profile(instruction, ctx)
 
     def wrap_model_call(self, request, handler):
         """
@@ -586,26 +705,42 @@ class ContextInjectionMiddleware(AgentMiddleware):
         # 所以必须把原提示词的内容拼回去，
         # 否则原提示词会被冲掉 ——
         # 模型就不知道自己该怎么扮演了。
-        available_tools = request.tools
+        available_tools = list(request.tools)
+        tool_names_in_request = {getattr(t, "name", "") for t in available_tools}
+        is_full_registry = len(available_tools) >= 40 or "search_tools" in tool_names_in_request
+        if ctx.base_tool_names is None:
+            instruction = latest.content if latest is not None and isinstance(latest.content, str) else ""
+            ctx.tool_profile, ctx.base_tool_names = _select_run_tool_profile(instruction, ctx)
+
+        active_profile = ctx.tool_profile or "all"
         if ctx.single_install:
-            # 安装任务仍可读取项目文件，但不向模型提供 run_command 等其他副作用工具。
+            active_profile = "single_install"
             available_tools = [
                 tool for tool in available_tools if (
                     tool.name == "install_python_dependency"
                     or decide_tool_permission(tool.name, allow_write=False) == "allow"
                 )
             ]
+        elif ctx.single_command:
+            active_profile = "single_command"
+        elif is_full_registry and ctx.base_tool_names is not None:
+            allowed_names = set(ctx.base_tool_names) | set(ctx.unlocked_tools)
+            available_tools = [tool for tool in available_tools if tool.name in allowed_names]
         if (ctx.single_command or ctx.single_install) and ctx.command_attempted:
             available_tools = []
         if ctx.plan_state.terminated_by_user:
             available_tools = []
-        system_message = SystemMessage(content=(content or "") + extra)
+
+        # 保持 SystemMessage 为静态前缀，动态上下文放到请求末尾 context_hint 以命中前缀缓存。
+        system_message = SystemMessage(content=content or "")
+        hint_text = extra.strip()
+        dynamic_hint = HumanMessage(content=hint_text, name="context_hint") if hint_text else None
         filtered_messages = [
             message for message in request.messages
             if not (
-                isinstance(message, AIMessage)
+                isinstance(message, (AIMessage, HumanMessage))
                 and message.name == "context_hint"
-                and not message.tool_calls
+                and not getattr(message, "tool_calls", None)
             )
         ]
         compacted_messages = _compact_messages_for_budget(
@@ -614,14 +749,19 @@ class ContextInjectionMiddleware(AgentMiddleware):
             file_digests=ctx.file_digests,
             stale_files=stale_files,
             constraints=ctx.key_constraints,
+            extra_messages=[dynamic_hint] if dynamic_hint is not None else None,
         )
+        sent_messages = [*compacted_messages, dynamic_hint] if dynamic_hint is not None else compacted_messages
         summary_msg = next(
             (m for m in compacted_messages if isinstance(m, HumanMessage) and m.name == "context_summary"),
             None,
         )
+        schema_chars = _tool_schema_chars(available_tools)
+        metrics_snap = ctx.metrics.snapshot()
         ctx.context_debug = {
             "system_chars": len(system_message.text or ""),
             "system_tokens_approx": count_tokens_approximately([system_message]),
+            "dynamic_hint_chars": len(hint_text),
             "skill_injected": bool(skill_part),
             "skill_chars": len(skill_part),
             "mcp_injected": bool(mcp_part),
@@ -632,12 +772,17 @@ class ContextInjectionMiddleware(AgentMiddleware):
             "knowledge_chars": len(knowledge_part),
             "raw_messages_count": len(request.messages),
             "filtered_messages_count": len(filtered_messages),
-            "sent_messages_count": len(compacted_messages),
+            "sent_messages_count": len(sent_messages),
             "compacted": summary_msg is not None,
             "compacted_summary_chars": len(str(summary_msg.content)) if summary_msg is not None else 0,
-            "estimated_input_tokens": count_tokens_approximately([system_message, *compacted_messages]),
+            "estimated_input_tokens": count_tokens_approximately([system_message, *sent_messages]),
             "budget_tokens": CONTEXT_INPUT_BUDGET,
             "available_tools_count": len(available_tools),
+            "tool_count": len(available_tools),
+            "tool_schema_chars": schema_chars,
+            "tool_profile": active_profile,
+            "unlocked_tools": sorted(ctx.unlocked_tools),
+            "cached_tokens": metrics_snap.get("cached_tokens"),
         }
         new_request = request.override(
             system_message=system_message,
@@ -646,7 +791,7 @@ class ContextInjectionMiddleware(AgentMiddleware):
             tools=available_tools,
             # 旧会话仍有内部提示；仅过滤并按预算压缩本次模型请求，不改持久化历史。
             # 保留带 tool_calls 的消息，避免破坏调用与结果的协议配对。
-            messages=compacted_messages,
+            messages=sent_messages,
         )
         return handler(new_request)
 
@@ -733,8 +878,21 @@ class TimingMiddleware(AgentMiddleware):
                               and item[key] >= 0 for item in usages) else None
             for key in ("input_tokens", "output_tokens", "total_tokens")
         }
+        cached_values: list[int] = []
+        for item in usages:
+            if not isinstance(item, dict):
+                continue
+            details = item.get("input_token_details")
+            val = details.get("cache_read") if isinstance(details, dict) else None
+            if not isinstance(val, int) or val < 0:
+                val = item.get("cached_tokens")
+            if isinstance(val, int) and val >= 0:
+                cached_values.append(val)
+        usage["cached_tokens"] = sum(cached_values) if usages and len(cached_values) == len(usages) else None
         duration_ms = int((time.perf_counter() - started) * 1000)
         ctx.metrics.record_model(usage, duration_ms)
+        if isinstance(ctx.context_debug, dict):
+            ctx.context_debug["cached_tokens"] = ctx.metrics.snapshot().get("cached_tokens")
         self._save_call(ctx, {"call_id": call_id, "kind": "model", "name": "",
                               "status": "succeeded", "duration_ms": duration_ms,
                               "input_tokens": usage["input_tokens"],

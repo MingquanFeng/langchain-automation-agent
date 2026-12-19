@@ -552,6 +552,7 @@ def build_and_archive_task_report(
     sync_state: str | None = None,
     sync_block_reason: str = "",
     conflicts: list[dict[str, Any]] | None = None,
+    code_review: str = "",
 ) -> dict[str, Any]:
     """P7.2 / P7.4：生成并归档结构化与 Markdown 交付报告（清理测试副本后仍可回看）。"""
     dev_task = store.get_dev_task(task_id, workspace=workspace)
@@ -683,6 +684,7 @@ def build_and_archive_task_report(
         "repair_process": issues,
         "sync_batches": sync_batches[:3],
         "budget": _budget_summary_from_task(dev_task),
+        "code_review": redact_sensitive_text(code_review) if code_review else "",
         "updated_at": time.time(),
     })
 
@@ -722,6 +724,8 @@ def build_and_archive_task_report(
     md_lines.extend(["", "## 脱敏差异"])
     for d in report_payload["diffs"]:
         md_lines.append(f"- `{d['path']}` ({d['kind']}, {d['classification']})")
+    if report_payload.get("code_review"):
+        md_lines.extend(["", "## 独立审查摘要", report_payload["code_review"]])
 
     _atomic_write_bytes(md_path, "\n".join(md_lines).encode("utf-8"))
     _atomic_write_bytes(json_path, json.dumps(report_payload, ensure_ascii=False, indent=2).encode("utf-8"))

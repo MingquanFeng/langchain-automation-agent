@@ -77,7 +77,9 @@ def large_tool_output() -> dict:
         "old_results_cleared": any(item.response_metadata.get("context_editing", {}).get("cleared")
                                    for item in seen_tools[:-1]),
         "latest_result_present": seen_tools[-1].content == history[-2].content,
-        "current_instruction_present": seen[-1].content == history[-1].content,
+        "current_instruction_present": any(
+            getattr(item, "content", None) == history[-1].content for item in seen
+        ),
         "original_history_preserved": [item.content for item in saved_tools] ==
                                       [item.content for item in history if isinstance(item, ToolMessage)],
     }
@@ -97,7 +99,9 @@ def long_conversation() -> dict:
     seen, saved, duration_ms = _invoke(model, history, thread_id="context-long-chat")
     checks = {
         "input_within_32k": count_tokens_approximately(seen) <= 32_000,
-        "current_instruction_present": seen[-1].content == history[-1].content,
+        "current_instruction_present": any(
+            getattr(item, "content", None) == history[-1].content for item in seen
+        ),
         "original_history_preserved": saved[:len(history)] == history,
     }
     return {"case_id": "long_conversation", "passed": all(checks.values()), "checks": checks,
@@ -124,7 +128,7 @@ def workspace_switch(root: Path) -> dict:
         seen, _, elapsed = _invoke(model, [HumanMessage(content="项目代号是什么？")],
                                    store=store, workspace=workspace,
                                    thread_id=f"context-workspace-{index}")
-        prompts.append(str(seen[0].content))
+        prompts.append("\n".join(str(item.content) for item in seen))
         duration_ms += elapsed
     checks = {"first_only_cedar": "雪松" in prompts[0] and "海棠" not in prompts[0],
               "second_only_begonia": "海棠" in prompts[1] and "雪松" not in prompts[1]}

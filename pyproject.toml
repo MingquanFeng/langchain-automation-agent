@@ -17,6 +17,7 @@ dependencies = [
     "mcp>=1.28,<2",
     "pydantic>=2.12,<3",
     "python-dotenv>=1.2,<2",
+    "tree-sitter-language-pack>=2.2.0",
     "uvicorn>=0.46,<0.47",
 ]
 

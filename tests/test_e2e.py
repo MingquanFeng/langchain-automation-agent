@@ -250,6 +250,15 @@ def test_tool_is_callable(tool, tmp_path, monkeypatch):
         result = tool.invoke({"action": "list"})
     elif tool.name == "explore_codebase":
         result = tool.invoke({"task": ""})
+    elif tool.name == "review_changes":
+        import agent.tools.subagent as subagent_mod
+
+        class _FakeReviewer:
+            def invoke(self, *_args, **_kwargs):
+                return {"messages": [AIMessage(content="probe review ok")]}
+
+        monkeypatch.setattr(subagent_mod, "_build_reviewer_agent", lambda: _FakeReviewer())
+        result = tool.invoke({"focus": "probe"})
     elif tool.name in {"edit_file", "edit_files", "restore_file_backup"}:
         if tool.name == "edit_files":
             args["edits"] = [{"path": "probe.txt", "old_text": "hello", "new_text": "world"}]
@@ -644,8 +653,10 @@ def test_context_injected_into_system_prompt():
     assert "成功后立刻汇报并停止调用工具" in joined
     assert "写权限：禁止" in joined
     assert "旧内部权限提示" not in joined
-    assert model.seen[-1] == "hi"
-    # 持久化历史保留原记录，但本次不能再新增助手权限提示。
+    assert "hi" in model.seen
+    assert model.seen[0].startswith("你是阿序（Axu）")
+    assert "写权限：禁止" not in model.seen[0]
+    # 持久化历史保留原记录，但本次不能再新增任何 context_hint。
     assert sum(getattr(m, "name", None) == "context_hint" for m in result["messages"]) == 1
 
 
@@ -731,9 +742,10 @@ def test_long_document_context_clears_old_tools_without_changing_history(
     assert count_tokens_approximately(model.seen) <= 24_000
     assert "你是阿序（Axu）" in str(model.seen[0].content)
     assert "工具结果显示 [cleared] 时" in str(model.seen[0].content)
-    assert "写权限：禁止" in str(model.seen[0].content)
+    assert "写权限：禁止" not in str(model.seen[0].content)
+    assert any("写权限：禁止" in str(message.content) for message in model.seen)
     assert any("归类文档进行中" in str(message.content) for message in model.seen)
-    assert model.seen[-1].content == "根据已读文档完成当前归类步骤"
+    assert any(getattr(message, "content", None) == "根据已读文档完成当前归类步骤" for message in model.seen)
     model_tools = [message for message in model.seen if isinstance(message, ToolMessage)]
     assert len(model_tools) == document_count + 2
     assert any(message.response_metadata.get("context_editing", {}).get("cleared") for message in model_tools)
@@ -821,12 +833,13 @@ def test_context_budget_summarizes_old_turns_without_mutating_checkpointer():
 
     assert count_tokens_approximately(model.seen) <= 32_000
     assert "你是阿序（Axu）" in str(model.seen[0].content)
-    assert "写权限：禁止" in str(model.seen[0].content)
+    assert "写权限：禁止" not in str(model.seen[0].content)
+    assert any("写权限：禁止" in str(m.content) for m in model.seen)
     summary_messages = [m for m in model.seen if getattr(m, "name", None) == "context_summary"]
     assert len(summary_messages) == 1
     assert "[历史对话摘要]" in str(summary_messages[0].content)
     assert "write_file(config.json)" in str(summary_messages[0].content)
-    assert model.seen[-1].content == "当前指令：总结本轮要点，不要修改文件。"
+    assert any(getattr(m, "content", None) == "当前指令：总结本轮要点，不要修改文件。" for m in model.seen)
     assert result["messages"][:len(history)] == history
     checkpoint = agent.get_state({"configurable": {"thread_id": "long-chat-budget"}})
     assert checkpoint.values["messages"][:len(history)] == history

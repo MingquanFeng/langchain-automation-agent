@@ -95,7 +95,10 @@ def _invalid_todo_reason(todos: list[ExecutionTodo]) -> str | None:
             if dependency not in seen:
                 return f"步骤 {todo_id} 的依赖 {dependency} 必须是更早的步骤。"
             if status in {"in_progress", "completed"} and seen[dependency] != "completed":
-                return f"步骤 {todo_id} 依赖 {dependency}，前置步骤未完成前不能标为 {status}。"
+                return (
+                    f"步骤 {todo_id} 依赖 {dependency}，前置步骤未完成前不能标为 {status}（当前为 {seen[dependency]}）。"
+                    "若前置步骤已 failed/skipped，请将后续步骤标为 skipped（填写 reason）或直接输出最终回复。"
+                )
         for field in ("candidate_files", "acceptance_ids"):
             values = todo.get(field, [])
             if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
@@ -192,13 +195,22 @@ class ObservableTodoListMiddleware(TodoListMiddleware):
         # 先跑工具自身的静态校验（唯一 id、依赖顺序、reason）；无效时不推进版本号。
         reason = _invalid_todo_reason(todos)
         if reason:
+            ctx.consecutive_write_todos_failures += 1
+            if ctx.consecutive_write_todos_failures >= 3:
+                msg = f"{reason}\nwrite_todos 已连续失败 {ctx.consecutive_write_todos_failures} 次，请立即停止调用 write_todos，直接向用户汇报当前已获得的真实结果。"
+                self._emit_writer({"type": "tool.error", "name": "write_todos", "call_id": call_id, "message": msg})
+                return ToolMessage(content=msg, tool_call_id=call_id, status="error")
             return handler(request)
 
         version, conflict = ctx.plan_state.apply_model_todos(todos)
         if conflict:
+            ctx.consecutive_write_todos_failures += 1
+            if ctx.consecutive_write_todos_failures >= 3:
+                conflict = f"{conflict}\nwrite_todos 已连续失败 {ctx.consecutive_write_todos_failures} 次，请立即停止调用 write_todos，直接向用户汇报当前已获得的真实结果。"
             self._emit_writer({"type": "tool.error", "name": "write_todos", "call_id": call_id, "message": conflict})
             return ToolMessage(content=conflict, tool_call_id=call_id, status="error")
 
+        ctx.consecutive_write_todos_failures = 0
         result = handler(request)
         snap = ctx.plan_state.snapshot()
         summary = f"Agent 更新计划至 v{version}"

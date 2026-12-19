@@ -514,7 +514,7 @@ class RuntimeConfig:
 
 
 def reload_model_config() -> ModelConfig:
-    """从 .env 与系统凭据重新加载模型配置，并原地刷新全局 MODEL。"""
+    """从 .env 与系统凭据重新加载模型配置，并原地刷新全局 MODEL 与 FAST_MODEL。"""
     if APP_HOME is None:
         load_dotenv(override=True)
     else:
@@ -523,7 +523,34 @@ def reload_model_config() -> ModelConfig:
     fresh = ModelConfig()
     for field_name in ModelConfig.__dataclass_fields__:
         object.__setattr__(MODEL, field_name, getattr(fresh, field_name))
+    fresh_fast = _load_fast_model_config()
+    for field_name in ModelConfig.__dataclass_fields__:
+        object.__setattr__(FAST_MODEL, field_name, getattr(fresh_fast, field_name))
     return MODEL
+
+
+def _load_fast_model_config() -> ModelConfig:
+    """读取可选轻量快模型配置（FAST_MODEL_*）；未配置 FAST_MODEL_NAME 时 model 为空。"""
+    return ModelConfig(
+        model=_env("FAST_MODEL_NAME"),
+        provider=_env("FAST_MODEL_PROVIDER") or _env("LLM_PROVIDER", "deepseek"),
+        api_key=_env("FAST_MODEL_API_KEY") or _env("LLM_API_KEY") or _keychain_llm_api_key(),
+        base_url=_env("FAST_MODEL_BASE_URL") or _env("LLM_BASE_URL"),
+        temperature=float(_env("FAST_MODEL_TEMPERATURE", _env("LLM_TEMPERATURE", "0.2"))),
+        request_timeout=float(_env("FAST_MODEL_REQUEST_TIMEOUT", _env("LLM_REQUEST_TIMEOUT", "60"))),
+    )
+
+
+def has_fast_model_configured() -> bool:
+    """判断是否显式配置了独立轻量快模型。"""
+    return bool(str(FAST_MODEL.model or "").strip())
+
+
+def build_fast_model():
+    """若配置了 FAST_MODEL_* 则构建快模型，否则回退主模型 MODEL.build()。"""
+    if has_fast_model_configured():
+        return FAST_MODEL.build()
+    return MODEL.build()
 
 
 # ============================================================
@@ -533,6 +560,7 @@ def reload_model_config() -> ModelConfig:
 # 创建模型配置实例。
 # 在实例化时执行各字段的 default_factory。
 MODEL = ModelConfig()
+FAST_MODEL = _load_fast_model_config()
 
 # 创建应用运行配置实例。
 RUNTIME = RuntimeConfig()

@@ -1016,9 +1016,24 @@ def _run_audited_command(
 
 
 _LOG_SUMMARY_LINE_RE = re.compile(
-    r"(?i)(^FAILED\b|^ERROR\b|AssertionError|^E\s+|Traceback|error\[E|error TS\d+|"
+    r"(?i)(^FAILED\b|^ERROR\b|AssertionError|^E\s+|^\s*Expected:|^\s*Received:|Traceback|error\[E|error TS\d+|"
     r"\bFAIL\b|ERR!|test result:|short test summary|\d+\s+(passed|failed|error|errors))"
 )
+
+
+def _persist_command_log(call_id: str, output: str) -> str:
+    """将长命令的完整原始输出落盘至 DATA_DIR/command_logs，避免污染工作区 git 状态。"""
+    from ..config import DATA_DIR
+
+    try:
+        log_dir = DATA_DIR / "command_logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", call_id or f"cmd-{int(time.time())}")[:64]
+        log_path = log_dir / f"{safe_id}.log"
+        log_path.write_text(output, encoding="utf-8")
+        return str(log_path)
+    except Exception:
+        return ""
 
 
 def _summarize_command_output(output: str) -> str:
@@ -1106,9 +1121,14 @@ def run_command(
         if "-I" in normalized_argv else ""
     )
     formatted_output = _summarize_command_output(output)
+    log_note = ""
+    if status != "passed" and output and (len(output) > 2000 or len(output.splitlines()) > 40):
+        saved_log = _persist_command_log(call_id, output)
+        if saved_log:
+            log_note = f"\n完整原始日志已落盘：{saved_log}"
     return (
         f"命令{label}（退出码 {exit_code}）：\n"
-        f"实际执行参数：{execution}\n工作目录：{preview['cwd']}{isolation}\n"
+        f"实际执行参数：{execution}\n工作目录：{preview['cwd']}{isolation}{log_note}\n"
         f"输出：\n{formatted_output}"
     )
 

@@ -133,7 +133,8 @@ def test_file_digest_stale_detection_and_cross_workspace_isolation(tmp_path):
             self.tools = []
 
         def override(self, **kwargs):
-            captured_system.append(kwargs["system_message"].content)
+            hint = kwargs["messages"][-1]
+            captured_system.append(str(getattr(hint, "content", "")))
             return SimpleNamespace(**kwargs)
 
     mw = ContextInjectionMiddleware()
@@ -169,9 +170,10 @@ def test_approved_isolated_copy_is_explained_to_model(tmp_path):
             return SimpleNamespace(**kwargs)
 
     result = ContextInjectionMiddleware().wrap_model_call(Request(), lambda request: request)
-    assert "[开发任务隔离副本已就绪]" in result.system_message.content
-    assert "不要手工创建或复制另一份项目" in result.system_message.content
-    assert "仅更新计划步骤进度时原样保留候选文件" in result.system_message.content
+    hint_content = str(result.messages[-1].content)
+    assert "[开发任务隔离副本已就绪]" in hint_content
+    assert "不要手工创建或复制另一份项目" in hint_content
+    assert "仅更新计划步骤进度时原样保留候选文件" in hint_content
 
 
 def test_approval_handler_guides_model_to_request_tool_approval(tmp_path):
@@ -192,8 +194,9 @@ def test_approval_handler_guides_model_to_request_tool_approval(tmp_path):
             return SimpleNamespace(**kwargs)
 
     result = ContextInjectionMiddleware().wrap_model_call(Request(), lambda request: request)
-    assert "直接调用对应工具提交审批" in result.system_message.content
-    assert "仍须按计划流程等待授权" in result.system_message.content
+    hint_content = str(result.messages[-1].content)
+    assert "直接调用对应工具提交审批" in hint_content
+    assert "仍须按计划流程等待授权" in hint_content
 
 
 def test_explore_codebase_returns_explainable_results_on_budget_cancel_and_permission(tmp_path, monkeypatch):

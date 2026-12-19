@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 import time
@@ -641,3 +642,136 @@ def build_issue_id(
         sort_keys=True,
     )
     return "iss-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
+# ============================================================
+# 5. Phase 3 受影响测试推荐与最终答复强对账
+# ============================================================
+
+_IGNORED_TEST_WALK_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__", "target", "dist", "build"})
+_OPTIMISTIC_CLAIM_RE = re.compile(
+    r"(?:全部|所有|均已|已全部|各项)(?:测试|检查|验收|用例)?(?:均?已?)?(?:通过|完成并验证|验证通过)|"
+    r"\ball\s+(?:tests?|checks?|acceptance)\s+passed\b",
+    re.IGNORECASE,
+)
+
+
+def recommend_affected_tests(changed_files: list[str], workspace: Path) -> list[str]:
+    """根据变更文件列表结合命名约定与 import 反查，推荐最小受影响测试集（不替代全量必验）。"""
+    if not changed_files or not workspace.is_dir():
+        return []
+
+    ws = workspace.resolve()
+    recommended: list[str] = []
+    seen: set[str] = set()
+
+    def _add(rel: str) -> None:
+        if rel not in seen and len(recommended) < 15:
+            seen.add(rel)
+            recommended.append(rel)
+
+    test_files: list[Path] = []
+    for root, dirs, files in os.walk(ws):
+        dirs[:] = [d for d in dirs if d not in _IGNORED_TEST_WALK_DIRS and not d.startswith(".")]
+        for fname in files:
+            low = fname.lower()
+            if (
+                (low.startswith("test_") and low.endswith(".py"))
+                or low.endswith(("_test.py", "_test.go", ".test.ts", ".test.tsx", ".test.js", ".test.jsx", ".spec.ts", ".spec.js"))
+            ):
+                test_files.append(Path(root) / fname)
+                if len(test_files) >= 150:
+                    break
+        if len(test_files) >= 150:
+            break
+
+    changed_stems: list[str] = []
+    for raw_path in changed_files:
+        rel = str(raw_path or "").strip().replace("\\", "/")
+        if not rel:
+            continue
+        p = Path(rel)
+        low = p.name.lower()
+        if (
+            (low.startswith("test_") and low.endswith(".py"))
+            or low.endswith(("_test.py", "_test.go", ".test.ts", ".test.tsx", ".test.js", ".test.jsx", ".spec.ts", ".spec.js"))
+        ):
+            if (ws / rel).is_file():
+                _add(rel)
+            continue
+        stem = p.stem
+        if stem and stem not in {"__init__", "index", "main", "mod", "lib"}:
+            changed_stems.append(stem)
+
+    if not changed_stems or not test_files:
+        return recommended
+
+    for tf in test_files:
+        tf_rel = tf.relative_to(ws).as_posix()
+        tf_low = tf.name.lower()
+        if any(stem.lower() in tf_low for stem in changed_stems):
+            _add(tf_rel)
+            continue
+        try:
+            text = tf.read_text(encoding="utf-8", errors="ignore")[:32_000]
+        except OSError:
+            continue
+        if any(re.search(rf"\b{re.escape(stem)}\b", text) for stem in changed_stems):
+            _add(tf_rel)
+
+    return recommended
+
+
+def reconcile_final_reply_with_report(
+    output: str,
+    report: dict[str, Any] | None,
+) -> tuple[str, bool]:
+    """核对模型最终答复与正式验收报告：若存在未运行或失败项但模型宣称全部通过，强制追加对账声明。"""
+    if not isinstance(report, dict):
+        return output, False
+    items = report.get("acceptance_items")
+    if not isinstance(items, list) or not items:
+        return output, False
+
+    not_run_ids: list[str] = []
+    failed_ids: list[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        acc_id = str(item.get("id") or "").strip() or "unknown"
+        status = str(item.get("status") or "not_run").strip()
+        if status == "not_run":
+            not_run_ids.append(acc_id)
+        elif status != "passed":
+            failed_ids.append(f"{acc_id}({status})")
+
+    if not not_run_ids and not failed_ids:
+        return output, False
+
+    text = str(output or "")
+    has_optimistic_claim = bool(_OPTIMISTIC_CLAIM_RE.search(text))
+    already_annotated = "[运行时验收对账修正]" in text
+    if already_annotated:
+        return output, False
+    if not has_optimistic_claim and not (not_run_ids or failed_ids):
+        return output, False
+
+    # 即使模型未用固定短语，只要存在未通过或未运行项且未在正文标注对应状态，也补充清晰状态提示。
+    missing_mention = any(acc_id not in text for acc_id in not_run_ids) or any(
+        fid.split("(", 1)[0] not in text for fid in failed_ids
+    )
+    if not has_optimistic_claim and not missing_mention:
+        return output, False
+
+    notes: list[str] = []
+    if not_run_ids:
+        notes.append(f"尚未运行（not_run）：{'、'.join(not_run_ids)}")
+    if failed_ids:
+        notes.append(f"未通过：{'、'.join(failed_ids)}")
+    notice = (
+        "\n\n[运行时验收对账修正]\n"
+        + ("模型答复与正式验收报告存在不一致，以正式报告为准：" if has_optimistic_claim else "正式验收报告存在未闭环项：")
+        + "；".join(notes)
+        + "。"
+    )
+    return text.rstrip() + notice, True

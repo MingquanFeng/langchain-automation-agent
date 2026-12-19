@@ -12,7 +12,10 @@ import sys
 from typing import Any, Literal
 from urllib.parse import urlparse
 
+from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
+
+from ..context import AgentContext, get_current_context
 
 from ..mcp import normalize_mcp_server, upsert_mcp_server
 from ..redaction import redact_sensitive_text
@@ -234,14 +237,14 @@ def install_skill(
     content: str | None = None,
     enabled: bool = True,
 ) -> str:
-    """安装或保存纯文本 SKILL.md（仅写声明文件，不执行任何脚本）；每次调用均需用户逐次审批。
+    """写入纯文本 SKILL.md（不执行脚本），需逐次审批。
 
     Args:
-        skill_id: Skill 唯一标识，仅允许字母、数字、下划线与连字符，长度 1-64。
-        source: 作用域，支持 workspace（当前工作区 .axu/skills/）或 user（用户级 skills/）。
-        url: 外部 SKILL.md 的受控 https:// URL（与 content 二选一；内置 SSRF 防护）。
-        content: 直接提供的 SKILL.md 纯文本正文（与 url 二选一）。
-        enabled: 安装或写入后是否立即启用（默认 True）。
+        skill_id: 唯一标识（字母/数字/下划线/连字符，1-64 字符）。
+        source: 作用域（workspace 为 .axu/skills/，user 为用户级 skills/）。
+        url: https:// URL（与 content 二选一）。
+        content: SKILL.md 正文（与 url 二选一）。
+        enabled: 写入后是否立即启用。
     """
     validated = _validate_install_skill_args({
         "skill_id": skill_id,
@@ -297,19 +300,19 @@ def configure_mcp_server(
     enabled: bool = True,
     allow_network: bool = False,
 ) -> str:
-    """新增或更新受控外部 MCP Server 配置（headers/env 仅允许 ${ENV_VAR} 占位符）；每次调用均需用户逐次审批。
+    """配置受控 MCP Server（headers/env 仅允许 ${ENV_VAR}），需逐次审批。
 
     Args:
-        name: MCP 服务名（字母、数字、下划线或连字符，不能为 deepwiki）。
-        transport: 传输方式，支持 streamable_http 或 stdio。
-        url: streamable_http 服务端 http(s):// 地址（不能包含内嵌用户名或密码）。
-        headers: streamable_http 请求头，值必须严格匹配 ${ENV_VAR}（^[A-Z0-9_]+$）。
+        name: 服务名（非 deepwiki）。
+        transport: streamable_http 或 stdio。
+        url: http(s):// 服务地址。
+        headers: 请求头（值仅允许 ${ENV_VAR}）。
         command: stdio 启动命令。
         command_args: stdio 命令参数列表。
-        env: stdio 环境变量映射，值必须严格匹配 ${ENV_VAR}（^[A-Z0-9_]+$）。
-        cwd: stdio 相对工作目录（留空表示当前工作区根目录）。
-        enabled: 是否立即启用该 MCP Server（默认 True）。
-        allow_network: stdio 沙箱是否允许联网（默认 False）。
+        env: stdio 环境变量（值仅允许 ${ENV_VAR}）。
+        cwd: stdio 相对工作目录。
+        enabled: 是否启用。
+        allow_network: stdio 沙箱是否允许联网。
     """
     payload, preview = _validate_configure_mcp_args({
         "name": name,
@@ -342,4 +345,71 @@ def configure_mcp_server(
     )
 
 
-CAPABILITY_TOOLS = [install_skill, configure_mcp_server]
+_TOOL_KEYWORD_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "图表": ("chart", "generate_chart", "svg"),
+    "可视化": ("chart", "generate_chart"),
+    "excel": ("xlsx", "read_xlsx"),
+    "表格": ("xlsx", "csv", "read_xlsx", "read_csv"),
+    "word": ("docx", "read_docx"),
+    "文档": ("docx", "pdf", "xlsx", "read_docx", "read_pdf", "read_xlsx"),
+    "扫描": ("ocr", "ocr_document"),
+    "图片": ("ocr", "ocr_document"),
+    "网页": ("web", "fetch_web_page", "web_search"),
+    "联网": ("web", "web_search", "fetch_web_page"),
+    "搜索": ("search", "web_search", "search_files", "search_text", "batch_search_text"),
+    "备份": ("backup", "list_file_backups", "restore_file_backup"),
+    "通知": ("notify", "notify_summary"),
+    "技能": ("skill", "install_skill"),
+    "仓库": ("github", "deepwiki", "git"),
+}
+
+
+@tool(parse_docstring=True)
+def search_tools(
+    query: str,
+    runtime: ToolRuntime[AgentContext, dict] = None,
+) -> str:
+    """按关键词搜索并按需解锁未预载的专业工具（如 OCR、Word/Excel/PDF、图表、网页、MCP/Skill、备份恢复等）。
+
+    Args:
+        query: 逗号或空格分隔的关键词（如 "excel", "ocr", "图表", "web"）。
+    """
+    from . import ALL_TOOLS
+
+    raw_tokens = [tok.strip().lower() for tok in re.split(r"[\s,，、]+", str(query or "")) if tok.strip()]
+    expanded: list[str] = []
+    for tok in raw_tokens:
+        expanded.append(tok)
+        for key, syns in _TOOL_KEYWORD_SYNONYMS.items():
+            if key in tok or tok in key:
+                expanded.extend(syns)
+    if not expanded:
+        return "请提供至少一个搜索关键词（如 excel、pdf、ocr、图表、web、mcp、skill）。"
+
+    ctx = getattr(runtime, "context", None) if runtime is not None else None
+    if not isinstance(ctx, AgentContext):
+        ctx = get_current_context()
+
+    matched: list[str] = []
+    unlocked_now: list[str] = []
+    for t in ALL_TOOLS:
+        if t.name == "search_tools":
+            continue
+        desc_first_line = (getattr(t, "description", "") or "").splitlines()[0]
+        haystack = f"{t.name} {desc_first_line}".lower()
+        if any(tok in haystack for tok in expanded):
+            matched.append(f"- {t.name}: {desc_first_line}")
+            if isinstance(ctx, AgentContext):
+                if t.name not in ctx.unlocked_tools:
+                    ctx.unlocked_tools.add(t.name)
+                    unlocked_now.append(t.name)
+            if len(matched) >= 12:
+                break
+
+    if not matched:
+        return f"未找到与“{query}”匹配的未预载工具。"
+    header = "已匹配并解锁以下工具（下一轮可直接调用）：" if unlocked_now else "已匹配以下工具（当前可用）："
+    return header + "\n" + "\n".join(matched)
+
+
+CAPABILITY_TOOLS = [install_skill, configure_mcp_server, search_tools]

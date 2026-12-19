@@ -124,6 +124,187 @@ def _python_ast_outline(text: str) -> list[str] | None:
     return items
 
 
+_TS_LANG_BY_EXT: dict[str, str] = {
+    ".js": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".jsx": "tsx",
+    ".ts": "typescript",
+    ".tsx": "tsx",
+    ".rs": "rust",
+    ".go": "go",
+}
+_VUE_SCRIPT_RE = re.compile(r"<script(?P<attrs>[^>]*)>(?P<body>[\s\S]*?)</script>", re.IGNORECASE)
+
+
+def _extract_vue_script(text: str) -> tuple[str, str, int] | None:
+    match = _VUE_SCRIPT_RE.search(text)
+    if not match:
+        return None
+    attrs = (match.group("attrs") or "").lower()
+    lang = "typescript" if "ts" in attrs else "javascript"
+    line_offset = text[: match.start("body")].count("\n")
+    return match.group("body"), lang, line_offset
+
+
+def _extract_symbols_tree_sitter(text: str, ext: str) -> list[dict[str, Any]] | None:
+    """使用 tree-sitter-language-pack 提取结构化符号；不可用或失败时返回 None。"""
+    source = text
+    line_offset = 0
+    if ext == ".vue":
+        extracted = _extract_vue_script(text)
+        if extracted is None:
+            return []
+        source, lang, line_offset = extracted
+    else:
+        lang = _TS_LANG_BY_EXT.get(ext, "")
+    if not lang or not source.strip():
+        return None
+    try:
+        from tree_sitter_language_pack import ProcessConfig, process as ts_process
+
+        res = ts_process(source, ProcessConfig(language=lang))
+    except Exception:
+        return None
+
+    items: list[dict[str, Any]] = []
+
+    def _walk(nodes: list[Any], parent_name: str = "", indent: str = "") -> None:
+        for item in nodes:
+            if len(items) >= MAX_OUTLINE_ITEMS:
+                return
+            span = getattr(item, "span", None)
+            start_line = (getattr(span, "start_line", 0) + 1) + line_offset
+            end_line = (getattr(span, "end_line", 0) + 1) + line_offset
+            name = str(getattr(item, "name", "") or "").strip()
+            sig = " ".join(str(getattr(item, "signature", "") or name).split())
+            if len(sig) > 160:
+                sig = sig[:160] + "…"
+            kind = str(getattr(item, "kind", "") or "symbol")
+            qualname = f"{parent_name}.{name}" if parent_name and name else name
+            if name:
+                items.append({
+                    "name": name,
+                    "qualname": qualname,
+                    "kind": kind,
+                    "start_line": start_line,
+                    "end_line": max(start_line, end_line),
+                    "signature": sig or name,
+                    "indent": indent,
+                })
+            children = getattr(item, "children", None) or []
+            if children:
+                _walk(children, qualname or parent_name, indent + "  ")
+
+    _walk(list(getattr(res, "structure", None) or []))
+    return items
+
+
+def _tree_sitter_outline(text: str, ext: str) -> list[str] | None:
+    symbols = _extract_symbols_tree_sitter(text, ext)
+    if symbols is None:
+        return None
+    return [
+        f"{sym['indent']}L{sym['start_line']}-L{sym['end_line']} {sym['signature']}"
+        for sym in symbols[:MAX_OUTLINE_ITEMS]
+    ]
+
+
+def _collect_file_symbols(text: str, ext: str) -> list[dict[str, Any]]:
+    """提取源码文件中的符号列表（Python AST / tree-sitter / 正则回退）。"""
+    if ext == ".py":
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            return []
+        out: list[dict[str, Any]] = []
+
+        def _visit_py(body: list[ast.stmt], parent: str = "") -> None:
+            for node in body:
+                if isinstance(node, ast.ClassDef):
+                    end = getattr(node, "end_lineno", node.lineno)
+                    out.append({
+                        "name": node.name,
+                        "qualname": f"{parent}.{node.name}" if parent else node.name,
+                        "kind": "class",
+                        "start_line": node.lineno,
+                        "end_line": end,
+                        "signature": f"class {node.name}",
+                    })
+                    _visit_py(node.body, node.name)
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    end = getattr(node, "end_lineno", node.lineno)
+                    out.append({
+                        "name": node.name,
+                        "qualname": f"{parent}.{node.name}" if parent else node.name,
+                        "kind": "method" if parent else "function",
+                        "start_line": node.lineno,
+                        "end_line": end,
+                        "signature": _format_py_signature(node),
+                    })
+
+        _visit_py(tree.body)
+        return out
+
+    ts_symbols = _extract_symbols_tree_sitter(text, ext)
+    if ts_symbols:
+        return ts_symbols
+
+    kind = "js"
+    if ext == ".rs":
+        kind = "rs"
+    elif ext == ".go":
+        kind = "go"
+    pat = _CODE_PATTERNS.get(kind)
+    if pat is None:
+        return []
+    fallback: list[dict[str, Any]] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        m = pat.match(line)
+        if not m:
+            continue
+        sym_name = next((g for g in m.groups() if g), "")
+        if not sym_name:
+            continue
+        fallback.append({
+            "name": sym_name,
+            "qualname": sym_name,
+            "kind": "symbol",
+            "start_line": lineno,
+            "end_line": lineno + 60,
+            "signature": line.strip()[:120],
+        })
+    return fallback
+
+
+def _locate_symbol_span_in_file(target: Path, symbol_name: str) -> tuple[int, int] | None:
+    """在大文件中定位符号定义起止行号（绕开 MAX_READ_BYTES 200KB 头部限制）。"""
+    wanted = symbol_name.strip()
+    if not wanted:
+        return None
+    try:
+        chunks: list[str] = []
+        total_bytes = 0
+        with target.open("rb") as handle:
+            while total_bytes < files_mod.MAX_LINE_SCAN_BYTES:
+                buf = handle.read(65536)
+                if not buf:
+                    break
+                if total_bytes == 0 and b"\x00" in buf[:8192]:
+                    return None
+                total_bytes += len(buf)
+                chunks.append(buf.decode("utf-8", errors="replace"))
+        text = "".join(chunks)
+    except OSError:
+        return None
+
+    symbols = _collect_file_symbols(text, target.suffix.lower())
+    for sym in symbols:
+        if sym["qualname"] == wanted or sym["name"] == wanted:
+            return int(sym["start_line"]), int(sym["end_line"])
+    return None
+
+
 def _regex_outline(text: str, ext: str) -> list[str]:
     if ext in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}:
         kind = "js"
@@ -183,8 +364,8 @@ def code_outline(path: str) -> str:
 
     text = raw.decode("utf-8", errors="replace")
     ext = target.suffix.lower()
-    items = _python_ast_outline(text) if ext == ".py" else None
-    if items is None:
+    items = _python_ast_outline(text) if ext == ".py" else _tree_sitter_outline(text, ext)
+    if not items:
         items = _regex_outline(text, ext)
 
     rel = target.relative_to(files_mod.workspace_root())
@@ -1160,6 +1341,39 @@ def trace_feature_call_path(
     query_cf = cleaned_query.casefold()
 
     # 1. 前端/页面文件检索：匹配页面文案或直接调用端点
+    _FE_IMPORT_RE = re.compile(r"""import\s+[^;]+?\s+from\s+['"](\.[^'"]+)['"]""")
+
+    def _scan_fe_endpoints(target_path: Path, *, via_wrapper: str = "") -> None:
+        target_text = _read_trace_text(target_path)
+        if target_text is None:
+            return
+        rel_target = str(target_path.relative_to(ws))
+        for idx, line in enumerate(target_text.splitlines(), start=1):
+            if "fetch(" in line or "axios" in line or "XMLHttpRequest" in line or "url" in line.casefold():
+                for url_match in _LITERAL_URL_RE.findall(line):
+                    ep = _normalize_endpoint(url_match)
+                    if ep and ep != "/":
+                        discovered_endpoints.add(ep)
+                        prefix = f"经 `{via_wrapper}` 封装请求端点" if via_wrapper else "前端请求端点"
+                        _add_unique(frontend_nodes, {
+                            "file": rel_target,
+                            "line": idx,
+                            "symbol": ep,
+                            "layer": "frontend",
+                            "status": "confirmed",
+                            "evidence": f"{prefix} `{ep}`：{line.strip()[:120]}",
+                        })
+                for tpl, var_name in _DYNAMIC_FETCH_RE.findall(line):
+                    expr = f"`{tpl}`" if tpl else var_name
+                    _add_unique(unverified_refs, {
+                        "file": rel_target,
+                        "line": idx,
+                        "symbol": expr,
+                        "layer": "frontend",
+                        "status": "unverified",
+                        "evidence": f"前端存在动态 URL 请求（{expr}），静态分析无法确认完整目标端点，待验证",
+                    })
+
     for fe_path in frontend_files:
         text = _read_trace_text(fe_path)
         if text is None:
@@ -1185,31 +1399,14 @@ def trace_feature_call_path(
                 "evidence": f"匹配检索词 `{cleaned_query}`：{preview[:120]}",
             })
 
-        # 提取同文件内字面量 HTTP 端点和动态 URL 调用
-        for idx, line in enumerate(lines, start=1):
-            if "fetch(" in line or "axios" in line or "XMLHttpRequest" in line or "url" in line.casefold():
-                for url_match in _LITERAL_URL_RE.findall(line):
-                    ep = _normalize_endpoint(url_match)
-                    if ep and ep != "/":
-                        discovered_endpoints.add(ep)
-                        _add_unique(frontend_nodes, {
-                            "file": rel_fe,
-                            "line": idx,
-                            "symbol": ep,
-                            "layer": "frontend",
-                            "status": "confirmed",
-                            "evidence": f"前端请求端点 `{ep}`：{line.strip()[:120]}",
-                        })
-                for tpl, var_name in _DYNAMIC_FETCH_RE.findall(line):
-                    expr = f"`{tpl}`" if tpl else var_name
-                    _add_unique(unverified_refs, {
-                        "file": rel_fe,
-                        "line": idx,
-                        "symbol": expr,
-                        "layer": "frontend",
-                        "status": "unverified",
-                        "evidence": f"前端存在动态 URL 请求（{expr}），静态分析无法确认完整目标端点，待验证",
-                    })
+        _scan_fe_endpoints(fe_path)
+        for imp_rel in _FE_IMPORT_RE.findall(text):
+            base_candidate = (fe_path.parent / imp_rel).resolve()
+            for suffix in ("", ".ts", ".tsx", ".js", ".jsx", ".mjs"):
+                cand = Path(str(base_candidate) + suffix)
+                if cand.is_file() and cand in frontend_files:
+                    _scan_fe_endpoints(cand, via_wrapper=fe_path.name)
+                    break
 
     # 2. 路由与后端入口匹配（从已发现端点、页面文件名或直接符号/文本查询）
     for mod_path, mod in py_modules.items():
@@ -2098,7 +2295,152 @@ def review_copy_changes(runtime: ToolRuntime[AgentContext] = None) -> str:
         root=copy.copy_root, baseline=copy.copied_files,
         allowed_paths=set(auth.write_paths), store=store, task_id=auth.task_id,
     )
+    from ..verification import recommend_affected_tests
+
+    changed = list(result.get("expected") or []) + list(result.get("unknown") or [])
+    result["recommended_tests"] = recommend_affected_tests(changed, Path(copy.copy_root))
     return json.dumps(result, ensure_ascii=False)
+
+
+@tool(parse_docstring=True)
+def find_symbol(
+    name: str = "",
+    kind: Literal["def", "refs", "all"] = "all",
+    path: str = ".",
+) -> str:
+    """在工作区源码中跨语言查找符号的定义与引用位置（Python AST + JS/TS/Rust/Go tree-sitter）。
+
+    Args:
+        name: 符号名称（支持函数、类、结构体、方法名，如 `handleSubmit` 或 `User.save`）。
+        kind: 查询类型：`def`（仅定义）、`refs`（仅引用）或 `all`（全部）。
+        path: 相对于工作目录的搜索根目录，默认 `"."`。
+    """
+    symbol = str(name or "").strip()
+    if not symbol:
+        return "符号名称不能为空。"
+    if kind not in {"def", "refs", "all"}:
+        return "kind 仅支持 def、refs 或 all。"
+    root, err = files_mod._scan_root(path)
+    if root is None:
+        return err
+
+    ws = files_mod.workspace_root()
+    stats = files_mod._ScanStats()
+    short_name = symbol.rsplit(".", 1)[-1]
+    word_re = re.compile(rf"\b{re.escape(short_name)}\b")
+    defs: list[str] = []
+    refs: list[str] = []
+    scanned = 0
+
+    for current, _dirs, filenames in files_mod._walk_visible(root, stats):
+        for fname in filenames:
+            check_current_cancelled()
+            fpath = current / fname
+            ext = fpath.suffix.lower()
+            if ext not in _SOURCE_EXTS:
+                continue
+            scanned += 1
+            if scanned > 400:
+                break
+            text = _read_trace_text(fpath)
+            if text is None:
+                continue
+            rel = str(fpath.relative_to(ws))
+            lines = text.splitlines()
+            def_lines: set[int] = set()
+            for sym in _collect_file_symbols(text, ext):
+                if sym["qualname"] == symbol or sym["name"] == short_name:
+                    def_lines.add(int(sym["start_line"]))
+                    if kind in {"def", "all"} and len(defs) < 40:
+                        defs.append(f"- {rel}:L{sym['start_line']}-L{sym['end_line']} [{sym['kind']}] {sym['signature']}")
+            if kind in {"refs", "all"} and short_name in text and len(refs) < 60:
+                for lineno, line in enumerate(lines, start=1):
+                    if lineno in def_lines:
+                        continue
+                    stripped = line.strip()
+                    if stripped.startswith(("#", "//", "/*", "*")):
+                        continue
+                    if word_re.search(line):
+                        refs.append(f"- {rel}:L{lineno} {stripped[:120]}")
+                        if len(refs) >= 60:
+                            break
+        if scanned > 400:
+            break
+
+    parts: list[str] = [f"符号 `{symbol}` 检索结果（扫描 {scanned} 个源码文件）："]
+    if kind in {"def", "all"}:
+        parts.append("## 定义\n" + ("\n".join(defs) if defs else "（未找到匹配定义）"))
+    if kind in {"refs", "all"}:
+        parts.append("## 引用\n" + ("\n".join(refs) if refs else "（未找到匹配引用）"))
+    return "\n\n".join(parts)
+
+
+@tool(parse_docstring=True)
+def repo_map(path: str = ".", budget_chars: int = 4000) -> str:
+    """生成工作区仓库结构地图，按跨文件引用重要度排序展示核心文件与顶层符号，减少盲目搜索。
+
+    Args:
+        path: 相对于工作目录的根目录，默认 `"."`。
+        budget_chars: 输出字符预算（500-16000，默认 4000）。
+    """
+    budget = max(500, min(int(budget_chars or 4000), 16000))
+    root, err = files_mod._scan_root(path)
+    if root is None:
+        return err
+
+    ws = files_mod.workspace_root()
+    stats = files_mod._ScanStats()
+    file_entries: list[dict[str, Any]] = []
+    all_texts: list[tuple[str, str]] = []
+
+    for current, _dirs, filenames in files_mod._walk_visible(root, stats):
+        for fname in filenames:
+            check_current_cancelled()
+            fpath = current / fname
+            ext = fpath.suffix.lower()
+            if ext not in _SOURCE_EXTS:
+                continue
+            text = _read_trace_text(fpath)
+            if text is None:
+                continue
+            rel = str(fpath.relative_to(ws))
+            all_texts.append((rel, text))
+            symbols = [s for s in _collect_file_symbols(text, ext) if "." not in s["qualname"]]
+            file_entries.append({"rel": rel, "symbols": symbols})
+            if len(file_entries) >= 250:
+                break
+        if len(file_entries) >= 250:
+            break
+
+    if not file_entries:
+        return "指定目录内未发现可索引的源码文件。"
+
+    for entry in file_entries:
+        score = len(entry["symbols"])
+        rel = entry["rel"]
+        for sym in entry["symbols"][:12]:
+            sname = sym["name"]
+            if len(sname) < 3:
+                continue
+            for other_rel, other_text in all_texts:
+                if other_rel != rel and sname in other_text:
+                    score += 1
+        entry["score"] = score
+
+    file_entries.sort(key=lambda e: (-e["score"], e["rel"]))
+    lines: list[str] = [f"仓库结构地图（共 {len(file_entries)} 个源码文件，按重要度排序）："]
+    used = len(lines[0])
+    for entry in file_entries:
+        sym_preview = ", ".join(f"L{s['start_line']} {s['name']}" for s in entry["symbols"][:8])
+        if len(entry["symbols"]) > 8:
+            sym_preview += f", …(+{len(entry['symbols']) - 8})"
+        row = f"- {entry['rel']}: {sym_preview or '（无顶层符号）'}"
+        if used + len(row) + 1 > budget:
+            lines.append("…[已按字符预算截断]")
+            break
+        lines.append(row)
+        used += len(row) + 1
+    return "\n".join(lines)
 
 
 CODE_NAV_TOOLS = [
@@ -2106,6 +2448,8 @@ CODE_NAV_TOOLS = [
     trace_call_path,
     analyze_feature_impact,
     code_outline,
+    find_symbol,
+    repo_map,
     batch_search_text,
     git_status,
     git_diff,

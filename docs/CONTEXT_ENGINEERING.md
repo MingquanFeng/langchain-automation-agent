@@ -89,4 +89,12 @@
 
 敏感凭据不得在调试界面明文展示。
 
+### 6.7 前缀缓存与工具分流（2026-12-19 Phase 1 已落地）
+
+为降低单轮无效输入 token 并提升服务端自动前缀缓存（Prompt Cache）命中率，运行时已落地以下机制：
+
+1. **静态 `SystemMessage` + 尾部动态提示**：`SystemMessage` 仅保留静态 `SYSTEM_PROMPT`，保证跨轮字节级一致；每轮动态上下文（记忆、Skill、MCP 提示、工作区知识片段、过期文件警告及语言规则）改为作为最后一条 `HumanMessage(..., name="context_hint")` 注入，并在后续轮次过滤历史 `context_hint`。
+2. **Run 级确定性工具分流 + `search_tools` 只增不减兜底**：在 `agent/middleware/custom.py` 启动单次 Run 时按场景路由为固定档位（`lightweight`、`coding`、`office`、`readonly`），同一 Run 内保持工具集稳定；跨界需求通过只读工具 `search_tools` 按需解锁并追加到当前 Run 工具集。
+3. **观测埋点**：`RunMetrics` 与 `context_debug` 新增 `cached_tokens`、`tool_count`、`tool_schema_chars`、`dynamic_hint_chars`、`tool_profile`。
+
 ---

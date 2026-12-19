@@ -846,14 +846,14 @@ def list_files(pattern: str = "*", max_results: int = MAX_LIST_ROWS) -> str:
 
 
 @tool(parse_docstring=True)
-def read_file(path: str, offset: int = 0, limit: int = DEFAULT_READ_LINES) -> str:
-    """读取文件内容，可按行分段读取。
+def read_file(path: str, offset: int = 0, limit: int = DEFAULT_READ_LINES, symbol: str = "") -> str:
+    """读取文件内容，可按行分段或按符号名直接定位读取（支持绕过大文件头部截断读取尾部函数）。
 
     Args:
         path: 目标路径，相对于工作目录。例如 'out/report.md'。
         offset: 起始行号，从 0 开始。用来接着上次读到的位置继续读。
-        limit: 最多返回多少行。默认 200；传 0 也按 200 处理（不设无限，
-            免得几千行的小文件一次灌满上下文）。
+        limit: 最多返回多少行。默认 200；传 0 也按 200 处理。
+        symbol: 可选符号名（函数/类/方法名）；传入且 offset=0 时直接定位到该符号所在行范围。
 
     Returns:
         文件的文本内容，末尾附行号说明（这次是第几到第几行、共多少行）。
@@ -873,6 +873,16 @@ def read_file(path: str, offset: int = 0, limit: int = DEFAULT_READ_LINES) -> st
         return f"{path} 是目录，不是文件。用 list_files 看里面有什么。"
     if target.name in BLOCKED_NAMES:
         return f"{path} 是运行时自己的数据库（含记忆库），不能读取。"
+    cleaned_symbol = str(symbol or "").strip()
+    if cleaned_symbol and offset == 0:
+        from .code_nav import _locate_symbol_span_in_file
+
+        span = _locate_symbol_span_in_file(target, cleaned_symbol)
+        if span is None:
+            return f"{path} 中未定位到符号 `{cleaned_symbol}`；请先用 code_outline 或 find_symbol 确认名称，或改用 offset/limit 分段读取。"
+        start_line, end_line = span
+        sym_limit = min(max(1, end_line - start_line + 1), DEFAULT_READ_LINES if limit <= 0 else limit)
+        return _read_lines(target, max(0, start_line - 1), sym_limit)
     return _read_lines(target, offset, limit)
 
 

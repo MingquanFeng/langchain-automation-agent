@@ -2,7 +2,7 @@
 
 **规划日期** 2026-12-12 · **状态** P8 已完成（已完成 36/40） · **范围** 10 个阶段，40 项任务
 
-[需求与已确定的行为](COMPLEX_DEVELOPMENT_REQUIREMENTS.md) · [仓库开发实施计划](DEVELOPMENT_PLAN.md)
+[需求与已确定的行为](COMPLEX_DEVELOPMENT_REQUIREMENTS.md) · [仓库开发实施计划](DEVELOPMENT_PLAN.md) · [后续优化开发计划](NEXT_DEVELOPMENT_PLAN.md)
 
 用户只提出业务需求。以「在运行历史中只看失败记录，支持继续加载」为例，阿序要能自行定位修改点，完成代码和测试，在隔离环境中操作应用，最后把通过验收的差异安全地写回原项目。
 

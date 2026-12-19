@@ -1,6 +1,6 @@
 # 需求与实现差距
 
-状态复核日期：2026-12-10。原始 2026-12-01 审计快照保留在 [PROJECT_AUDIT.md](PROJECT_AUDIT.md)，后续实施与实测以 [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) 和 `evals/results/` 为准。“已完成”只表示本行明确的范围有代码和验收证据；“部分完成”表示已有可用子集，不能把后续目标算作交付。优先级按单 Agent 业务闭环排序，不等于必须立即开发。
+状态复核日期：2026-12-19。原始 2026-12-01 审计快照保留在 [PROJECT_AUDIT.md](PROJECT_AUDIT.md)，后续实施与实测以 [NEXT_DEVELOPMENT_PLAN.md](NEXT_DEVELOPMENT_PLAN.md)、[DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) 和 `evals/results/` 为准。“已完成”只表示本行明确的范围有代码和验收证据；“部分完成”表示已有可用子集，不能把后续目标算作交付。优先级按单 Agent 业务闭环排序，不等于必须立即开发。
 
 ## 1. MVP 必选项逐项对照
 
@@ -47,7 +47,7 @@
 | `ROADMAP.md` 阶段一/二 | 部分完成 | macOS 单 Agent Markdown MVP 固定样本与桌面主链已验收；跨平台、通用成果及高级设置仍未覆盖。 |
 | `ROADMAP.md` 阶段三/四 | 部分完成 | 结构化 Todo 与版本化计划调整、安全边界暂停与接管继续、只读安全续跑、相关记忆注入、旧工具结果清理与请求级历史摘要已做；通用跨重启中断续跑和真实模型长会话对照仍待补齐。 |
 | `ROADMAP.md` 阶段五/六 | 部分完成 | 独立服务调度、受控检查、首个 MCP/Skill、运行级指标、逐次调用与审批追溯、多种真实评测已做；桌面后台、通用工具、经核实价格的成本计算和更完整评测仍缺。 |
-| `ROADMAP.md` 阶段七 | 未完成 | 子 Agent、多 Agent、浏览器/桌面自动化、智能路由等未见实现；按路线留到单 Agent 稳定后。 |
+| `ROADMAP.md` 阶段七 | 部分完成 | Phase 4 已落地可选 `FAST_MODEL_*` 双模型路由（未配置时回退主模型）、`explore_codebase` 只读探索子 Agent 与 `review_changes` 只读审查子 Agent；多 Agent 协作与后台长任务托管（Phase 5）仍待推进。 |
 
 ## 3. 仍需处理的边界
 

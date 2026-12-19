@@ -173,7 +173,7 @@ def test_workspace_rules_inject_context_and_http_api(tmp_path, monkeypatch):
 
     class InspectModel(FakeModel):
         def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-            seen_prompts.append(str(messages[0].content))
+            seen_prompts.append("\n".join(str(m.content) for m in messages))
             return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
     agent = build_agent(

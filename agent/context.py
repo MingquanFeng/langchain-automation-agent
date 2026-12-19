@@ -798,7 +798,7 @@ class PlanState:
                     failed_tools = "、".join(sorted(self.unresolved_failures))
                     return (
                         self.version,
-                        f"存在未解决的工具执行失败（{failed_tools}），不能将步骤 {step_id} 标为 completed；请先重试成功，或将对应步骤标为 failed/skipped 并填写 reason。",
+                        f"存在未解决的工具执行失败（{failed_tools}），不能将步骤 {step_id} 标为 completed；请将失败步骤标为 failed（填写 reason），依赖它的后续步骤标为 skipped（填写 reason），或直接停止调用 write_todos 并向用户汇报真实结果。",
                     )
                 if status in {"failed", "skipped"} and previous_status.get(step_id) != status:
                     acknowledged_failure = True
@@ -1031,6 +1031,7 @@ class RunMetrics:
     input_tokens: int | None = 0
     output_tokens: int | None = 0
     total_tokens: int | None = 0
+    cached_tokens: int | None = 0
     tool_calls: int = 0
     tool_errors: int = 0
     tool_duration_ms: int = 0
@@ -1042,7 +1043,7 @@ class RunMetrics:
             self.model_calls += 1
             self.model_errors += int(error)
             self.model_duration_ms += duration_ms
-            for key in ("input_tokens", "output_tokens", "total_tokens"):
+            for key in ("input_tokens", "output_tokens", "total_tokens", "cached_tokens"):
                 current = getattr(self, key)
                 value = usage.get(key) if isinstance(usage, dict) else None
                 setattr(self, key, current + value if current is not None
@@ -1065,6 +1066,7 @@ class RunMetrics:
                 "input_tokens": self.input_tokens,
                 "output_tokens": self.output_tokens,
                 "total_tokens": self.total_tokens,
+                "cached_tokens": self.cached_tokens,
                 "tool_calls": self.tool_calls,
                 "tool_errors": self.tool_errors,
                 "tool_duration_ms": self.tool_duration_ms,
@@ -1243,6 +1245,7 @@ class AgentContext:
     verify_gate_reminded: bool = field(default=False, repr=False, compare=False)
     # 连续工具失败熔断计数（P3 防死循环空转保护）。
     consecutive_tool_failures: int = field(default=0, repr=False, compare=False)
+    consecutive_write_todos_failures: int = field(default=0, repr=False, compare=False)
     last_failed_tool: str = field(default="", repr=False, compare=False)
     same_tool_failures: int = field(default=0, repr=False, compare=False)
     max_consecutive_tool_failures: int = field(default=5, repr=False, compare=False)
@@ -1270,6 +1273,12 @@ class AgentContext:
     pause_reason: str = field(default="", repr=False, compare=False)
     write_blocked_reason: str = field(default="", repr=False, compare=False)
     context_debug: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+    # Phase 1 效率与缓存优化：单次 Run 固定工具分流档位与按需只增不减解锁集合。
+    tool_profile: str = field(default="", repr=False, compare=False)
+    base_tool_names: frozenset[str] | None = field(default=None, repr=False, compare=False)
+    unlocked_tools: set[str] = field(default_factory=set, repr=False, compare=False)
+    # Phase 4：独立只读审查子 Agent 最近一次审查摘要（仅作提示，不替代运行时闸门）。
+    last_code_review: str = field(default="", repr=False, compare=False)
     # 长上下文工作记忆：按工作区隔离的文件摘要、关键约束，文件变更时自动标脏要求重读。
     observed_workspace: str = field(default="", repr=False, compare=False)
     file_digests: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False, compare=False)

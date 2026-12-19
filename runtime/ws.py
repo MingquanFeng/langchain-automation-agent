@@ -984,12 +984,30 @@ def _record_terminal_event(store, event: BaseEvent, ctx: AgentContext | None = N
                 )
                 if getattr(ctx, "workspace", None):
                     from agent.task_delivery import build_and_archive_task_report
+                    from agent.verification import reconcile_final_reply_with_report
 
-                    build_and_archive_task_report(
+                    report = build_and_archive_task_report(
                         store,
                         task_id=ctx.dev_task_id,
                         workspace=str(ctx.workspace),
+                        code_review=str(getattr(ctx, "last_code_review", "") or ""),
                     )
+                    if event.type == "run.end":
+                        reconciled, changed = reconcile_final_reply_with_report(output, report)
+                        if changed:
+                            event.output = reconciled
+                            store.finish_run(
+                                event.run_id,
+                                status=status,
+                                output=reconciled,
+                                error=error,
+                                duration_ms=getattr(event, "duration_ms", None),
+                                message_count=getattr(event, "messages", None),
+                                verified_report_path=(verification.path if verification is not None
+                                                      and verification.status == "passed" else None),
+                                metrics=ctx.metrics.snapshot() if ctx is not None else None,
+                                context_debug=ctx.context_debug if ctx is not None and ctx.context_debug else None,
+                            )
         if verification is not None and verification.status == "passed" and verification.path and ctx is not None:
             ws_root = Path(ctx.workspace).resolve() if ctx.workspace else None
             art_path = Path(verification.path).resolve()

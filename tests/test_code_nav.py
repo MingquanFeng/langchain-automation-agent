@@ -71,8 +71,8 @@ def test_code_outline_python_js_markdown_and_security(sandbox_ws: Path):
     assert "L5-L6 async def run(flag: bool) -> None" in py_out
 
     ts_out = code_outline.invoke({"path": "ui.ts"})
-    assert "L1 export class Panel" in ts_out
-    assert "L2 export async function renderCard" in ts_out
+    assert "L1" in ts_out and "class Panel" in ts_out
+    assert "L2" in ts_out and "async function renderCard" in ts_out
 
     md_out = code_outline.invoke({"path": "README.md"})
     assert "L1 # 标题一" in md_out
