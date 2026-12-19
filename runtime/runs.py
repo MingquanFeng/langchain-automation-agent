@@ -93,6 +93,8 @@ class RunHandle:
     ctx: Any = None
     queue: asyncio.Queue | None = None
     loop: asyncio.AbstractEventLoop | None = None
+    detached: bool = False
+    live_sender: Callable[[dict[str, Any]], Any] | None = None
     # 只有真实工作线程退出后才允许注销；取消 asyncio 等待器不满足这个条件。
     worker_finished: threading.Event = field(default_factory=threading.Event)
 
@@ -319,6 +321,43 @@ class RunManager:
         """列出某个 owner 的活跃 run。"""
         with self._lock:
             return [h for h in self._runs.values() if h.owner == owner]
+
+    def detached_runs(self) -> list[RunHandle]:
+        """列出已与原 WebSocket 断开、仍在本地后台执行的 run。"""
+        with self._lock:
+            return [
+                h for h in self._runs.values()
+                if h.detached and not h.worker_finished.is_set()
+            ]
+
+    @staticmethod
+    def _is_background_eligible(handle: RunHandle) -> bool:
+        """已批准且未撤销的开发计划任务支持断连后继续在后台运行。"""
+        if handle.ctx is None:
+            return False
+        auth = getattr(handle.ctx, "plan_authorization", None)
+        return auth is not None and not getattr(auth, "revoked", False)
+
+    def attach(
+        self,
+        run_id: str,
+        owner: str,
+        *,
+        live_sender: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> RunHandle | None:
+        """重连后接管已断连但仍在后台运行的 run（或重新绑定当前连接 sender）。"""
+        with self._lock:
+            handle = self._runs.get(run_id)
+            if handle is None or handle.worker_finished.is_set():
+                return None
+            if not handle.detached and handle.owner != owner:
+                return None
+            if any(h.owner == owner and h.run_id != run_id for h in self._runs.values()):
+                return None
+            handle.owner = owner
+            handle.detached = False
+            handle.live_sender = live_sender
+            return handle
 
     # ---------- 取消与注销 ----------
 
@@ -639,16 +678,29 @@ class RunManager:
             handle.loop.call_soon_threadsafe(handle.queue.put_nowait, event)
         return True, ""
 
-    def disconnect(self, owner: str) -> None:
-        """关闭连接的所有消费者，包括 run 已结束但事件尚未发完的情况。"""
+    def disconnect(self, owner: str) -> list[RunHandle]:
+        """关闭连接的所有消费者；已授权复杂开发任务断连后转入后台继续运行。"""
+        detached_handles: list[RunHandle] = []
+        keep_consumer_ids: set[int] = set()
         for handle in self.active_for(owner):
-            self.cancel(handle.run_id, disconnect=True)
+            if self._is_background_eligible(handle):
+                with self._lock:
+                    handle.detached = True
+                    handle.owner = f"bg:{handle.run_id}"
+                    handle.live_sender = None
+                detached_handles.append(handle)
+                if handle.consumer is not None:
+                    keep_consumer_ids.add(id(handle.consumer))
+            else:
+                self.cancel(handle.run_id, disconnect=True)
         with self._lock:
             consumers = list(self._consumers.pop(owner, ()))
             for key in [k for k in self._session_approvals if k[0] == owner]:
                 self._session_approvals.pop(key, None)
         for consumer in consumers:
-            consumer.close()
+            if id(consumer) not in keep_consumer_ids:
+                consumer.close()
+        return detached_handles
 
     def finish(self, run_id: str) -> None:
         """注销已退出的 run；仍执行中的任务不会提前释放会话占用。"""

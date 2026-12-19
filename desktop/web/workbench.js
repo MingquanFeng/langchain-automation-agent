@@ -2835,6 +2835,9 @@ function showEvent(event) {
     }
     pendingApprovals.set(event.call_id, event);
     renderNextApproval();
+    if ((typeof document !== "undefined" && document.hidden) || reattachedRunIds.has(event.run_id)) {
+      void sendDesktopNotification("阿序需要审批", `工具 ${event.name} 等待你的确认。`);
+    }
   } else if (event.type === "approval.expired") {
     if (pendingApprovals.get(event.call_id)?.run_id === event.run_id) {
       addNotice("本次审批已超时，工具未执行。", "warning");
@@ -2895,6 +2898,13 @@ function showEvent(event) {
       reportCheck?.message || event.repair_message || (repairDone ? "检查通过，修复完成。" : "本轮运行已结束，请查看答复和工具执行结果。"));
     currentAssistantBubble = null;
     void loadSidebarThreads();
+    if ((typeof document !== "undefined" && document.hidden) || reattachedRunIds.has(event.run_id)) {
+      void sendDesktopNotification(
+        reportFailed || repairStopped ? "阿序任务未通过" : "阿序任务已完成",
+        reportCheck?.message || event.repair_message || "后台任务已结束，请打开阿序查看结果。",
+      );
+    }
+    reattachedRunIds.delete(event.run_id);
     input.focus();
   } else if (event.type === "run.paused") {
     if (typeof clearLiveThinking === "function") clearLiveThinking();
@@ -2913,6 +2923,9 @@ function showEvent(event) {
     currentAssistantBubble = null;
     void loadSidebarThreads();
     void loadTakeoverCard(event.run_id);
+    if ((typeof document !== "undefined" && document.hidden) || reattachedRunIds.has(event.run_id)) {
+      void sendDesktopNotification("阿序任务已暂停", event.reason || "任务已在安全边界暂停，请打开阿序处理。");
+    }
     input.focus();
   } else if (event.type === "run.cancelled") {
     if (typeof clearLiveThinking === "function") clearLiveThinking();
@@ -2972,6 +2985,48 @@ function showEvent(event) {
   }
 }
 
+const reattachedRunIds = new Set();
+
+async function sendDesktopNotification(title, body) {
+  const tauriInvoke = window.__TAURI__?.core?.invoke || window.parent?.__TAURI__?.core?.invoke;
+  if (typeof tauriInvoke !== "function") return;
+  try {
+    await tauriInvoke("send_system_notification", { title: String(title || ""), body: String(body || "") });
+  } catch {
+    // 通知失败不影响主流程。
+  }
+}
+
+async function restoreActiveBackgroundRuns(targetSocket) {
+  try {
+    const response = await serviceFetch(historyPath("/runs/active", "current"));
+    if (!response.ok) return;
+    const data = await response.json();
+    const runs = Array.isArray(data?.runs) ? data.runs : [];
+    const target = runs.find((r) => r.detached || r.plan_authorized);
+    if (!target || !target.run_id) return;
+    const afterSeq = seenEventSequenceByRun.get(target.run_id) ?? 0;
+    const evResp = await serviceFetch(
+      historyPath(`/runs/${encodeURIComponent(target.run_id)}/events?after_sequence=${afterSeq}`, "current"),
+    );
+    if (evResp.ok) {
+      const evData = await evResp.json();
+      const events = Array.isArray(evData?.events) ? evData.events : [];
+      for (const ev of events) showEvent(ev);
+    }
+    activeRunId = target.run_id;
+    threadId = target.thread_id || threadId;
+    reattachedRunIds.add(target.run_id);
+    setBusy(true);
+    if (targetSocket && targetSocket.readyState === WebSocket.OPEN) {
+      targetSocket.send(JSON.stringify({ type: "run.attach", run_id: target.run_id }));
+    }
+    addNotice(`已自动恢复连接至后台运行任务 · ${target.run_id}`);
+  } catch {
+    // 恢复查询失败时不打断正常连接流程。
+  }
+}
+
 function connect() {
   if (socket && socket.readyState === WebSocket.OPEN) return Promise.resolve(socket);
   if (connectPromise) return connectPromise;
@@ -3000,6 +3055,7 @@ function connect() {
       void loadSidebarThreads();
       void loadArtifacts();
       void recoverInterruptedRepairs();
+      void restoreActiveBackgroundRuns(currentSocket);
       resolve(currentSocket);
     }, { once: true });
     currentSocket.addEventListener("error", () => {
@@ -3023,6 +3079,17 @@ function connect() {
       if (!settled) settleFailure("Agent 服务连接已关闭。请检查服务状态后重试。");
       if (activeRunId) {
         const disconnectedRunId = activeRunId;
+        const keepInBackground = Boolean(
+          typeof currentPlanPermissionPreview !== "undefined"
+          && currentPlanPermissionPreview
+          && currentPlanPermissionPreview.approved
+          && !currentPlanPermissionPreview.revoked
+        );
+        if (keepInBackground) {
+          reattachedRunIds.add(disconnectedRunId);
+          addNotice("连接中断；已授权开发任务仍在本地后台继续运行，重连后将自动补发事件并恢复进度。");
+          return;
+        }
         closePendingApprovals();
         activeRunId = null;
         setBusy(false);

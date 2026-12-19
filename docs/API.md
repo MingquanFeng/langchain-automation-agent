@@ -22,6 +22,7 @@
 | WS | `/ws` | 任务启动、暂停/取消、逐次审批、计划调整/批准/撤销及实时事件 |
 | GET | `/threads`、`/threads/messages` | 会话列表与检查点消息；消息响应包含当前工作区最新持久化计划快照 `plan`（旧会话为 `null`） |
 | DELETE | `/threads` | 删除会话及关联运行记录 |
+| GET | `/runs/active`、`/runs/{run_id}/events` | 活跃/后台托管中的运行查询，以及按 `after_sequence` 增量补发持久化事件 |
 | GET | `/runs`、`/runs/{run_id}/checks`、`/runs/{run_id}/approvals` | 运行历史、开发检查与审批执行记录 |
 | GET | `/runs/{run_id}/calls`、`/runs/{run_id}/trace` | 逐次模型/工具调用；同一运行的汇总、调用与审批 JSON 导出 |
 | GET | `/metrics` | 按工作目录、会话和 UTC Unix 时间区间汇总已结束运行的用量与耗时 |

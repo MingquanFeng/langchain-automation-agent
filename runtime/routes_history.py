@@ -112,6 +112,33 @@ def list_interrupted_runs(
     return {"items": items}
 
 
+@router.get("/runs/active")
+def list_active_runs(scope: HistoryScope = "current") -> dict:
+    """列出当前活跃或已断连后台托管中的运行，供窗口重连/重开后自动恢复。"""
+    from runtime import server as server_mod
+
+    ws = _history_workspace(scope)
+    manager = getattr(server_mod.app.state, "run_manager", None)
+    runs: list[dict] = []
+    if manager is not None:
+        for handle in manager.active():
+            run_ws = str(getattr(handle.ctx, "workspace", "") or "")
+            if ws and run_ws and Path(run_ws).resolve() != Path(ws).resolve():
+                continue
+            auth = getattr(handle.ctx, "plan_authorization", None)
+            runs.append({
+                "run_id": handle.run_id,
+                "thread_id": handle.thread_id,
+                "task_name": handle.task_name,
+                "instruction": handle.instruction,
+                "workspace": run_ws,
+                "detached": bool(handle.detached),
+                "plan_authorized": bool(auth is not None and not getattr(auth, "revoked", False)),
+                "started_at": handle.started_at,
+            })
+    return {"runs": runs}
+
+
 @router.get("/runs/{run_id}")
 def get_agent_run(run_id: str, scope: HistoryScope = "current") -> dict:
     """断线后按 ID 查询真实落库状态，不依据断线时的客户端推测。"""

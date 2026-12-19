@@ -1159,6 +1159,38 @@ fn stop_runtime(state: &RuntimeState) {
     }
 }
 
+/// 发送本地系统通知（macOS 通过 osascript argv 传参，避免脚本注入）。
+#[tauri::command]
+fn send_system_notification(title: String, body: String) -> Result<(), String> {
+    if is_test_instance_env() {
+        return Ok(());
+    }
+    let clean_title: String = title.chars().filter(|c| !c.is_control()).take(120).collect();
+    let clean_body: String = body.chars().filter(|c| !c.is_control()).take(300).collect();
+    if clean_title.trim().is_empty() && clean_body.trim().is_empty() {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run",
+                "--",
+                clean_title.trim(),
+                clean_body.trim(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|error| format!("无法发送系统通知：{error}"))?;
+        if !status.success() {
+            return Err("系统通知命令返回非零状态。".into());
+        }
+    }
+    Ok(())
+}
+
 /// 创建并运行 Tauri 应用。
 pub fn run() {
     let app = tauri::Builder::default()
@@ -1175,7 +1207,8 @@ pub fn run() {
             set_working_directory,
             remove_working_directory,
             reveal_workspace_file,
-            open_external_url
+            open_external_url,
+            send_system_notification
         ])
         .setup(|app| {
             let state = create_runtime_state(app.handle())

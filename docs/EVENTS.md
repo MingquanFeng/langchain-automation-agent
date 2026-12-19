@@ -39,7 +39,7 @@ UI 不直接依赖 LangChain 或 LangGraph 的原始输出格式，而是消费�
 - run_id：任务运行标识。
 - timestamp：事件发生时间。
 
-`thread_id` 等业务字段由具体事件携带。事件去重和历史补发需要新增 `event_id`、`sequence` 及持久化机制，当前协议尚未提供。
+`thread_id` 等业务字段由具体事件携带。运行事件现已按 `run_id` 分配单调 `sequence` 并持久化至 `run_events`，支持通过 `GET /runs/{run_id}/events?after_sequence=...` 按序号增量补发与前端去重；已批准且未撤销的开发计划任务在 WebSocket 断开时继续在本地后台运行并持续持久化事件，重连后可通过 `run.attach` 接管。
 
 ### 15.4 事件处理要求
 

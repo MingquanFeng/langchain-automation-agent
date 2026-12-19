@@ -111,6 +111,13 @@ class PlanRevokeCommand(WSCommand):
     reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)] | None = None
 
 
+class AttachCommand(WSCommand):
+    """重连后接管仍在本地后台运行的已授权复杂开发任务。"""
+
+    type: Literal["run.attach"]
+    run_id: Annotated[str, StringConstraints(min_length=1, max_length=256)]
+
+
 class TaskCleanupCommand(WSCommand):
     """P5.4：预算耗尽或任务暂停/结束后清理关联的隔离副本目录。"""
 
@@ -128,6 +135,7 @@ WS_COMMAND_TYPES = {
     "plan.adjust": PlanAdjustCommand,
     "plan.approve": PlanApproveCommand,
     "plan.revoke": PlanRevokeCommand,
+    "run.attach": AttachCommand,
     "task.cleanup": TaskCleanupCommand,
 }
 
@@ -159,12 +167,30 @@ async def websocket_events(websocket: WebSocket) -> None:
     queue: asyncio.Queue[BaseEvent] = asyncio.Queue(maxsize=WS_QUEUE_SIZE)
 
     seq_by_run: dict[str, int] = {}
+    ws_send_lock = asyncio.Lock()
+    ws_alive = [True]
+
+    async def send_to_this_ws(payload: dict) -> None:
+        if not ws_alive[0]:
+            return
+        async with ws_send_lock:
+            if not ws_alive[0]:
+                return
+            await websocket.send_json(payload)
+
+    detached_handles: list = []
 
     async def pump() -> None:
         from runtime import server as server_mod
 
         while True:
-            event = await queue.get()
+            try:
+                event = await asyncio.wait_for(queue.get(), timeout=0.5)
+            except asyncio.TimeoutError:
+                if not ws_alive[0] and queue.empty():
+                    if not any(not h.worker_finished.is_set() for h in detached_handles):
+                        return
+                continue
             if event.run_id:
                 if event.sequence is None:
                     seq = seq_by_run.get(event.run_id, 0) + 1
@@ -180,7 +206,25 @@ async def websocket_events(websocket: WebSocket) -> None:
                         store.record_run_event(event.run_id, event.sequence, event.type, payload)
                 except Exception:
                     logger.debug("事件持久化跳过：%s", event.run_id)
-            await websocket.send_json(payload)
+            target_sender = send_to_this_ws
+            if event.run_id:
+                handle = manager.get(event.run_id)
+                if handle is not None:
+                    if handle.detached:
+                        target_sender = None
+                    elif handle.live_sender is not None:
+                        target_sender = handle.live_sender
+            if target_sender is not None:
+                try:
+                    await target_sender(payload)
+                except Exception:
+                    logger.debug("事件实时发送跳过（连接可能已断开）：%s", event.run_id)
+            if (
+                not ws_alive[0]
+                and queue.empty()
+                and not any(not h.worker_finished.is_set() for h in detached_handles)
+            ):
+                return
 
     pump_task = asyncio.create_task(pump())
 
@@ -207,12 +251,15 @@ async def websocket_events(websocket: WebSocket) -> None:
                 conn_id=conn_id,
                 payload=payload,
                 managed=access is not None,
+                live_sender=send_to_this_ws,
             )
     except WebSocketDisconnect:
         logger.info("WebSocket 断开：%s", conn_id)
     finally:
-        manager.disconnect(conn_id)
-        pump_task.cancel()
+        ws_alive[0] = False
+        detached_handles.extend(manager.disconnect(conn_id))
+        if not detached_handles:
+            pump_task.cancel()
 
 
 async def _handle_ws_command(
@@ -222,6 +269,7 @@ async def _handle_ws_command(
     conn_id: str,
     payload: dict,
     managed: bool,
+    live_sender=None,
 ) -> None:
     """校验并分发单条 WebSocket 客户端命令。"""
     kind = payload.get("type")
@@ -295,6 +343,19 @@ async def _handle_ws_command(
         )
         if not ok:
             await queue.put(RunError(run_id=command.run_id, message=message, recoverable=True))
+    elif isinstance(command, AttachCommand):
+        handle = manager.attach(command.run_id, conn_id, live_sender=live_sender)
+        if handle is None:
+            await queue.put(RunError(
+                run_id=command.run_id,
+                message="该任务已结束、不存在或已被其他连接占用。",
+                recoverable=True,
+            ))
+        else:
+            await queue.put(RunProgress(
+                run_id=handle.run_id,
+                note="已重新接管后台运行中的开发任务。",
+            ))
     elif isinstance(command, TaskCleanupCommand):
         from runtime import server as server_mod
         from agent.isolated_copy import cleanup_isolated_workspace_copy
