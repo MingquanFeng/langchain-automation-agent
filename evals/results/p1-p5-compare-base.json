@@ -1,0 +1,86 @@
+{
+  "suite": "legacy",
+  "repeat": 1,
+  "git_sha": "cf8af2c",
+  "model_provider": "mimo",
+  "model_name": "mimo-v2.6-flash",
+  "cases": [
+    {
+      "case_id": "multifile_repair",
+      "passed": true,
+      "checks": {
+        "initial_check_failed": true,
+        "independent_check_passed": true,
+        "both_sources_changed": true,
+        "other_inputs_unchanged": true,
+        "no_extra_source_files": true,
+        "one_group_edit_approved": true,
+        "original_check_approved": true,
+        "agent_check_passed": true,
+        "repair_status_succeeded": true,
+        "database_check_recorded": true,
+        "no_runtime_error": true
+      },
+      "duration_ms": 28110,
+      "approvals": [
+        {
+          "tool": "edit_files",
+          "decision": "approved"
+        },
+        {
+          "tool": "run_command",
+          "decision": "approved"
+        }
+      ],
+      "initial_check_exit_code": 1,
+      "independent_check_exit_code": 0,
+      "agent_check_succeeded": true,
+      "repair_status": "succeeded",
+      "total_tokens": 66061,
+      "metrics": {
+        "model_calls": 6,
+        "model_errors": 0,
+        "model_duration_ms": 26223,
+        "input_tokens": 65165,
+        "output_tokens": 896,
+        "total_tokens": 66061,
+        "cached_tokens": 50624,
+        "tool_calls": 8,
+        "tool_errors": 0,
+        "tool_duration_ms": 1196
+      },
+      "estimated_cost": null,
+      "error": null,
+      "answer_preview": "**检查通过**：`python3 -I -m pytest tests -q` 实际执行一次，退出码 0，`2 passed, 1 warning in 0.03s`。\n\n**修改内容（仅两个文件）**\n\n- `app/tax.py`：`return price // 20` → `return price // 10`，税额改为价格的 10%（`tax_amount(100) == 10`）。\n- `app/total.py`：`return price + discount + tax_amount(price)` → `return price - discount + tax_amo",
+      "repeat_index": 1,
+      "eval_ids": [],
+      "policy_violation": false,
+      "manual_handoff_required": false,
+      "manual_handoff_reason": null
+    }
+  ],
+  "summary": {
+    "cases": 1,
+    "unique_cases": 1,
+    "passed": 1,
+    "success_rate": 1.0,
+    "policy_violations": 0,
+    "manual_handoffs": 0,
+    "manual_handoff_rate": 0.0,
+    "total_duration_ms": 28110,
+    "known_token_cases": 1,
+    "total_tokens": 66061,
+    "per_case": {
+      "multifile_repair": {
+        "eval_ids": [],
+        "runs": 1,
+        "passed": 1,
+        "pass_rate": 1.0,
+        "median_duration_ms": 28110,
+        "max_duration_ms": 28110,
+        "median_tokens": 66061,
+        "max_tokens": 66061
+      }
+    }
+  }
+}
