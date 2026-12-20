@@ -272,6 +272,17 @@
       <input id="modelBaseUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://api.example.com/v1">
       <label for="modelApiKey">API Key</label>
       <input id="modelApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="已保存的 Key 不会回显">
+      <details id="fastModelDetails" style="margin: 10px 0 12px;">
+        <summary style="cursor: pointer; font-size: 13px; color: var(--muted);">可选：快模型路由（FAST_MODEL，用于探索/摘要/审查）</summary>
+        <div style="margin-top: 8px; display: grid; gap: 6px;">
+          <label for="fastModelProvider">快模型供应商</label>
+          <select id="fastModelProvider"><option value="">继承主模型供应商</option><option value="openai">OpenAI 兼容接口</option><option value="deepseek">DeepSeek</option><option value="stepfun">阶跃星辰（StepFun）</option><option value="mimo">小米 MiMo</option></select>
+          <label for="fastModelName">快模型名（留空则禁用快模型，回退主模型）</label>
+          <input id="fastModelName" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="例如 deepseek-chat">
+          <label for="fastModelBaseUrl">快模型 Base URL（留空则继承主模型或默认地址）</label>
+          <input id="fastModelBaseUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://api.example.com/v1">
+        </div>
+      </details>
       <button class="primary-button" id="saveModelKey" type="submit">保存模型配置</button>
       <button class="secondary-button" id="testModel" type="button">测试当前运行模型</button>
       <p class="model-status" id="modelStatus" role="status" aria-live="polite"></p>
@@ -321,6 +332,10 @@
     const modelName = $("#modelName");
     const modelBaseUrl = $("#modelBaseUrl");
     const modelApiKey = $("#modelApiKey");
+    const fastModelDetails = $("#fastModelDetails");
+    const fastModelProvider = $("#fastModelProvider");
+    const fastModelName = $("#fastModelName");
+    const fastModelBaseUrl = $("#fastModelBaseUrl");
     const saveModelKeyButton = $("#saveModelKey");
     const testModelButton = $("#testModel");
     const modelStatus = $("#modelStatus");
@@ -492,6 +507,10 @@
         modelBaseUrl.value = settings.baseUrl;
         applyProviderDefaults(settings.provider);
         modelApiKey.placeholder = settings.hasApiKey ? "已保存；留空则保留" : "输入 API Key";
+        fastModelProvider.value = settings.fastProvider || "";
+        fastModelName.value = settings.fastModel || "";
+        fastModelBaseUrl.value = settings.fastBaseUrl || "";
+        if (fastModelDetails) fastModelDetails.open = Boolean(settings.fastModel);
         modelName.focus();
       } catch {
         setModelStatus("error", "无法读取模型设置，请检查本机配置文件。");
@@ -706,6 +725,9 @@
         await nativeInvoke("save_model_settings", {
           provider: modelProvider.value, model: modelName.value,
           baseUrl: modelBaseUrl.value, apiKey,
+          fastProvider: fastModelProvider.value,
+          fastModel: fastModelName.value,
+          fastBaseUrl: fastModelBaseUrl.value,
         });
         modelApiKey.value = "";
         if (managedRuntime?.origin && managedRuntime?.token) {

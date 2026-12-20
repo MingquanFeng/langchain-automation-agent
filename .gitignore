@@ -5,6 +5,7 @@ __pycache__/
 .venv/
 .DS_Store
 .pytest_cache/
+*.egg-info/
 desktop/build/
 desktop/src-tauri/binaries/automation-agent-runtime-*
 

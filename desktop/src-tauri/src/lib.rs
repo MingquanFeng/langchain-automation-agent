@@ -260,6 +260,11 @@ mod workspace_tests {
         let mimo = save_model_settings_file(&path, "mimo", "mimo-v2.6-flash", "", "test-mimo-key").unwrap();
         assert_eq!(mimo.provider, "mimo");
         assert_eq!(mimo.model, "mimo-v2.6-flash");
+        let with_fast = save_fast_model_settings_file(&path, "deepseek", "deepseek-chat", "").unwrap();
+        assert_eq!(with_fast.fast_provider, "deepseek");
+        assert_eq!(with_fast.fast_model, "deepseek-chat");
+        let cleared_fast = save_fast_model_settings_file(&path, "", "", "").unwrap();
+        assert_eq!(cleared_fast.fast_model, "");
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
         #[cfg(unix)]
         {
@@ -603,6 +608,9 @@ struct ModelSettings {
     model: String,
     base_url: String,
     has_api_key: bool,
+    fast_provider: String,
+    fast_model: String,
+    fast_base_url: String,
 }
 
 fn config_value<'a>(contents: &'a str, name: &str) -> Option<&'a str> {
@@ -618,7 +626,25 @@ fn read_model_settings_file(path: &std::path::Path) -> Result<ModelSettings, Str
         model: config_value(&contents, "LLM_MODEL").unwrap_or("deepseek-chat").into(),
         base_url: config_value(&contents, "LLM_BASE_URL").unwrap_or("").into(),
         has_api_key: config_value(&contents, "LLM_API_KEY").is_some_and(|value| !value.is_empty()),
+        fast_provider: config_value(&contents, "FAST_MODEL_PROVIDER").unwrap_or("").into(),
+        fast_model: config_value(&contents, "FAST_MODEL_NAME").unwrap_or("").into(),
+        fast_base_url: config_value(&contents, "FAST_MODEL_BASE_URL").unwrap_or("").into(),
     })
+}
+
+fn validate_optional_base_url(base_url: &str) -> Result<(), String> {
+    if base_url.is_empty() {
+        return Ok(());
+    }
+    let url = url::Url::parse(base_url).map_err(|_| "请输入有效的 Base URL。")?;
+    let local_http = url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
+    if !(url.scheme() == "https" || local_http) || url.host_str().is_none()
+        || !url.username().is_empty() || url.password().is_some()
+        || url.query().is_some() || url.fragment().is_some()
+    {
+        return Err("Base URL 须使用 HTTPS；本机 localhost 可用 HTTP，且不能含账号、参数或片段。".into());
+    }
+    Ok(())
 }
 
 // 始终先写同目录私有临时文件，再替换旧配置；写入中断不能留下半份 .env。
@@ -663,16 +689,7 @@ fn save_model_settings_file(
     if model.is_empty() || model.len() > 128 || model.chars().any(char::is_control) {
         return Err("模型名不能为空、超过 128 字符或包含控制字符。".into());
     }
-    if !base_url.is_empty() {
-        let url = url::Url::parse(base_url).map_err(|_| "请输入有效的 Base URL。")?;
-        let local_http = url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
-        if !(url.scheme() == "https" || local_http) || url.host_str().is_none()
-            || !url.username().is_empty() || url.password().is_some()
-            || url.query().is_some() || url.fragment().is_some()
-        {
-            return Err("Base URL 须使用 HTTPS；本机 localhost 可用 HTTP，且不能含账号、参数或片段。".into());
-        }
-    }
+    validate_optional_base_url(base_url)?;
     if api_key.len() > 4096 || api_key.chars().any(|character| character.is_whitespace() || character.is_control()) {
         return Err("API Key 不能包含空白或控制字符，也不能超过 4096 字符。".into());
     }
@@ -696,6 +713,36 @@ fn save_model_settings_file(
     updated.push_str(&format!(
         "# AXU_MODEL_SETTINGS_V1\nLLM_PROVIDER={provider}\nLLM_MODEL={model}\nLLM_BASE_URL={base_url}\nLLM_API_KEY={saved_key}\n"
     ));
+    write_private_config(path, &updated)?;
+    read_model_settings_file(path)
+}
+
+fn save_fast_model_settings_file(
+    path: &std::path::Path, fast_provider: &str, fast_model: &str, fast_base_url: &str,
+) -> Result<ModelSettings, String> {
+    let fast_provider = fast_provider.trim();
+    let fast_model = fast_model.trim();
+    let fast_base_url = fast_base_url.trim();
+    if !fast_provider.is_empty() && !matches!(fast_provider, "openai" | "deepseek" | "stepfun" | "mimo") {
+        return Err("快模型供应商只支持继承主模型或 openai、deepseek、stepfun、mimo。".into());
+    }
+    if fast_model.len() > 128 || fast_model.chars().any(char::is_control) {
+        return Err("快模型名不能超过 128 字符或包含控制字符。".into());
+    }
+    validate_optional_base_url(fast_base_url)?;
+    let contents = fs::read_to_string(path).map_err(|error| format!("无法读取模型配置：{error}"))?;
+    let mut updated = contents.lines().filter(|line| {
+        !matches!(line.split_once('=').map(|(key, _)| key.trim()),
+            Some("FAST_MODEL_PROVIDER" | "FAST_MODEL_NAME" | "FAST_MODEL_BASE_URL"))
+    }).collect::<Vec<_>>().join("\n");
+    if !updated.is_empty() {
+        updated.push('\n');
+    }
+    if !fast_model.is_empty() {
+        updated.push_str(&format!(
+            "FAST_MODEL_PROVIDER={fast_provider}\nFAST_MODEL_NAME={fast_model}\nFAST_MODEL_BASE_URL={fast_base_url}\n"
+        ));
+    }
     write_private_config(path, &updated)?;
     read_model_settings_file(path)
 }
@@ -766,6 +813,7 @@ fn get_model_settings(state: State<'_, Arc<RuntimeState>>) -> Result<ModelSettin
 #[tauri::command]
 fn save_model_settings(
     provider: String, model: String, base_url: String, api_key: String,
+    fast_provider: Option<String>, fast_model: Option<String>, fast_base_url: Option<String>,
     state: State<'_, Arc<RuntimeState>>,
 ) -> Result<ModelSettings, String> {
     let config_path = PathBuf::from(&state.info().config_path);
@@ -790,6 +838,14 @@ fn save_model_settings(
         }
         let placeholder = if trimmed_key.is_empty() && !keychain_has_key && !settings.has_api_key { "" } else { "keychain_managed" };
         let mut updated = save_model_settings_file(&config_path, &provider, &model, &base_url, placeholder)?;
+        if let Some(fm) = fast_model.as_deref() {
+            updated = save_fast_model_settings_file(
+                &config_path,
+                fast_provider.as_deref().unwrap_or(""),
+                fm,
+                fast_base_url.as_deref().unwrap_or(""),
+            )?;
+        }
         if let Ok(contents) = fs::read_to_string(&config_path) {
             let cleaned = contents.replace("LLM_API_KEY=keychain_managed\n", "LLM_API_KEY=\n");
             let _ = write_private_config(&config_path, &cleaned);
@@ -797,7 +853,16 @@ fn save_model_settings(
         updated.has_api_key = true;
         return Ok(updated);
     }
-    save_model_settings_file(&config_path, &provider, &model, &base_url, &api_key)
+    let mut updated = save_model_settings_file(&config_path, &provider, &model, &base_url, &api_key)?;
+    if let Some(fm) = fast_model.as_deref() {
+        updated = save_fast_model_settings_file(
+            &config_path,
+            fast_provider.as_deref().unwrap_or(""),
+            fm,
+            fast_base_url.as_deref().unwrap_or(""),
+        )?;
+    }
+    Ok(updated)
 }
 
 fn migrate_legacy_model_defaults(config_path: &PathBuf) -> Result<(), String> {
