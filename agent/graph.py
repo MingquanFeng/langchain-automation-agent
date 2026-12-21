@@ -124,7 +124,7 @@ from .context import AgentContext
 # 项目自定义中间件列表。
 # 用于扩展日志、权限检查、通知等功能。
 # 具体功能取决于 custom.py 的实现。
-from .middleware.custom import CUSTOM_MIDDLEWARE
+from .middleware.custom import CUSTOM_MIDDLEWARE, ModelFallbackMiddleware
 from .middleware.events import EventBridgeMiddleware
 from .middleware.todos import ObservableTodoListMiddleware
 from .middleware.cancellation import (
@@ -429,6 +429,9 @@ def build_agent(
 
         # 加入模型和只读工具失败重试机制。
         *RETRY,
+
+        # Phase 9.1：仅在配置了 FAST_MODEL_* 且主模型重试耗尽后触发降级。
+        ModelFallbackMiddleware(),
 
         # 位于重试层内侧，确保每次重试前也检查取消。
         CancellationMiddleware(),

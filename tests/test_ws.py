@@ -419,11 +419,11 @@ def test_cancel_produces_cancelled_event(client):
 
 
 def test_second_run_on_same_connection_is_rejected(client):
-    """同一连接已有活跃 run 时，第二次 run.start 要被拒绝。"""
+    """Phase 9.2：同一连接同一 thread_id 已有活跃 run 时要被拒绝（不同会话允许并行）。"""
     with client.websocket_connect("/ws") as ws:
-        ws.send_json({"type": "run.start", "instruction": "用一句话介绍你自己"})
+        ws.send_json({"type": "run.start", "instruction": "用一句话介绍你自己", "thread_id": "same-conn-thread"})
         _drain_until(ws, {"run.start"})
-        ws.send_json({"type": "run.start", "instruction": "再来一次"})
+        ws.send_json({"type": "run.start", "instruction": "再来一次", "thread_id": "same-conn-thread"})
         events = _drain_until(ws, {"run.error", "run.end", "run.cancelled"})
 
     errors = [e for e in events if e["type"] == "run.error"]
@@ -1079,7 +1079,7 @@ def test_two_connections_cannot_run_or_delete_same_thread(client, monkeypatch):
             assert error["type"] == "run.error"
             assert "该会话" in error["message"]
             assert client.delete("/threads", params={"thread_id": thread_id}).status_code == 409
-            owner.send_json({"type": "run.start", "instruction": "重复"})
+            owner.send_json({"type": "run.start", "instruction": "重复", "thread_id": thread_id})
             assert owner.receive_json()["recoverable"] is True
             owner.send_text("invalid json")
             assert owner.receive_json()["recoverable"] is True
@@ -1614,3 +1614,148 @@ def test_new_message_restores_plan_without_reusing_execution_authorization(tmp_p
     assert (captured["plan_version"], captured["scope_version"]) == (2, 1)
     assert captured["authorized_scope"]["write_paths"] == ["app.py"]
     assert "plan_authorization" not in captured
+
+
+def test_regenerate_of_validation_and_side_effect_notice(tmp_path, monkeypatch):
+    """Phase 8.1：仅允许对当前会话最后一轮重新生成，运行中禁止并提示副作用。"""
+    import asyncio
+    from runtime import ws as ws_mod
+    from runtime.storage import RuntimeStore
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    store.start_run(run_id="r1", thread_id="t-regen", task_name="一", trigger="api", instruction="第一轮", workspace=str(workspace))
+    store.finish_run("r1", status="succeeded", output="答复一")
+    store.start_run(run_id="r2", thread_id="t-regen", task_name="二", trigger="api", instruction="第二轮", workspace=str(workspace))
+    store.finish_run("r2", status="succeeded", output="答复二")
+
+    monkeypatch.setattr(server_mod.app.state, "runtime_store", store, raising=False)
+    monkeypatch.setattr(server_mod, "get_agent", lambda: object())
+    monkeypatch.setattr(ws_mod, "resolve_workspace", lambda *_args, **_kwargs: workspace)
+    launched = {}
+
+    async def capture_launch(**kwargs):
+        launched.update(kwargs)
+
+    monkeypatch.setattr(ws_mod, "_launch_ws_run", capture_launch)
+
+    # 非最后一轮 r1 被拒绝
+    q1 = asyncio.Queue()
+    asyncio.run(ws_mod._handle_run_start(
+        manager=object(), queue=q1, conn_id="c1",
+        command=ws_mod.StartCommand(
+            type="run.start", instruction="重做第一轮", thread_id="t-regen",
+            workspace=str(workspace), regenerate_of="r1",
+        ),
+        managed=True,
+    ))
+    ev1 = q1.get_nowait()
+    assert ev1.type == "run.error"
+    assert "最后一轮" in ev1.message
+
+    # 最后一轮 r2 允许并下发“不会撤销上一轮已发生的副作用”提示
+    q2 = asyncio.Queue()
+    asyncio.run(ws_mod._handle_run_start(
+        manager=object(), queue=q2, conn_id="c2",
+        command=ws_mod.StartCommand(
+            type="run.start", instruction="第二轮", thread_id="t-regen",
+            workspace=str(workspace), regenerate_of="r2",
+        ),
+        managed=True,
+    ))
+    ev2 = q2.get_nowait()
+    assert ev2.type == "run.progress"
+    assert "不会撤销" in ev2.note
+    assert launched["thread_id"] == "t-regen"
+
+    # 运行中禁止重新生成
+    store.start_run(run_id="r3", thread_id="t-regen", task_name="三", trigger="api", instruction="第三轮", workspace=str(workspace))
+    q3 = asyncio.Queue()
+    asyncio.run(ws_mod._handle_run_start(
+        manager=object(), queue=q3, conn_id="c3",
+        command=ws_mod.StartCommand(
+            type="run.start", instruction="第三轮", thread_id="t-regen",
+            workspace=str(workspace), regenerate_of="r3",
+        ),
+        managed=True,
+    ))
+    ev3 = q3.get_nowait()
+    assert ev3.type == "run.error"
+    assert "运行中" in ev3.message
+
+
+def test_run_start_attachments_validation(tmp_path, monkeypatch):
+    """Phase 8.2：attachments 校验数量 <=4、单张 <=5MB、工作区内合法图片。"""
+    import asyncio
+    from runtime import ws as ws_mod
+    from runtime.storage import RuntimeStore
+
+    workspace = tmp_path / "workspace"
+    uploads = workspace / ".axu" / "uploads"
+    uploads.mkdir(parents=True)
+    ok_img = uploads / "ok.png"
+    ok_img.write_bytes(b"\x89PNG\r\n\x1a\nok")
+    big_img = uploads / "big.png"
+    big_img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"x" * (5 * 1024 * 1024 + 1))
+
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    monkeypatch.setattr(server_mod.app.state, "runtime_store", store, raising=False)
+    monkeypatch.setattr(server_mod, "get_agent", lambda: object())
+    monkeypatch.setattr(ws_mod, "resolve_workspace", lambda *_args, **_kwargs: workspace)
+    launched = {}
+
+    async def capture_launch(**kwargs):
+        launched.update(kwargs)
+
+    monkeypatch.setattr(ws_mod, "_launch_ws_run", capture_launch)
+
+    # 越界路径被拒绝
+    q_escape = asyncio.Queue()
+    asyncio.run(ws_mod._handle_run_start(
+        manager=object(), queue=q_escape, conn_id="c1",
+        command=ws_mod.StartCommand(
+            type="run.start", instruction="看图", workspace=str(workspace),
+            attachments=["../../etc/passwd.png"],
+        ),
+        managed=True,
+    ))
+    assert q_escape.get_nowait().type == "run.error"
+
+    # 超过 4 张被拒绝
+    q_many = asyncio.Queue()
+    asyncio.run(ws_mod._handle_run_start(
+        manager=object(), queue=q_many, conn_id="c2",
+        command=ws_mod.StartCommand(
+            type="run.start", instruction="看图", workspace=str(workspace),
+            attachments=[".axu/uploads/ok.png"] * 5,
+        ),
+        managed=True,
+    ))
+    assert q_many.get_nowait().type == "run.error"
+
+    # 超过 5 MB 被拒绝
+    q_big = asyncio.Queue()
+    asyncio.run(ws_mod._handle_run_start(
+        manager=object(), queue=q_big, conn_id="c3",
+        command=ws_mod.StartCommand(
+            type="run.start", instruction="看图", workspace=str(workspace),
+            attachments=[".axu/uploads/big.png"],
+        ),
+        managed=True,
+    ))
+    assert q_big.get_nowait().type == "run.error"
+
+    # 合法图片通过并仅在 instruction 中记录路径引用
+    q_ok = asyncio.Queue()
+    asyncio.run(ws_mod._handle_run_start(
+        manager=object(), queue=q_ok, conn_id="c4",
+        command=ws_mod.StartCommand(
+            type="run.start", instruction="请描述图片", workspace=str(workspace),
+            attachments=[".axu/uploads/ok.png"],
+        ),
+        managed=True,
+    ))
+    assert launched["attachments"] == [".axu/uploads/ok.png"]
+    assert ".axu/uploads/ok.png" in launched["instruction"]
+    assert "base64" not in launched["instruction"]

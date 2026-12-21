@@ -101,6 +101,17 @@ const cancelTaskFormButton = $("#cancelTaskFormButton");
 const tasksList = $("#tasksList");
 const workspaceUploadInput = $("#workspaceUploadInput");
 const workspaceUploadButton = $("#workspaceUploadButton");
+const composerAttachments = $("#composerAttachments");
+const sessionSearchInput = $("#sessionSearchInput");
+const sessionSearchClear = $("#sessionSearchClear");
+const usageCostBadge = $("#usageCostBadge");
+const usageRunTokens = $("#usageRunTokens");
+const usageRunCached = $("#usageRunCached");
+const usageRunDuration = $("#usageRunDuration");
+const usageRunCost = $("#usageRunCost");
+const usageThreadTokens = $("#usageThreadTokens");
+const usageThreadDuration = $("#usageThreadDuration");
+const usageThreadCost = $("#usageThreadCost");
 const artifactPreviewDialog = $("#artifactPreviewDialog");
 const artifactPreviewTitle = $("#artifactPreviewTitle");
 const artifactPreviewMeta = $("#artifactPreviewMeta");
@@ -223,6 +234,13 @@ let memoryRecords = [];
 let sidebarRequest = 0;
 let recoveryRequest = 0;
 let artifactRequest = 0;
+let lastCompletedRunId = null;
+let lastUserInstruction = "";
+let lastUserAttachments = [];
+let pendingAttachments = [];
+let sessionSearchTimer = null;
+let activeThreadContextMenu = null;
+const runningThreadIds = new Set();
 
 function applyTheme(theme) {
   const selected = theme === "dark" ? "dark" : "light";
@@ -1153,17 +1171,87 @@ function applyHistorySelection() {
   void loadRunHistory(true);
 }
 
+function closeThreadContextMenu() {
+  if (activeThreadContextMenu) {
+    activeThreadContextMenu.remove();
+    activeThreadContextMenu = null;
+  }
+}
+
+document.addEventListener("click", closeThreadContextMenu);
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") closeThreadContextMenu();
+});
+
+async function patchThreadMeta(targetThreadId, payload) {
+  const response = await serviceFetch(`/threads/${encodeURIComponent(targetThreadId)}`, {
+    method: "PATCH",
+    body: payload,
+  });
+  if (!response.ok) throw await apiError(response, "更新会话信息失败");
+  await Promise.all([loadSidebarThreads(), historyDialog?.open ? loadThreadHistory(true) : Promise.resolve()]);
+}
+
+function openThreadContextMenu(event, session) {
+  event.preventDefault();
+  closeThreadContextMenu();
+  const menu = document.createElement("div");
+  menu.className = "thread-context-menu";
+  menu.style.left = `${Math.min(event.clientX, window.innerWidth - 160)}px`;
+  menu.style.top = `${Math.min(event.clientY, window.innerHeight - 100)}px`;
+
+  const renameBtn = document.createElement("button");
+  renameBtn.type = "button";
+  renameBtn.textContent = "重命名会话";
+  renameBtn.addEventListener("click", async () => {
+    closeThreadContextMenu();
+    const nextTitle = window.prompt("请输入新的会话标题：", session.title || "");
+    if (nextTitle === null) return;
+    try {
+      await patchThreadMeta(session.thread_id, { title: nextTitle.trim() });
+    } catch (error) {
+      addNotice(error.message, true);
+    }
+  });
+
+  const pinBtn = document.createElement("button");
+  pinBtn.type = "button";
+  pinBtn.textContent = session.pinned ? "取消置顶" : "置顶会话";
+  pinBtn.addEventListener("click", async () => {
+    closeThreadContextMenu();
+    try {
+      await patchThreadMeta(session.thread_id, { pinned: !session.pinned });
+    } catch (error) {
+      addNotice(error.message, true);
+    }
+  });
+
+  menu.append(renameBtn, pinBtn);
+  document.body.append(menu);
+  activeThreadContextMenu = menu;
+}
+
 function renderSidebarThread(session) {
   const item = document.createElement("button");
   item.type = "button";
-  item.className = "thread-item";
-  item.disabled = sendButton.disabled;
-  item.classList.toggle("active", session.thread_id === threadId);
-  item.title = session.title || "未命名会话";
-
+  item.className = `thread-item${session.thread_id === threadId ? " active" : ""}`;
+  item.dataset.threadId = session.thread_id;
+  item.title = `${session.title || "未命名会话"}（右键可重命名或置顶）`;
   const title = document.createElement("span");
   title.className = "thread-item-title";
-  title.textContent = session.title || "未命名会话";
+  if (session.pinned) {
+    const pin = document.createElement("span");
+    pin.className = "thread-pin-badge";
+    pin.textContent = "📌";
+    title.append(pin);
+  }
+  title.append(document.createTextNode(session.title || "未命名会话"));
+  if (runningThreadIds.has(session.thread_id)) {
+    const running = document.createElement("span");
+    running.className = "thread-running-badge";
+    running.textContent = "运行中";
+    title.append(running);
+  }
   const meta = document.createElement("span");
   meta.className = "thread-item-meta";
   meta.textContent = `${session.message_count || 0} 条消息`;
@@ -1172,6 +1260,7 @@ function renderSidebarThread(session) {
     thread_id: session.thread_id,
     instruction: session.title,
   }));
+  item.addEventListener("contextmenu", (event) => openThreadContextMenu(event, session));
   return item;
 }
 
@@ -1196,14 +1285,27 @@ async function loadSidebarThreads() {
 function renderHistoryThread(session) {
   const item = document.createElement("article");
   item.className = "history-session-item";
+  item.addEventListener("contextmenu", (event) => openThreadContextMenu(event, session));
 
   const title = document.createElement("div");
   title.className = "history-session-title";
-  title.textContent = session.title || "未命名会话";
+  if (session.pinned) {
+    const pin = document.createElement("span");
+    pin.className = "thread-pin-badge";
+    pin.textContent = "📌";
+    title.append(pin);
+  }
+  title.append(document.createTextNode(session.title || "未命名会话"));
+  if (runningThreadIds.has(session.thread_id)) {
+    const running = document.createElement("span");
+    running.className = "thread-running-badge";
+    running.textContent = "运行中";
+    title.append(running);
+  }
 
   const meta = document.createElement("div");
   meta.className = "history-session-meta";
-  meta.textContent = `${session.message_count || 0} 条消息 · 会话 ${session.thread_id.slice(-8)}`;
+  meta.textContent = `${session.pinned ? "已置顶 · " : ""}${session.message_count || 0} 条消息 · 会话 ${session.thread_id.slice(-8)}`;
 
   const preview = document.createElement("div");
   preview.className = "history-session-preview";
@@ -1221,6 +1323,32 @@ function renderHistoryThread(session) {
     instruction: session.title,
   }, historyScope.value));
 
+  const pinToggle = document.createElement("button");
+  pinToggle.type = "button";
+  pinToggle.className = "history-action";
+  pinToggle.textContent = session.pinned ? "取消置顶" : "置顶";
+  pinToggle.addEventListener("click", async () => {
+    try {
+      await patchThreadMeta(session.thread_id, { pinned: !session.pinned });
+    } catch (error) {
+      sessionHistoryStatus.textContent = error.message;
+    }
+  });
+
+  const rename = document.createElement("button");
+  rename.type = "button";
+  rename.className = "history-action";
+  rename.textContent = "重命名";
+  rename.addEventListener("click", async () => {
+    const nextTitle = window.prompt("请输入新的会话标题：", session.title || "");
+    if (nextTitle === null) return;
+    try {
+      await patchThreadMeta(session.thread_id, { title: nextTitle.trim() });
+    } catch (error) {
+      sessionHistoryStatus.textContent = error.message;
+    }
+  });
+
   const remove = document.createElement("button");
   remove.type = "button";
   remove.className = "history-action danger";
@@ -1237,13 +1365,14 @@ function renderHistoryThread(session) {
     }
   });
 
-  actions.append(restore, remove);
+  actions.append(restore, pinToggle, rename, remove);
   item.append(title, meta, preview, actions);
   return item;
 }
 
 async function loadThreadHistory(reset = false) {
   if (sessionHistoryLoading) return;
+  const searchQuery = sessionSearchInput?.value?.trim() || "";
   if (reset) {
     sessionHistoryOffset = 0;
     sessionHistoryHasMore = false;
@@ -1251,24 +1380,33 @@ async function loadThreadHistory(reset = false) {
   }
   sessionHistoryLoading = true;
   updateHistoryControls();
-  sessionHistoryStatus.textContent = sessionHistoryOffset ? `已加载 ${sessionHistoryOffset} 个会话，正在读取更多…` : "正在加载会话…";
+  sessionHistoryStatus.textContent = searchQuery
+    ? `正在搜索“${searchQuery}”…`
+    : (sessionHistoryOffset ? `已加载 ${sessionHistoryOffset} 个会话，正在读取更多…` : "正在加载会话…");
   try {
-    const response = await serviceFetch(historyPath(`/threads?limit=50&offset=${sessionHistoryOffset}`));
+    const endpoint = searchQuery
+      ? historyPath(`/threads/search?q=${encodeURIComponent(searchQuery)}&limit=50`)
+      : historyPath(`/threads?limit=50&offset=${sessionHistoryOffset}`);
+    const response = await serviceFetch(endpoint);
     if (!response.ok) throw await apiError(response, "读取会话列表失败");
     const payload = await response.json();
     if (!Array.isArray(payload.threads)) throw new Error("会话列表格式无效");
     for (const session of payload.threads) sessionHistoryList.append(renderHistoryThread(session));
     sessionHistoryOffset += payload.threads.length;
-    sessionHistoryHasMore = Boolean(payload.has_more);
+    sessionHistoryHasMore = searchQuery ? false : Boolean(payload.has_more);
     sessionHistoryLoadMoreButton.hidden = !sessionHistoryHasMore;
     if (sessionHistoryOffset === 0) {
       const empty = document.createElement("div");
       empty.className = "history-empty";
-      empty.textContent = "暂无历史会话。已保存的 Checkpointer 会话会显示在这里。";
+      empty.textContent = searchQuery
+        ? `未找到包含“${searchQuery}”的历史会话。`
+        : "暂无历史会话。已保存的 Checkpointer 会话会显示在这里。";
       sessionHistoryList.append(empty);
-      sessionHistoryStatus.textContent = "暂无历史会话";
+      sessionHistoryStatus.textContent = searchQuery ? "没有匹配会话" : "暂无历史会话";
     } else {
-      sessionHistoryStatus.textContent = `已加载 ${sessionHistoryOffset} 个会话${sessionHistoryHasMore ? "，可继续向前翻阅" : ""}`;
+      sessionHistoryStatus.textContent = searchQuery
+        ? `找到 ${sessionHistoryOffset} 个匹配会话`
+        : `已加载 ${sessionHistoryOffset} 个会话${sessionHistoryHasMore ? "，可继续向前翻阅" : ""}`;
     }
   } catch (error) {
     sessionHistoryStatus.textContent = error.message;
@@ -1751,6 +1889,32 @@ async function recoverThread(run, scope = "current") {
 
     setBusy(false);
     setTaskState("idle", "已打开历史会话，可发送新消息；未完成任务不会自动续跑。");
+    lastCompletedRunId = run?.run_id || null;
+    const lastUserMsg = [...historyMessages].reverse().find((m) => m.role === "user");
+    lastUserInstruction = lastUserMsg?.content || run?.instruction || "";
+    lastUserAttachments = [];
+    if (!lastCompletedRunId && threadId) {
+      // 从“历史会话”列表打开时不带 run_id；异步回查最新一轮以补齐“重新生成”按钮和本轮用量统计。
+      void (async () => {
+        try {
+          const runsResp = await serviceFetch(historyPath("/runs?limit=50&offset=0", scope));
+          if (!runsResp.ok) return;
+          const runsList = await runsResp.json();
+          const latestRun = Array.isArray(runsList)
+            ? runsList.find((item) => item.thread_id === threadId && item.status !== "running")
+            : null;
+          if (latestRun?.run_id && threadId === (snapshot.thread_id || run.thread_id) && !activeRunId) {
+            lastCompletedRunId = latestRun.run_id;
+            updateRegenerateButton();
+            void refreshUsagePanel(latestRun.run_id, threadId);
+          }
+        } catch {
+          // 回查失败不阻塞历史会话查看
+        }
+      })();
+    }
+    updateRegenerateButton();
+    void refreshUsagePanel(lastCompletedRunId, threadId);
     void loadSidebarThreads();
     document.querySelectorAll(".nav-item").forEach((button) => {
       const active = button.dataset.navTarget === "chat";
@@ -2086,6 +2250,87 @@ async function loadTakeoverCard(runId) {
   } catch (_) {
     // 接管卡片加载失败不阻塞用户继续输入新对话
   }
+}
+
+function formatCost(cost) {
+  if (cost == null || Number.isNaN(Number(cost))) return "未知";
+  const val = Number(cost);
+  return `$${val < 0.01 ? val.toFixed(6) : val.toFixed(4)}`;
+}
+
+async function refreshUsagePanel(targetRunId = null, targetThreadId = threadId) {
+  if (!usageRunTokens) return;
+  try {
+    if (targetRunId) {
+      const [runResp, ctxResp] = await Promise.all([
+        serviceFetch(`/runs/${encodeURIComponent(targetRunId)}`),
+        serviceFetch(`/runs/${encodeURIComponent(targetRunId)}/context`).catch(() => null),
+      ]);
+      if (runResp.ok) {
+        const r = await runResp.json();
+        usageRunTokens.textContent = r.total_tokens == null ? "—" : `${r.input_tokens ?? 0} / ${r.output_tokens ?? 0}（${r.total_tokens}）`;
+        usageRunDuration.textContent = r.duration_ms == null ? "—" : formatRunDuration(r.duration_ms);
+        usageRunCost.textContent = formatCost(r.estimated_cost);
+        if (usageCostBadge) usageCostBadge.textContent = r.estimated_cost == null ? "未配价格" : formatCost(r.estimated_cost);
+      }
+      if (ctxResp && ctxResp.ok) {
+        const ctxData = await ctxResp.json();
+        const cached = ctxData?.context_debug?.cached_tokens;
+        usageRunCached.textContent = cached == null ? "—" : String(cached);
+      }
+    }
+    if (targetThreadId) {
+      const metricsResp = await serviceFetch(`/metrics?thread_id=${encodeURIComponent(targetThreadId)}`);
+      if (metricsResp.ok) {
+        const m = await metricsResp.json();
+        usageThreadTokens.textContent = m.total_tokens == null ? `${m.runs || 0} 轮` : `${m.total_tokens}（${m.runs || 0} 轮）`;
+        usageThreadDuration.textContent = m.duration_ms == null ? "—" : formatRunDuration(m.duration_ms);
+        usageThreadCost.textContent = formatCost(m.estimated_cost);
+      }
+    }
+  } catch {
+    // 指标读取失败不阻断对话主流程
+  }
+}
+
+function updateRegenerateButton() {
+  messages?.querySelectorAll(".msg-regen-btn").forEach((el) => el.remove());
+  if (activeRunId || !lastCompletedRunId || !lastUserInstruction || !threadId) return;
+  const assistantRows = messages?.querySelectorAll(".message.assistant") || [];
+  const lastRow = assistantRows[assistantRows.length - 1];
+  const caption = lastRow?.querySelector(".message-label");
+  if (!caption) return;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "msg-regen-btn";
+  btn.textContent = "重新生成";
+  btn.title = "重新生成最后一轮回复（注意：不会撤销上一轮已发生的副作用）";
+  btn.addEventListener("click", async () => {
+    if (activeRunId || sendButton.disabled) return;
+    addNotice("正在重新生成最后一轮回复（注意：不会撤销上一轮已发生的副作用，如文件修改或命令执行）。", "warning");
+    const regenTarget = lastCompletedRunId;
+    const regenInstruction = lastUserInstruction;
+    const regenAttachments = [...lastUserAttachments];
+    setBusy(true);
+    currentAssistantBubble = null;
+    try {
+      const ws = await connect();
+      ws.send(JSON.stringify({
+        type: "run.start",
+        instruction: regenInstruction,
+        task_name: regenInstruction.slice(0, 30),
+        thread_id: threadId,
+        workspace: currentWorkingDirectory || undefined,
+        execution_mode: executionModeSelect?.value || "standard",
+        regenerate_of: regenTarget,
+        attachments: regenAttachments.length ? regenAttachments : undefined,
+      }));
+    } catch (error) {
+      setBusy(false);
+      addNotice(error.message, true);
+    }
+  });
+  caption.append(btn);
 }
 
 function stripVerificationFooter(text) {
@@ -2688,6 +2933,48 @@ function renderEngineeringVerify() {
   }
 }
 
+function renderExperienceSuggestionCard(event) {
+  if (!event || !event.suggestion || !messages) return;
+  const card = document.createElement("section");
+  card.className = "experience-card";
+  const heading = document.createElement("div");
+  heading.className = "experience-card-title";
+  heading.textContent = "任务经验沉淀建议（需确认后保存）";
+  const body = document.createElement("p");
+  body.className = "experience-card-text";
+  body.textContent = event.suggestion;
+  const actions = document.createElement("div");
+  actions.className = "experience-card-actions";
+  const dismissBtn = document.createElement("button");
+  dismissBtn.type = "button";
+  dismissBtn.className = "history-action";
+  dismissBtn.textContent = "忽略";
+  dismissBtn.addEventListener("click", () => card.remove());
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "button";
+  saveBtn.className = "history-action";
+  saveBtn.textContent = "确认保存到记忆";
+  saveBtn.addEventListener("click", async () => {
+    saveBtn.disabled = true;
+    try {
+      const resp = await serviceFetch("/memories", {
+        method: "POST",
+        body: { content: event.suggestion, kind: "experience", scope: "workspace" },
+      });
+      if (!resp.ok) throw await apiError(resp, "保存经验失败");
+      addNotice("已将任务经验保存到当前工作区长期记忆。", "success");
+      card.remove();
+    } catch (error) {
+      saveBtn.disabled = false;
+      addNotice(error.message, true);
+    }
+  });
+  actions.append(dismissBtn, saveBtn);
+  card.append(heading, body, actions);
+  messages.append(card);
+  scrollToBottom();
+}
+
 function showEvent(event) {
   if (event && event.run_id && typeof event.sequence === "number") {
     const prevSeq = seenEventSequenceByRun.get(event.run_id) ?? 0;
@@ -2696,6 +2983,9 @@ function showEvent(event) {
   }
   if (event.type === "run.start") {
     activeRunId = event.run_id;
+    if (event.thread_id && typeof runningThreadIds !== "undefined") runningThreadIds.add(event.thread_id);
+    if (typeof lastCompletedRunId !== "undefined") lastCompletedRunId = null;
+    if (typeof updateRegenerateButton === "function") updateRegenerateButton();
     currentPlanTodos = [];
     currentPlanVersion = 0;
     // 授权只在本轮有效。恢复旧计划时，审批按钮必须由新运行的权限快照生成。
@@ -2722,6 +3012,10 @@ function showEvent(event) {
     setTaskState("running", "Agent 正在处理任务，执行过程会显示在对话中。");
     addNotice(`开始运行 · ${event.run_id}`);
     if (typeof updateLiveThinking === "function") updateLiveThinking("正在思考…");
+  } else if (event.type === "model.fallback") {
+    addNotice(`主模型暂时不可用（${event.reason || "异常"}），已自动降级至备用模型 ${event.to_model || ""}。`, "warning");
+  } else if (event.type === "experience.suggestion") {
+    if (typeof renderExperienceSuggestionCard === "function") renderExperienceSuggestionCard(event);
   } else if (event.type === "model.text") {
     const chunk = event.text || "";
     if (!currentAssistantBubble && !chunk.trim()) return;
@@ -2921,6 +3215,10 @@ function showEvent(event) {
     finishCurrentTask(reportFailed || repairStopped ? "error" : "done",
       reportCheck?.message || event.repair_message || (repairDone ? "检查通过，修复完成。" : "本轮运行已结束，请查看答复和工具执行结果。"));
     currentAssistantBubble = null;
+    if (typeof threadId !== "undefined" && threadId && typeof runningThreadIds !== "undefined") runningThreadIds.delete(threadId);
+    if (typeof lastCompletedRunId !== "undefined") lastCompletedRunId = event.run_id;
+    if (typeof updateRegenerateButton === "function") updateRegenerateButton();
+    if (typeof refreshUsagePanel === "function") void refreshUsagePanel(event.run_id, threadId);
     void loadSidebarThreads();
     if ((typeof document !== "undefined" && document.hidden) || reattachedRunIds.has(event.run_id)) {
       void sendDesktopNotification(
@@ -2945,6 +3243,10 @@ function showEvent(event) {
     setBusy(false);
     finishCurrentTask("paused", "任务已在安全边界暂停，可接管查看结果、补充信息或继续。");
     currentAssistantBubble = null;
+    if (typeof threadId !== "undefined" && threadId && typeof runningThreadIds !== "undefined") runningThreadIds.delete(threadId);
+    if (typeof lastCompletedRunId !== "undefined") lastCompletedRunId = event.run_id;
+    if (typeof updateRegenerateButton === "function") updateRegenerateButton();
+    if (typeof refreshUsagePanel === "function") void refreshUsagePanel(event.run_id, threadId);
     void loadSidebarThreads();
     void loadTakeoverCard(event.run_id);
     if ((typeof document !== "undefined" && document.hidden) || reattachedRunIds.has(event.run_id)) {
@@ -2972,6 +3274,10 @@ function showEvent(event) {
     setBusy(false);
     finishCurrentTask("cancelled", "任务已取消；请先核对已执行操作，再决定后续指令。");
     currentAssistantBubble = null;
+    if (typeof threadId !== "undefined" && threadId && typeof runningThreadIds !== "undefined") runningThreadIds.delete(threadId);
+    if (typeof lastCompletedRunId !== "undefined") lastCompletedRunId = event.run_id;
+    if (typeof updateRegenerateButton === "function") updateRegenerateButton();
+    if (typeof refreshUsagePanel === "function") void refreshUsagePanel(event.run_id, threadId);
     void loadSidebarThreads();
     input.focus();
   } else if (event.type === "run.error") {
@@ -3171,10 +3477,16 @@ form.addEventListener("submit", async (submitEvent) => {
   submitEvent.preventDefault();
   const instruction = input.value.trim();
   if (!instruction || sendButton.disabled) return;
+  const sendingAttachments = [...pendingAttachments];
+  const attachmentPaths = sendingAttachments.map((item) => item.path);
 
   addMessage("user", "你", instruction);
+  lastUserInstruction = instruction;
+  lastUserAttachments = attachmentPaths;
   beginRecentTask(instruction);
   input.value = "";
+  pendingAttachments = [];
+  renderComposerAttachments();
   setBusy(true);
   currentAssistantBubble = null;
 
@@ -3187,19 +3499,22 @@ form.addEventListener("submit", async (submitEvent) => {
       thread_id: threadId || undefined,
       workspace: currentWorkingDirectory || undefined,
       execution_mode: executionModeSelect?.value || "standard",
+      attachments: attachmentPaths.length ? attachmentPaths : undefined,
     }));
   } catch (error) {
     setBusy(false);
     finishCurrentTask("error", "无法连接到 Agent，任务未提交。请检查服务后重试。");
     addNotice(error.message, true);
     input.value = instruction;
+    pendingAttachments = sendingAttachments;
+    renderComposerAttachments();
     input.focus();
   }
 });
 
 pauseButton.addEventListener("click", () => {
   if (socket && socket.readyState === WebSocket.OPEN && activeRunId) {
-    socket.send(JSON.stringify({ type: "pause" }));
+    socket.send(JSON.stringify({ type: "pause", run_id: activeRunId }));
     pauseButton.disabled = true;
     pauseButton.textContent = "正在暂停…";
     finishCurrentTask("pausing", "已请求暂停，正在等待当前调用完成并在安全边界停下。");
@@ -3208,7 +3523,7 @@ pauseButton.addEventListener("click", () => {
 
 cancelButton.addEventListener("click", () => {
   if (socket && socket.readyState === WebSocket.OPEN && activeRunId) {
-    socket.send(JSON.stringify({ type: "cancel" }));
+    socket.send(JSON.stringify({ type: "cancel", run_id: activeRunId }));
     cancelButton.disabled = true;
     cancelButton.textContent = "正在取消…";
     closePendingApprovals();
@@ -4190,10 +4505,105 @@ workspaceUploadInput.addEventListener("change", () => {
 form.addEventListener("dragover", (event) => {
   event.preventDefault();
 });
+function renderComposerAttachments() {
+  if (!composerAttachments) return;
+  composerAttachments.replaceChildren();
+  if (!pendingAttachments.length) {
+    composerAttachments.hidden = true;
+    return;
+  }
+  composerAttachments.hidden = false;
+  pendingAttachments.forEach((item, index) => {
+    const wrap = document.createElement("div");
+    wrap.className = "attachment-thumb";
+    wrap.title = item.path;
+    const img = document.createElement("img");
+    img.src = item.previewUrl;
+    img.alt = item.name;
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "attachment-remove";
+    removeBtn.textContent = "×";
+    removeBtn.ariaLabel = `移除图片 ${item.name}`;
+    removeBtn.addEventListener("click", () => {
+      pendingAttachments.splice(index, 1);
+      renderComposerAttachments();
+    });
+    wrap.append(img, removeBtn);
+    composerAttachments.append(wrap);
+  });
+}
+
+async function uploadImageAttachments(fileList) {
+  const files = Array.from(fileList || []).filter((f) => f && f.type && f.type.startsWith("image/"));
+  if (!files.length) return;
+  const maxBytes = 5 * 1024 * 1024;
+  for (const file of files) {
+    if (pendingAttachments.length >= 4) {
+      addNotice("单轮最多附带 4 张图片。", "warning");
+      break;
+    }
+    if (file.size > maxBytes) {
+      addNotice(`图片超过 5 MB 上限：${file.name || "粘贴图片"}`, true);
+      continue;
+    }
+    try {
+      const contentBase64 = await fileToBase64(file);
+      const ext = (file.type.split("/")[1] || "png").replace("jpeg", "jpg");
+      const rawName = file.name && file.name.includes(".") ? file.name : `paste-${Date.now()}.${ext}`;
+      const safeName = rawName.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+/, "img_");
+      const resp = await serviceFetch("/workspace/upload", {
+        method: "POST",
+        body: {
+          filename: safeName,
+          content_base64: contentBase64,
+          overwrite: true,
+          subdirectory: ".axu/uploads",
+        },
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || `上传图片失败：${safeName}`);
+      pendingAttachments.push({
+        path: data.relative_path,
+        name: safeName,
+        previewUrl: `data:${file.type};base64,${contentBase64}`,
+      });
+      renderComposerAttachments();
+    } catch (err) {
+      addNotice(err instanceof Error ? err.message : "上传图片失败", true);
+    }
+  }
+}
+
+input?.addEventListener("paste", (event) => {
+  const items = Array.from(event.clipboardData?.items || []);
+  const imageFiles = items
+    .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+    .map((item) => item.getAsFile())
+    .filter(Boolean);
+  if (imageFiles.length) {
+    event.preventDefault();
+    void uploadImageAttachments(imageFiles);
+  }
+});
+
+sessionSearchInput?.addEventListener("input", () => {
+  clearTimeout(sessionSearchTimer);
+  sessionSearchTimer = setTimeout(() => { void loadThreadHistory(true); }, 250);
+});
+sessionSearchClear?.addEventListener("click", () => {
+  if (sessionSearchInput) sessionSearchInput.value = "";
+  void loadThreadHistory(true);
+});
+
 form.addEventListener("drop", (event) => {
   if (event.dataTransfer?.files?.length) {
     event.preventDefault();
-    void uploadWorkspaceFiles(event.dataTransfer.files);
+    const allFiles = Array.from(event.dataTransfer.files);
+    const images = allFiles.filter((f) => f.type && f.type.startsWith("image/"));
+    const others = allFiles.filter((f) => !f.type || !f.type.startsWith("image/"));
+    if (images.length) void uploadImageAttachments(images);
+    if (others.length) void uploadWorkspaceFiles(others);
   }
 });
 openHistorySettingsButton.addEventListener("click", () => {

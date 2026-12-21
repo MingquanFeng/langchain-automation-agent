@@ -207,6 +207,28 @@ class ModelConfig:
         default_factory=lambda: float(_env("LLM_REQUEST_TIMEOUT", "60"))
     )
 
+    # 可选视觉能力手动覆盖（LLM_SUPPORTS_VISION=true/false）；留空则按模型名做最小可用判定。
+    supports_vision: bool | None = field(
+        default_factory=lambda: (
+            True if _env("LLM_SUPPORTS_VISION").lower() in {"1", "true", "yes", "on"}
+            else False if _env("LLM_SUPPORTS_VISION").lower() in {"0", "false", "no", "off"}
+            else None
+        )
+    )
+
+    def supports_vision_effective(self) -> bool:
+        """返回当前模型是否支持图片输入：手动覆盖优先，否则按模型名最小判定。"""
+        if self.supports_vision is not None:
+            return self.supports_vision
+        name = (self.model or "").lower()
+        vision_markers = (
+            "gpt-4o", "gpt-4.1", "gpt-4.5", "gpt-5", "gpt-4-vision",
+            "claude-3", "claude-4", "claude-sonnet", "claude-opus", "claude-haiku",
+            "gemini", "qwen-vl", "qwen2-vl", "qwen2.5-vl", "glm-4v",
+            "step-1v", "step-2", "mimo-vl", "llava", "pixtral", "vision", "-vl",
+        )
+        return any(marker in name for marker in vision_markers)
+
     def __post_init__(self) -> None:
         if not math.isfinite(self.request_timeout) or self.request_timeout <= 0:
             raise ValueError("LLM_REQUEST_TIMEOUT 必须是大于 0 的有限秒数")

@@ -284,6 +284,27 @@ class RuntimeStore:
                     )
                     """
                 )
+                # Phase 8.3：会话用户自定义元数据（重命名、置顶）与 FTS5 搜索索引。
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS thread_meta (
+                        thread_id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL DEFAULT '',
+                        pinned INTEGER NOT NULL DEFAULT 0,
+                        updated_at REAL NOT NULL
+                    )
+                    """
+                )
+                try:
+                    connection.execute(
+                        """
+                        CREATE VIRTUAL TABLE IF NOT EXISTS thread_search_fts
+                        USING fts5(thread_id UNINDEXED, content)
+                        """
+                    )
+                except sqlite3.OperationalError:
+                    # 运行环境缺少 FTS5 扩展时降级为 LIKE 检索，不阻断启动。
+                    logger.warning("SQLite 不支持 FTS5，会话搜索将降级为子串匹配")
 
                 # 开发命令是高风险本机副作用；独立审计表保存最小可追溯信息，
                 # 不混入最终自然语言输出，也不保存环境变量。
@@ -1569,6 +1590,194 @@ class RuntimeStore:
                     for entry in entries
                 ],
             )
+            try:
+                for entry in entries:
+                    if not entry.get("has_user_message", True):
+                        continue
+                    tid = entry["thread_id"]
+                    search_text = " ".join(
+                        part for part in (entry.get("title", ""), entry.get("preview", "")) if part
+                    ).strip()
+                    connection.execute("DELETE FROM thread_search_fts WHERE thread_id = ?", (tid,))
+                    if search_text:
+                        connection.execute(
+                            "INSERT INTO thread_search_fts(thread_id, content) VALUES (?, ?)",
+                            (tid, search_text),
+                        )
+            except sqlite3.OperationalError:
+                pass
+
+    def get_thread_meta(self, thread_ids: list[str]) -> dict[str, dict]:
+        """批量读取会话自定义标题与置顶状态。"""
+        if not thread_ids:
+            return {}
+        self.initialize()
+        result: dict[str, dict] = {}
+        with self._connect() as connection:
+            for index in range(0, len(thread_ids), 400):
+                batch = thread_ids[index : index + 400]
+                placeholders = ",".join("?" for _ in batch)
+                rows = connection.execute(
+                    f"SELECT thread_id, title, pinned, updated_at FROM thread_meta "
+                    f"WHERE thread_id IN ({placeholders})",
+                    batch,
+                ).fetchall()
+                for row in rows:
+                    result[row["thread_id"]] = {
+                        "title": row["title"],
+                        "pinned": bool(row["pinned"]),
+                        "updated_at": float(row["updated_at"]),
+                    }
+        return result
+
+    def update_thread_meta(
+        self,
+        thread_id: str,
+        *,
+        title: str | None = None,
+        pinned: bool | None = None,
+    ) -> dict:
+        """更新会话自定义标题或置顶状态，并返回最新元数据。"""
+        self.initialize()
+        now = time.time()
+        with self._connect() as connection:
+            existing = connection.execute(
+                "SELECT title, pinned FROM thread_meta WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchone()
+            new_title = (existing["title"] if existing else "") if title is None else title.strip()
+            new_pinned = (bool(existing["pinned"]) if existing else False) if pinned is None else bool(pinned)
+            connection.execute(
+                """
+                INSERT INTO thread_meta(thread_id, title, pinned, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(thread_id) DO UPDATE SET
+                    title = excluded.title,
+                    pinned = excluded.pinned,
+                    updated_at = excluded.updated_at
+                """,
+                (thread_id, new_title, 1 if new_pinned else 0, now),
+            )
+        return {
+            "thread_id": thread_id,
+            "title": new_title,
+            "pinned": new_pinned,
+            "updated_at": now,
+        }
+
+    def upsert_thread_search(self, thread_id: str, content: str) -> None:
+        """更新会话 FTS5 搜索文本（如 instruction、最终回复）。"""
+        self.initialize()
+        text = content.strip()
+        with self._connect() as connection:
+            try:
+                connection.execute("DELETE FROM thread_search_fts WHERE thread_id = ?", (thread_id,))
+                if text:
+                    connection.execute(
+                        "INSERT INTO thread_search_fts(thread_id, content) VALUES (?, ?)",
+                        (thread_id, text),
+                    )
+            except sqlite3.OperationalError:
+                pass
+
+    def search_threads(
+        self,
+        query: str,
+        *,
+        workspace: str | None = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        """按关键字检索会话标题、instruction 与最终回复；优先使用 FTS5。"""
+        self.initialize()
+        keyword = query.strip()
+        if not keyword:
+            return []
+        scope, scope_params = self._run_scope(workspace)
+        matched_ids: set[str] = set()
+        with self._connect() as connection:
+            # 1. 优先查 FTS5（对任意用户字符做双引号短语转义防语法错误）
+            escaped = '"' + keyword.replace('"', '""') + '"'
+            try:
+                rows = connection.execute(
+                    "SELECT DISTINCT thread_id FROM thread_search_fts WHERE thread_search_fts MATCH ? LIMIT ?",
+                    (escaped, limit * 2),
+                ).fetchall()
+                matched_ids.update(row["thread_id"] for row in rows)
+            except sqlite3.OperationalError:
+                pass
+
+            like_pat = f"%{keyword}%"
+            # 2. 同时匹配自定义标题、索引摘要以及 agent_runs 的 instruction 与 output
+            for sql in (
+                "SELECT thread_id FROM thread_meta WHERE title LIKE ? LIMIT ?",
+                "SELECT thread_id FROM thread_index WHERE (title LIKE ? OR preview LIKE ?) AND has_user_message = 1 LIMIT ?",
+                f"SELECT DISTINCT thread_id FROM agent_runs WHERE {scope} AND (instruction LIKE ? OR output LIKE ?) LIMIT ?",
+            ):
+                if "thread_meta" in sql:
+                    rows = connection.execute(sql, (like_pat, limit * 2)).fetchall()
+                elif "thread_index" in sql:
+                    rows = connection.execute(sql, (like_pat, like_pat, limit * 2)).fetchall()
+                else:
+                    rows = connection.execute(sql, (*scope_params, like_pat, like_pat, limit * 2)).fetchall()
+                matched_ids.update(row["thread_id"] for row in rows)
+
+            if not matched_ids:
+                return []
+
+            # 工作区隔离过滤
+            if workspace is not None:
+                owners = self.thread_workspaces()
+                matched_ids = {tid for tid in matched_ids if owners.get(tid, "") == workspace}
+                if not matched_ids:
+                    return []
+
+            ids_list = list(matched_ids)[:limit * 2]
+            placeholders = ",".join("?" for _ in ids_list)
+            idx_rows = connection.execute(
+                f"SELECT thread_id, title, preview, message_count, updated_at FROM thread_index "
+                f"WHERE thread_id IN ({placeholders})",
+                ids_list,
+            ).fetchall()
+            idx_map = {row["thread_id"]: dict(row) for row in idx_rows}
+            meta_map = self.get_thread_meta(ids_list)
+
+            # 对仅存在 agent_runs 但尚未写入 thread_index 的会话补齐展示字段
+            missing = [tid for tid in ids_list if tid not in idx_map]
+            run_map: dict[str, dict] = {}
+            if missing:
+                mp = ",".join("?" for _ in missing)
+                rrows = connection.execute(
+                    f"SELECT thread_id, task_name, instruction, output, started_at FROM agent_runs "
+                    f"WHERE thread_id IN ({mp}) ORDER BY rowid DESC",
+                    missing,
+                ).fetchall()
+                for rr in rrows:
+                    tid = rr["thread_id"]
+                    if tid not in run_map:
+                        run_map[tid] = {
+                            "title": (rr["task_name"] or rr["instruction"] or "未命名会话")[:60],
+                            "preview": (rr["output"] or rr["instruction"] or "")[:140],
+                            "message_count": 0,
+                            "updated_at": float(rr["started_at"] or 0),
+                        }
+
+        results: list[dict] = []
+        for tid in ids_list:
+            idx = idx_map.get(tid) or run_map.get(tid) or {
+                "title": "未命名会话", "preview": "", "message_count": 0, "updated_at": 0.0,
+            }
+            meta = meta_map.get(tid, {})
+            custom_title = meta.get("title", "")
+            results.append({
+                "thread_id": tid,
+                "title": custom_title or idx["title"] or "未命名会话",
+                "preview": idx["preview"],
+                "message_count": int(idx["message_count"]),
+                "pinned": bool(meta.get("pinned", False)),
+                "updated_at": float(meta.get("updated_at") or idx.get("updated_at") or 0.0),
+            })
+        results.sort(key=lambda item: (not item["pinned"], -item["updated_at"]))
+        return results[:limit]
 
     @staticmethod
     def _run_scope(workspace: str | None) -> tuple[str, tuple]:
@@ -1960,6 +2169,11 @@ class RuntimeStore:
             connection.execute("DELETE FROM dev_tasks WHERE thread_id = ?", (thread_id,))
             connection.execute("DELETE FROM thread_workspaces WHERE thread_id = ?", (thread_id,))
             connection.execute("DELETE FROM thread_index WHERE thread_id = ?", (thread_id,))
+            connection.execute("DELETE FROM thread_meta WHERE thread_id = ?", (thread_id,))
+            try:
+                connection.execute("DELETE FROM thread_search_fts WHERE thread_id = ?", (thread_id,))
+            except sqlite3.OperationalError:
+                pass
             cursor = connection.execute(
                 "DELETE FROM agent_runs WHERE thread_id = ?", (thread_id,)
             )

@@ -298,6 +298,24 @@ class PlanUpdated(BaseEvent):
     skipped_required_steps: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class ModelFallback(BaseEvent):
+    """Phase 9.1：主模型在重试耗尽后降级至备用模型时发出。"""
+
+    type: Literal["model.fallback"] = "model.fallback"
+    from_model: str = ""
+    to_model: str = ""
+    reason: str = ""
+    duration_ms: int | None = None
+
+
+class ExperienceSuggestion(BaseEvent):
+    """Phase 9.3：复杂任务成功后生成的经验草稿建议，须用户确认后才保存。"""
+
+    type: Literal["experience.suggestion"] = "experience.suggestion"
+    thread_id: str = ""
+    suggestion: str = ""
+
+
 class RunError(BaseEvent):
     """任务异常。消费循环抛异常时发（模型调用失败、图崩溃等）。"""
 
@@ -332,6 +350,8 @@ EVENT_CLASSES: dict[str, type[BaseEvent]] = {
     "run.paused": RunPaused,
     "run.error": RunError,
     "plan.updated": PlanUpdated,
+    "model.fallback": ModelFallback,
+    "experience.suggestion": ExperienceSuggestion,
 }
 
 

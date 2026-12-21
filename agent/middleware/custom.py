@@ -688,6 +688,50 @@ class ContextInjectionMiddleware(AgentMiddleware):
                 + "、".join(stale_files[:8])
                 + "。修改或引用前请先重新调用 read_file 获取最新内容。"
             )
+        # Phase 8：本轮图片附件处理。Checkpointer 仅存路径引用；
+        # 支持视觉的模型临时注入 base64 image_url（仅限本次调用），否则提示调用 ocr_document。
+        vision_attachment_blocks: list[dict[str, Any]] = []
+        raw_attachments = list(getattr(ctx, "attachments", None) or [])
+        if raw_attachments:
+            from agent.config import MODEL
+            import base64
+            import mimetypes
+            from agent.tools import files as files_mod
+
+            if MODEL.supports_vision_effective():
+                with workspace_scope(ctx.workspace):
+                    for rel_path in raw_attachments[:4]:
+                        resolved, err = files_mod._resolve_safe(rel_path)
+                        if err or resolved is None or not resolved.is_file():
+                            continue
+                        try:
+                            raw_bytes = resolved.read_bytes()
+                        except OSError:
+                            continue
+                        if len(raw_bytes) > 5 * 1024 * 1024:
+                            continue
+                        mime, _ = mimetypes.guess_type(resolved.name)
+                        if not mime or not mime.startswith("image/"):
+                            mime = "image/png"
+                        b64 = base64.b64encode(raw_bytes).decode("ascii")
+                        vision_attachment_blocks.append({
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{mime};base64,{b64}"},
+                        })
+                if vision_attachment_blocks:
+                    extra += (
+                        "\n\n[本轮图片附件]\n已为支持视觉的模型附带以下图片："
+                        + "、".join(raw_attachments[:4])
+                        + "。"
+                    )
+            else:
+                extra += (
+                    "\n\n[本轮图片附件（当前模型不支持直接看图）]\n"
+                    "用户本轮上传了图片："
+                    + "、".join(raw_attachments[:4])
+                    + "。请先调用 ocr_document 工具识别图片中的文字后再回答，不要臆测图片内容。"
+                )
+
         # 部分兼容模型在工具调用前仍会用英文叙述行动。每次模型调用都把语言规则
         # 放在动态上下文末尾，覆盖长会话里旧消息或工具输出的语言惯性。
         extra += (
@@ -784,6 +828,20 @@ class ContextInjectionMiddleware(AgentMiddleware):
             "unlocked_tools": sorted(ctx.unlocked_tools),
             "cached_tokens": metrics_snap.get("cached_tokens"),
         }
+        if vision_attachment_blocks:
+            # 仅替换发给模型的临时用户消息副本（跳过末尾 context_hint），不修改 state["messages"] 或 Checkpointer。
+            updated_messages = list(sent_messages)
+            for idx in range(len(updated_messages) - 1, -1, -1):
+                msg = updated_messages[idx]
+                if isinstance(msg, HumanMessage) and getattr(msg, "name", None) != "context_hint":
+                    text_content = msg.content if isinstance(msg.content, str) else str(msg.content)
+                    updated_messages[idx] = HumanMessage(
+                        content=[{"type": "text", "text": text_content}, *vision_attachment_blocks],
+                        id=getattr(msg, "id", None),
+                    )
+                    break
+            sent_messages = updated_messages
+
         new_request = request.override(
             system_message=system_message,
             # 首次尝试结束后不再给模型工具，要求它直接汇报。
@@ -967,7 +1025,87 @@ class TimingMiddleware(AgentMiddleware):
 
 
 # ============================================================
-# 5. 中间件清单
+# 5. 模型降级（Phase 9.1：复用 FAST_MODEL_*，仅在重试耗尽后触发）
+# ============================================================
+
+_TRANSIENT_FALLBACK_ERRORS = frozenset({
+    "RateLimitError", "APITimeoutError", "TimeoutError", "ReadTimeout",
+    "APIConnectionError", "InternalServerError", "ServiceUnavailableError",
+    "BadGatewayError", "GatewayTimeoutError",
+})
+
+
+def _is_fallback_eligible_error(exc: Exception) -> bool:
+    """仅对 429/402/5xx/超时/限流等瞬态故障降级；取消信号绝不降级。"""
+    if exc.__class__.__name__ in {"RunCancelledError", "RunPausedError", "KeyboardInterrupt"}:
+        return False
+    if exc.__class__.__name__ in _TRANSIENT_FALLBACK_ERRORS:
+        return True
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int) and (status_code in {402, 429} or status_code >= 500):
+        return True
+    text = str(exc).lower()
+    return any(tok in text for tok in ("429", "402", "rate limit", "too many requests", "timeout", "timed out", "502", "503", "504", "500"))
+
+
+class ModelFallbackMiddleware(AgentMiddleware):
+    """主模型在重试耗尽后仍遇瞬态故障时，自动降级至已配置的 FAST_MODEL_*。"""
+
+    def wrap_model_call(self, request, handler):
+        from ..config import MODEL, FAST_MODEL, build_fast_model, has_fast_model_configured
+
+        try:
+            return handler(request)
+        except Exception as exc:
+            if not has_fast_model_configured() or not _is_fallback_eligible_error(exc):
+                raise
+            ctx = _ctx(request.runtime)
+            cancel_ev = getattr(ctx, "cancel_event", None)
+            pause_ev = getattr(ctx, "pause_requested", None)
+            if (cancel_ev is not None and cancel_ev.is_set()) or (pause_ev is not None and pause_ev.is_set()):
+                raise
+            fallback_model = build_fast_model()
+            from_name = str(MODEL.model or "")
+            to_name = str(FAST_MODEL.model or "")
+            reason = f"{type(exc).__name__}"
+            started = time.perf_counter()
+            ok = False
+            try:
+                result = handler(request.override(model=fallback_model))
+                ok = True
+                return result
+            finally:
+                duration_ms = int((time.perf_counter() - started) * 1000)
+                if callable(ctx.on_call_record):
+                    try:
+                        ctx.on_call_record({
+                            "call_id": f"fallback-{int(time.time() * 1000)}",
+                            "kind": "model",
+                            "name": f"fallback:{to_name}",
+                            "status": "succeeded" if ok else "failed",
+                            "duration_ms": duration_ms,
+                            "error_type": None if ok else reason,
+                        })
+                    except Exception:
+                        logger.exception("记录模型降级调用失败")
+                try:
+                    from langgraph.config import get_stream_writer
+
+                    writer = get_stream_writer()
+                    if callable(writer):
+                        writer({
+                            "type": "model.fallback",
+                            "from_model": from_name,
+                            "to_model": to_name,
+                            "reason": reason,
+                            "duration_ms": duration_ms,
+                        })
+                except Exception:
+                    pass
+
+
+# ============================================================
+# 6. 中间件清单
 # ============================================================
 
 # CUSTOM_MIDDLEWARE：本项目自定义的中间件实例列表。

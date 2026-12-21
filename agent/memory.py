@@ -622,6 +622,41 @@ def relevant_memory_context(store: BaseStore, query: str) -> str:
     return header + "".join(selected) if selected else ""
 
 
+def generate_experience_draft(
+    instruction: str,
+    output: str,
+    *,
+    model=None,
+) -> str | None:
+    """Phase 9.3：用 FAST 模型生成 <=300 字的任务经验草稿（不写入 Store）。"""
+    from agent.config import build_fast_model, has_fast_model_configured
+
+    if model is None and not has_fast_model_configured():
+        return None
+    inst = (instruction or "").strip()[:800]
+    out = (output or "").strip()[:1200]
+    if not inst or not out:
+        return None
+    prompt = (
+        "请基于以下已成功完成的复杂开发任务，提炼一条可复用的经验教训"
+        "（如踩坑点、环境约束或验证方法）。要求：简体中文、不超过 260 字、"
+        "不包含任何密钥/密码/Token、直接输出正文不要标题或前后寒暄。\n\n"
+        f"任务指令：{inst}\n\n最终结论：{out}"
+    )
+    try:
+        llm = model if model is not None else build_fast_model()
+        reply = llm.invoke(prompt)
+        text = str(getattr(reply, "content", "") or "").strip()
+        if not text:
+            return None
+        text = text[:300]
+        if any(pattern.search(text) for pattern in _SENSITIVE_MEMORY_PATTERNS):
+            return None
+        return text
+    except Exception:
+        return None
+
+
 def save_memory_record(
     store: BaseStore,
     *,

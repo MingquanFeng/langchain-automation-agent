@@ -20,8 +20,10 @@
 |---|---|---|
 | GET | `/health` | 服务健康状态与托管 sidecar 就绪校验 |
 | WS | `/ws` | 任务启动、暂停/取消、逐次审批、计划调整/批准/撤销及实时事件 |
-| GET | `/threads`、`/threads/messages` | 会话列表与检查点消息；消息响应包含当前工作区最新持久化计划快照 `plan`（旧会话为 `null`） |
-| DELETE | `/threads` | 删除会话及关联运行记录 |
+| GET | `/threads`、`/threads/search`、`/threads/messages` | 会话列表（含置顶排序与自定义标题）、FTS5 会话搜索与检查点消息；消息响应包含当前工作区最新持久化计划快照 `plan`（旧会话为 `null`） |
+| PATCH | `/threads/{thread_id}` | 更新会话自定义标题（重命名）或置顶状态 |
+| DELETE | `/threads` | 删除会话及关联运行记录（同步清理 `thread_meta` 与 FTS5 搜索索引） |
+| POST | `/workspace/upload` | 导入文件到当前工作区根目录；可选 `subdirectory: ".axu/uploads"` 安全上传图片附件（单张 <=5 MB） |
 | GET | `/runs/active`、`/runs/{run_id}/events` | 活跃/后台托管中的运行查询，以及按 `after_sequence` 增量补发持久化事件 |
 | GET | `/runs`、`/runs/{run_id}/checks`、`/runs/{run_id}/approvals` | 运行历史、开发检查与审批执行记录 |
 | GET | `/runs/{run_id}/calls`、`/runs/{run_id}/trace` | 逐次模型/工具调用；同一运行的汇总、调用与审批 JSON 导出 |

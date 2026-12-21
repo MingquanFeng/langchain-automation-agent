@@ -135,12 +135,12 @@ def test_two_runs_can_share_a_thread():
 
 
 def test_same_owner_second_run_is_rejected():
-    """同一连接已有活跃 run 时要拒绝，而不是静默取消旧的。"""
+    """Phase 9.2：同一连接同一 thread_id 已有活跃 run 时要拒绝（不同会话允许并行）。"""
     async def scenario():
         mgr = RunManager()
-        await _start(mgr, owner="conn-1")
+        await _start(mgr, owner="conn-1", thread_id="t-same")
         try:
-            await _start(mgr, owner="conn-1")
+            await _start(mgr, owner="conn-1", thread_id="t-same")
             raise AssertionError("应该抛 RunBusyError")
         except RunBusyError:
             pass

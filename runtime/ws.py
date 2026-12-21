@@ -20,7 +20,7 @@ from agent.context import AgentContext, PlanState, RepairSession
 from agent.tools.risk import TOOL_RISK_LEVELS
 from agent.workspace import workspace_scope
 
-from .events import BaseEvent, RunError, RunPaused, RunProgress, RunStart, ToolEnd, ToolError, ToolStart
+from .events import BaseEvent, ExperienceSuggestion, RunError, RunPaused, RunProgress, RunStart, ToolEnd, ToolError, ToolStart
 from .report_verification import has_report_verification_request
 from .runs import RunBusyError, RunManager
 from .storage import ThreadWorkspaceConflict
@@ -50,14 +50,18 @@ class StartCommand(WSCommand):
     execution_mode: Literal["standard", "readonly", "strict", "allow_all"] = "standard"
     repair_source_run_id: Annotated[str, StringConstraints(min_length=1, max_length=256)] | None = None
     repair_source_call_id: Annotated[str, StringConstraints(min_length=1, max_length=256)] | None = None
+    regenerate_of: Annotated[str, StringConstraints(min_length=1, max_length=256)] | None = None
+    attachments: list[Annotated[str, StringConstraints(min_length=1, max_length=512)]] | None = None
 
 
 class CancelCommand(WSCommand):
     type: Literal["cancel"]
+    run_id: Annotated[str, StringConstraints(min_length=1, max_length=256)] | None = None
 
 
 class PauseCommand(WSCommand):
     type: Literal["pause"]
+    run_id: Annotated[str, StringConstraints(min_length=1, max_length=256)] | None = None
 
 
 class ResumeCommand(WSCommand):
@@ -219,6 +223,32 @@ async def websocket_events(websocket: WebSocket) -> None:
                     await target_sender(payload)
                 except Exception:
                     logger.debug("事件实时发送跳过（连接可能已断开）：%s", event.run_id)
+            # Phase 9.3：复杂开发任务成功交付后异步生成经验草稿（绝不自动写入长期记忆）。
+            if (
+                event.type == "run.end"
+                and not getattr(event, "delivery_blocked", False)
+                and event.run_id
+                and target_sender is not None
+            ):
+                handle = manager.get(event.run_id)
+                ctx = getattr(handle, "ctx", None) if handle is not None else None
+                if ctx is not None and getattr(ctx, "dev_task_id", ""):
+                    from agent.config import has_fast_model_configured
+
+                    if has_fast_model_configured():
+                        inst = str(getattr(handle, "instruction", "") or "")
+                        out = str(getattr(event, "output", "") or "")
+                        tid = str(getattr(handle, "thread_id", "") or "")
+                        rid = event.run_id
+
+                        async def _emit_experience_draft(r_id=rid, t_id=tid, i_text=inst, o_text=out):
+                            from agent.memory import generate_experience_draft
+
+                            draft = await asyncio.to_thread(generate_experience_draft, i_text, o_text)
+                            if draft:
+                                await queue.put(ExperienceSuggestion(run_id=r_id, thread_id=t_id, suggestion=draft))
+
+                        asyncio.create_task(_emit_experience_draft())
             if (
                 not ws_alive[0]
                 and queue.empty()
@@ -273,9 +303,12 @@ async def _handle_ws_command(
 ) -> None:
     """校验并分发单条 WebSocket 客户端命令。"""
     kind = payload.get("type")
-    if kind in {"run.start", "run.resume"} and manager.active_for(conn_id):
-        await queue.put(RunError(run_id="", message="上一轮还在运行", recoverable=True))
-        return
+    if kind in {"run.start", "run.resume"}:
+        target_tid = payload.get("thread_id")
+        if isinstance(target_tid, str) and target_tid:
+            if any(h.thread_id == target_tid for h in manager.active_for(conn_id)):
+                await queue.put(RunError(run_id="", message="该会话上一轮还在运行", recoverable=True))
+                return
     model = WS_COMMAND_TYPES.get(kind) if isinstance(kind, str) else None
     if model is None:
         await queue.put(RunError(run_id="", message="未知命令", recoverable=True))
@@ -302,9 +335,9 @@ async def _handle_ws_command(
     elif isinstance(command, ResumeCommand):
         await _handle_run_resume(manager=manager, queue=queue, conn_id=conn_id, command=command, managed=managed)
     elif isinstance(command, CancelCommand):
-        await _handle_ws_cancel(manager=manager, queue=queue, conn_id=conn_id)
+        await _handle_ws_cancel(manager=manager, queue=queue, conn_id=conn_id, run_id=command.run_id)
     elif isinstance(command, PauseCommand):
-        await _handle_ws_pause(manager=manager, queue=queue, conn_id=conn_id)
+        await _handle_ws_pause(manager=manager, queue=queue, conn_id=conn_id, run_id=command.run_id)
     elif isinstance(command, ApprovalCommand):
         if not manager.respond_approval(
             command.run_id,
@@ -410,6 +443,7 @@ async def _launch_ws_run(
     reauthorize_plan: bool = False,
     reauthorize_copy_root: str = "",
     reauthorize_source_baseline: dict[str, Any] | None = None,
+    attachments: list[str] | None = None,
 ) -> None:
     """统一组装 WebSocket run 的上下文、审计回调并启动执行。"""
     ctx = AgentContext(
@@ -425,6 +459,7 @@ async def _launch_ws_run(
         runtime_store=store,
         thread_id=thread_id or "",
         dev_task_id=dev_task_id or "",
+        attachments=list(attachments or []),
     )
     if plan_todos:
         ctx.plan_state.restore(
@@ -606,6 +641,53 @@ async def _handle_run_start(
     store = server_mod.app.state.runtime_store
     instruction = command.instruction
     task_name = command.task_name or instruction[:30]
+
+    # Phase 8.1：重新生成仅允许对当前会话最后一轮触发，运行中禁止。
+    if command.regenerate_of:
+        if not command.thread_id:
+            await queue.put(RunError(run_id="", message="重新生成必须指定当前会话 thread_id"))
+            return
+        if store.has_running_run_for_thread(command.thread_id):
+            await queue.put(RunError(run_id="", message="当前会话仍在运行中，无法重新生成"))
+            return
+        if not store.is_latest_thread_run(command.regenerate_of, command.thread_id):
+            await queue.put(RunError(run_id="", message="仅允许对当前会话最后一轮重新生成"))
+            return
+        await queue.put(RunProgress(
+            run_id="",
+            note="正在重新生成最后一轮回复（注意：不会撤销上一轮已发生的副作用）。",
+        ))
+
+    # Phase 8.2：校验图片附件（工作区边界、数量 <=4、单张 <=5 MB、仅限常见图片格式）。
+    validated_attachments: list[str] = []
+    if command.attachments:
+        if len(command.attachments) > 4:
+            await queue.put(RunError(run_id="", message="单轮最多附带 4 张图片"))
+            return
+        from agent.tools import files as files_mod
+        allowed_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+        with workspace_scope(workspace_path):
+            for raw_rel in command.attachments:
+                rel = raw_rel.strip()
+                if not rel or Path(rel).is_absolute():
+                    await queue.put(RunError(run_id="", message=f"附件路径必须为工作区内相对路径：{raw_rel}"))
+                    return
+                target, err = files_mod._resolve_safe(rel)
+                if err or target is None or not target.is_file():
+                    await queue.put(RunError(run_id="", message=f"附件不存在或超出工作区范围：{raw_rel}"))
+                    return
+                if target.suffix.lower() not in allowed_exts:
+                    await queue.put(RunError(run_id="", message=f"仅支持图片附件（png/jpg/jpeg/webp/gif）：{raw_rel}"))
+                    return
+                if target.stat().st_size > 5 * 1024 * 1024:
+                    await queue.put(RunError(run_id="", message=f"单张图片不能超过 5 MB：{raw_rel}"))
+                    return
+                validated_attachments.append(target.relative_to(workspace_path.resolve()).as_posix())
+        # Checkpointer 仅存路径引用，不存 base64。
+        refs = "、".join(validated_attachments)
+        if refs not in instruction:
+            instruction = f"{instruction}\n\n[附带图片：{refs}]"
+
     repair_session = None
     if command.repair_source_run_id or command.repair_source_call_id:
         if not (command.repair_source_run_id and command.repair_source_call_id and command.thread_id):
@@ -686,6 +768,7 @@ async def _handle_run_start(
         delivery_block_reason=dev_task["delivery_block_reason"] if dev_task else "",
         authorized_scope=dev_task["authorized_scope"] if dev_task else None,
         authorized_scope_version=dev_task["authorized_scope_version"] if dev_task else 0,
+        attachments=validated_attachments,
     )
 
 
@@ -1097,17 +1180,19 @@ async def _handle_ws_cancel(
     manager: RunManager,
     queue: asyncio.Queue,
     conn_id: str,
+    run_id: str | None = None,
 ) -> None:
-    """取消当前连接上的活跃 run。"""
+    """取消指定 run_id（或当前连接上最近的活跃 run）。"""
     active = manager.active_for(conn_id)
-    if not active:
-        await queue.put(RunError(run_id="", message="没有正在运行的任务"))
+    target = next((h for h in active if h.run_id == run_id), None) if run_id else (active[-1] if active else None)
+    if target is None:
+        await queue.put(RunError(run_id=run_id or "", message="没有正在运行的任务"))
         return
     await queue.put(RunProgress(
-        run_id=active[0].run_id,
+        run_id=target.run_id,
         note="已请求取消，正在等待当前调用退出；已完成的操作不会回滚。",
     ))
-    manager.cancel(active[0].run_id)
+    manager.cancel(target.run_id)
 
 
 async def _handle_ws_pause(
@@ -1115,14 +1200,16 @@ async def _handle_ws_pause(
     manager: RunManager,
     queue: asyncio.Queue,
     conn_id: str,
+    run_id: str | None = None,
 ) -> None:
-    """请求在安全边界暂停当前连接上的活跃 run。"""
+    """请求在安全边界暂停指定 run_id（或当前连接上最近的活跃 run）。"""
     active = manager.active_for(conn_id)
-    if not active:
-        await queue.put(RunError(run_id="", message="没有正在运行的任务"))
+    target = next((h for h in active if h.run_id == run_id), None) if run_id else (active[-1] if active else None)
+    if target is None:
+        await queue.put(RunError(run_id=run_id or "", message="没有正在运行的任务"))
         return
     await queue.put(RunProgress(
-        run_id=active[0].run_id,
+        run_id=target.run_id,
         note="已请求暂停，正在等待当前调用完成并在安全边界停下。",
     ))
-    manager.pause(active[0].run_id)
+    manager.pause(target.run_id)

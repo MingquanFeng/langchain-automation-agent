@@ -169,13 +169,13 @@ class RunManager:
             消费器是同步的，不能占住事件循环。
         """
         with self._lock:
-            # 单连接单任务：同一 owner 上一次还没跑完就拒绝。
-            if any(h.owner == owner for h in self._runs.values()):
-                raise RunBusyError("上一轮还在运行")
-
             run_id = f"run-{uuid.uuid4().hex[:8]}"
             # 不指定 thread_id 就用一次性的 —— 跟 runner.run_task() 的规则一致。
             resolved_thread_id = thread_id or f"task-{uuid.uuid4().hex[:8]}"
+            # Phase 9.2：owner 互斥收窄为“同 owner 同 thread_id 互斥”，允许同一连接跨会话并行；
+            # 全局并发上限仍由 MAX_CONCURRENT_RUNS 控制。
+            if any(h.owner == owner and h.thread_id == resolved_thread_id for h in self._runs.values()):
+                raise RunBusyError("该会话上一轮还在运行")
             lease = THREAD_RUNS.claim(resolved_thread_id)
 
             handle = RunHandle(
@@ -352,7 +352,7 @@ class RunManager:
                 return None
             if not handle.detached and handle.owner != owner:
                 return None
-            if any(h.owner == owner and h.run_id != run_id for h in self._runs.values()):
+            if any(h.owner == owner and h.thread_id == handle.thread_id and h.run_id != run_id for h in self._runs.values()):
                 return None
             handle.owner = owner
             handle.detached = False

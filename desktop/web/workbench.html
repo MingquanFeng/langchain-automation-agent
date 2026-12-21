@@ -123,6 +123,7 @@
           </div>
         </section>
         <div class="composer-wrap">
+          <div class="composer-attachments" id="composerAttachments" hidden aria-label="待发送图片附件"></div>
           <form class="composer" id="chatForm">
             <input id="workspaceUploadInput" type="file" multiple hidden>
             <button class="composer-icon-btn" id="workspaceUploadButton" type="button" aria-label="导入文件到当前工作区" title="导入文件到当前工作区（支持拖拽）">
@@ -174,6 +175,22 @@
         </div>
         <p class="engineering-empty" id="engineeringEmpty">本轮尚未修改文件或运行开发检查。</p>
         <ul class="engineering-file-list" id="engineeringFileList" aria-live="polite"></ul>
+      </section>
+
+      <section class="rail-card usage-card" id="usageCard" aria-labelledby="usageHeading">
+        <div class="rail-card-head">
+          <h2 id="usageHeading">用量统计</h2>
+          <span class="usage-cost-badge" id="usageCostBadge">—</span>
+        </div>
+        <div class="usage-grid" id="usageGrid">
+          <div class="usage-row"><span>本轮 Token</span><strong id="usageRunTokens">—</strong></div>
+          <div class="usage-row"><span>缓存命中</span><strong id="usageRunCached">—</strong></div>
+          <div class="usage-row"><span>本轮耗时</span><strong id="usageRunDuration">—</strong></div>
+          <div class="usage-row"><span>本轮费用</span><strong id="usageRunCost">—</strong></div>
+          <div class="usage-row usage-divider"><span>会话累计</span><strong id="usageThreadTokens">—</strong></div>
+          <div class="usage-row"><span>会话耗时</span><strong id="usageThreadDuration">—</strong></div>
+          <div class="usage-row"><span>会话费用</span><strong id="usageThreadCost">—</strong></div>
+        </div>
       </section>
 
       <section class="rail-card artifact-card" aria-labelledby="artifactHeading">
@@ -597,6 +614,10 @@
           <div class="history-section-head">
             <h3 id="sessionHistoryTitle">历史会话</h3>
             <div class="history-status" id="sessionHistoryStatus" role="status" aria-live="polite">正在加载会话…</div>
+          </div>
+          <div class="history-date-filters" aria-label="历史会话搜索">
+            <input id="sessionSearchInput" type="search" placeholder="搜索会话标题、提问或回复…" aria-label="搜索历史会话" style="flex:1;min-width:160px;">
+            <button class="history-refresh" id="sessionSearchClear" type="button">清除</button>
           </div>
           <div class="history-session-list" id="sessionHistoryList"></div>
           <button class="history-load-more" id="sessionHistoryLoadMoreButton" type="button" hidden>加载更早会话</button>

@@ -1325,6 +1325,8 @@ class AgentContext:
     unlocked_tools: set[str] = field(default_factory=set, repr=False, compare=False)
     # Phase 4：独立只读审查子 Agent 最近一次审查摘要（仅作提示，不替代运行时闸门）。
     last_code_review: str = field(default="", repr=False, compare=False)
+    # Phase 8：本轮图片附件相对路径列表（仅存工作区路径引用，不存 base64、不写入长期记忆）。
+    attachments: list[str] = field(default_factory=list, repr=False, compare=False)
     # 长上下文工作记忆：按工作区隔离的文件摘要、关键约束，文件变更时自动标脏要求重读。
     observed_workspace: str = field(default="", repr=False, compare=False)
     file_digests: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False, compare=False)

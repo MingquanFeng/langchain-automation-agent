@@ -232,6 +232,7 @@ def list_artifacts() -> list[dict]:
 
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_IMAGE_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_PREVIEW_CHARS = 65_536
 MAX_MEDIA_PREVIEW_BYTES = 8 * 1024 * 1024
 
@@ -258,6 +259,14 @@ class WorkspaceUploadRequest(BaseModel):
     filename: str = Field(min_length=1, max_length=255)
     content_base64: str = Field(min_length=1)
     overwrite: bool = False
+    subdirectory: Literal["", ".axu/uploads"] = ""
+
+
+class ThreadMetaPatchRequest(BaseModel):
+    """重命名或置顶会话的请求体。"""
+
+    title: str | None = Field(default=None, max_length=120)
+    pinned: bool | None = None
 
 
 @router.get("/artifacts/preview")
@@ -343,10 +352,15 @@ def upload_workspace_file(payload: WorkspaceUploadRequest) -> dict:
         raise HTTPException(status_code=400, detail="文件内容 Base64 编码无效") from exc
     if len(raw_bytes) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail=f"单次导入文件不能超过 {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
+    suffix = Path(name).suffix.lower()
+    is_image = suffix in {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+    if payload.subdirectory == ".axu/uploads" and is_image and len(raw_bytes) > MAX_IMAGE_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="单张图片附件不能超过 5 MB")
 
     root = current_workspace(server_mod.DATA_DIR).resolve()
+    rel_target = f"{payload.subdirectory}/{name}" if payload.subdirectory else name
     with workspace_scope(root):
-        target, error = files_mod._resolve_safe(name)
+        target, error = files_mod._resolve_safe(rel_target)
         if error or target is None:
             raise HTTPException(status_code=400, detail=error or "目标路径无效")
         if files_mod._is_sensitive_path(name, target):
@@ -354,8 +368,9 @@ def upload_workspace_file(payload: WorkspaceUploadRequest) -> dict:
         if match_workspace_rule(target, root) in {"blocked", "read_only"}:
             raise HTTPException(status_code=403, detail="该路径命中工作区只读或禁止访问规则")
         if target.exists() and not payload.overwrite:
-            raise HTTPException(status_code=409, detail=f"工作区已存在同名文件：{name}")
+            raise HTTPException(status_code=409, detail=f"工作区已存在同名文件：{rel_target}")
 
+        target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(f".upload-{target.name}.tmp")
         try:
             tmp.write_bytes(raw_bytes)
@@ -896,6 +911,13 @@ def list_checkpoint_threads(
                 limit=limit,
                 offset=offset,
             )
+            meta_map = runtime_store.get_thread_meta([t["thread_id"] for t in threads])
+            for t in threads:
+                meta = meta_map.get(t["thread_id"])
+                t["pinned"] = bool(meta["pinned"]) if meta else False
+                if meta and meta.get("title"):
+                    t["title"] = meta["title"]
+            threads.sort(key=lambda item: not item.get("pinned", False))
             return {
                 "threads": threads,
                 "limit": limit,
@@ -941,6 +963,40 @@ def list_checkpoint_threads(
     except Exception as exc:
         logger.exception("列出会话检查点失败")
         raise HTTPException(status_code=503, detail="暂时无法读取会话列表") from exc
+
+
+@router.get("/threads/search")
+def search_threads_route(
+    q: str = Query(..., min_length=1, max_length=200),
+    limit: int = Query(50, ge=1, le=100),
+    scope: HistoryScope = "current",
+) -> dict:
+    """复用 FTS5 搜索会话标题、instruction 与最终回复。"""
+    from runtime import server as server_mod
+
+    workspace = _history_workspace(scope)
+    threads = server_mod.app.state.runtime_store.search_threads(
+        q, workspace=workspace, limit=limit,
+    )
+    return {"threads": threads, "query": q.strip()}
+
+
+@router.patch("/threads/{thread_id}")
+def update_thread_meta_route(
+    thread_id: str,
+    payload: ThreadMetaPatchRequest,
+    scope: HistoryScope = "current",
+) -> dict:
+    """重命名或置顶指定会话。"""
+    from runtime import server as server_mod
+
+    _check_thread_scope(thread_id, scope)
+    updated = server_mod.app.state.runtime_store.update_thread_meta(
+        thread_id,
+        title=payload.title,
+        pinned=payload.pinned,
+    )
+    return updated
 
 
 @router.get("/threads/messages")

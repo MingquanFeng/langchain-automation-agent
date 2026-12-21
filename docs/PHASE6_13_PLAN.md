@@ -106,7 +106,7 @@ flowchart LR
 
 ---
 
-### Phase 8：对话体验补齐（P0，覆盖 G1、G2、G3）
+### Phase 8：对话体验补齐（P0，覆盖 G1、G2、G3，**状态：已完成**）
 
 **8.1 重新生成**
 - `desktop/web/workbench.js`：最后一条 AI 回复增加“重新生成”按钮，复用编辑重发链路并携带 `regenerate_of` 标记。
@@ -127,7 +127,7 @@ flowchart LR
 
 ---
 
-### Phase 9：运行可靠性（P0，覆盖 G4、G5、G6）
+### Phase 9：运行可靠性（P0，覆盖 G4、G5、G6，**状态：已完成**）
 
 **9.1 模型降级**
 - `agent/graph.py`：在 `RETRY` 后装配 `ModelFallbackMiddleware`（仅配置了降级目标时启用，未配置零影响）。
