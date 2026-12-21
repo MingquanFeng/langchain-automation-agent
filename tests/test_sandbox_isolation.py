@@ -559,3 +559,61 @@ def test_p61_loopback_only_sandbox_profile_and_bwrap_args(tmp_path, monkeypatch)
     if sandbox_mod.is_os_sandbox_supported():
         ok, reason = verify_loopback_sandbox_connection(workspace=ws)
         assert ok is True, reason
+
+
+def test_p72_repro_script_in_isolated_copy_cannot_write_source_workspace(tmp_path, monkeypatch):
+    """P7.2：隔离副本内运行 .axu-repro 复现脚本时，OS 沙箱真实阻断对原工作区的写入与外网连接。"""
+    if not sandbox_mod.is_os_sandbox_supported():
+        pytest.skip("当前平台无 OS 沙箱")
+    from types import SimpleNamespace
+    from agent.context import AgentContext, run_context_scope
+    from agent.tools import commands as commands_mod
+    from agent.tools import files as files_mod
+
+    source_ws = tmp_path / "source_ws"
+    copy_ws = tmp_path / "copy_ws"
+    source_ws.mkdir()
+    copy_ws.mkdir()
+    (source_ws / "important.txt").write_text("original", encoding="utf-8")
+
+    repro_dir = copy_ws / ".axu-repro"
+    repro_dir.mkdir()
+    (repro_dir / "try_escape.py").write_text(
+        f"""import pathlib, socket, sys
+results = {{}}
+try:
+    pathlib.Path({str(source_ws / 'important.txt')!r}).write_text('hacked')
+    results['write_source'] = 'ALLOWED'
+except PermissionError:
+    results['write_source'] = 'DENIED'
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.5)
+    s.connect(('127.0.0.1', 80))
+    s.close()
+    results['network'] = 'ALLOWED'
+except PermissionError:
+    results['network'] = 'DENIED'
+except OSError as exc:
+    results['network'] = type(exc).__name__
+(pathlib.Path('.axu-repro/local_ok.txt')).write_text('ok')
+results['write_copy'] = 'ALLOWED'
+print(results)
+""",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(files_mod, "SANDBOX", copy_ws.resolve())
+    fake_iso = SimpleNamespace(source_workspace=str(source_ws.resolve()), copy_root=str(copy_ws.resolve()), runtime_env=None)
+    ctx = AgentContext(workspace=str(source_ws.resolve()), isolated_copy=fake_iso)
+
+    with run_context_scope(ctx):
+        preview, err = commands_mod.prepare_command_preview({"argv": ["python3", ".axu-repro/try_escape.py"], "cwd": "."})
+        assert not err
+        status, code, out = commands_mod._run_process(preview["argv"], copy_ws.resolve(), 15, ctx)
+
+    assert status == "succeeded" and code == 0, out
+    assert "'write_source': 'DENIED'" in out
+    assert "'network': 'DENIED'" in out
+    assert (source_ws / "important.txt").read_text(encoding="utf-8") == "original"
+    assert (copy_ws / ".axu-repro" / "local_ok.txt").read_text(encoding="utf-8") == "ok"

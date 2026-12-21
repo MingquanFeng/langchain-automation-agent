@@ -586,6 +586,9 @@ class EventBridgeMiddleware(AgentMiddleware):
                 if all_changed:
                     self._invalidate_acceptance_after_change(ctx, [str(p) for p in all_changed if p])
             elif name == "run_command" and command_result is not None:
+                from ..tools.commands import _NON_VERIFICATION_COMMAND_CATEGORIES
+
+                cmd_category = str(command_result.get("category") or "")
                 self._record_command_acceptance_outcome(
                     ctx, call_id=call_id, args=args, command_result=command_result,
                 )
@@ -593,12 +596,13 @@ class EventBridgeMiddleware(AgentMiddleware):
                 after_d = command_result.get("after_digest") or ""
                 if before_d and after_d and before_d != after_d:
                     self._invalidate_acceptance_after_change(ctx, [])
-                if cmd_status in {"succeeded", "passed"}:
-                    if not (hasattr(ctx, "plan_state") and ctx.plan_state.blocking_acceptance_reasons(after_d)):
-                        ctx.pending_verify_after_edit = False
-                        ctx.verify_gate_reminded = False
-                else:
-                    ctx.pending_verify_after_edit = True
+                if cmd_category not in _NON_VERIFICATION_COMMAND_CATEGORIES:
+                    if cmd_status in {"succeeded", "passed"}:
+                        if not (hasattr(ctx, "plan_state") and ctx.plan_state.blocking_acceptance_reasons(after_d)):
+                            ctx.pending_verify_after_edit = False
+                            ctx.verify_gate_reminded = False
+                    else:
+                        ctx.pending_verify_after_edit = True
         self._record_plan_receipt(ctx, name, ok=cmd_ok, args=args)
         self._emit({
             "type": "tool.end",
@@ -930,7 +934,9 @@ class EventBridgeMiddleware(AgentMiddleware):
         """P5.1/P5.2/P5.3：单独记录每项验收检查证据，并同步问题发现与修复轮次。"""
         if ctx is None or not hasattr(ctx, "plan_state"):
             return
-        if str(command_result.get("category") or "") in {"python_env_local", "python_env_setup", "python_dependency"}:
+        from ..tools.commands import _NON_VERIFICATION_COMMAND_CATEGORIES
+
+        if str(command_result.get("category") or "") in _NON_VERIFICATION_COMMAND_CATEGORIES:
             return
         argv = command_result.get("argv") or args.get("argv") or []
         if not isinstance(argv, list) or not argv:

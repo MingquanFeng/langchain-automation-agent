@@ -118,6 +118,8 @@ EXCLUDED_CACHE_SUFFIXES: frozenset[str] = frozenset({
 
 # P3.3 隔离副本内准备独立运行环境的固定目录名（便于后续差异核对与清理跳过）
 ISOLATED_ENV_DIRNAME = ".axu-env"
+# P7.2 沙箱内受控临时复现脚本目录（仅用于调试复现，不计入源码变更且不同步回原工作区）
+REPRO_DIRNAME = ".axu-repro"
 
 # 常见锁定依赖清单文件名，用于在副本中盘点可复用的锁定依赖
 LOCKFILE_NAMES: frozenset[str] = frozenset({

@@ -243,7 +243,17 @@ class TaskPlanAuthorization:
         return {
             "write_paths": list(self.write_paths),
             "required_commands": [
-                {"argv": list(cmd.get("argv") or ()), "cwd": str(cmd.get("cwd") or ".")}
+                {
+                    "argv": list(cmd.get("argv") or ()),
+                    "cwd": str(cmd.get("cwd") or "."),
+                    **(
+                        {"timeout_seconds": int(cmd["timeout_seconds"])}
+                        if isinstance(cmd.get("timeout_seconds"), int)
+                        and not isinstance(cmd.get("timeout_seconds"), bool)
+                        and int(cmd["timeout_seconds"]) > 300
+                        else {}
+                    ),
+                }
                 for cmd in self.allowed_commands
                 if isinstance(cmd, dict) and isinstance(cmd.get("argv"), list)
             ],
@@ -276,11 +286,14 @@ class TaskPlanAuthorization:
             cwd = str(cmd["cwd"])
             norm_cwd = _normalize_rel_path(ws_path, cwd) if ws_path is not None else cwd
             digests = compute_command_script_digests(ws, argv, cwd)
-            bound_commands.append({
+            entry: dict[str, Any] = {
                 "argv": argv,
                 "cwd": norm_cwd if norm_cwd is not None else cwd,
                 "script_digests": digests,
-            })
+            }
+            if isinstance(cmd.get("timeout_seconds"), int) and not isinstance(cmd.get("timeout_seconds"), bool):
+                entry["timeout_seconds"] = int(cmd["timeout_seconds"])
+            bound_commands.append(entry)
         return cls(
             authorization_id=f"auth-{uuid.uuid4().hex[:8]}",
             task_id=task_id,
@@ -359,10 +372,17 @@ class TaskPlanAuthorization:
             cwd = args.get("cwd", ".")
             if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv) or not isinstance(cwd, str):
                 return False, "命令参数格式无效，无法匹配计划授权。"
-            from .tools.commands import _ENV_SETUP_CATEGORIES, prepare_command_preview
-            cmd_preview, cmd_err = prepare_command_preview(args)
-            if not cmd_err and cmd_preview.get("category") in _ENV_SETUP_CATEGORIES:
-                return False, "Python 虚拟环境创建与依赖安装命令须单独逐次审批，不得被开发计划授权自动放行。"
+            from .tools.commands import (
+                DEFAULT_TIMEOUT_SECONDS,
+                MAX_TIMEOUT_SECONDS,
+                _NON_VERIFICATION_COMMAND_CATEGORIES,
+                prepare_command_preview,
+            )
+            # 先按常规超时上限探测类别（虚拟环境、依赖安装与复现脚本无论超时多少都必须逐次审批）
+            probe_args = {**args, "timeout_seconds": min(args.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS), MAX_TIMEOUT_SECONDS)} if isinstance(args.get("timeout_seconds"), int) else dict(args)
+            cmd_preview, cmd_err = prepare_command_preview(probe_args)
+            if not cmd_err and cmd_preview.get("category") in _NON_VERIFICATION_COMMAND_CATEGORIES:
+                return False, "虚拟环境创建、依赖安装与沙箱复现脚本命令须单独逐次审批，不得被开发计划授权自动放行。"
             norm_cwd = _normalize_rel_path(ws_path, cwd)
             if norm_cwd is None:
                 return False, f"命令执行目录 {cwd} 越出工作区，不能使用计划授权。"
@@ -375,6 +395,15 @@ class TaskPlanAuthorization:
             )
             if matched is None:
                 return False, f"命令 {argv}（cwd={cwd}）未在已批准的开发计划中，须重新审批。"
+            req_timeout = args.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
+            declared_max = matched.get("timeout_seconds")
+            allowed_timeout = (
+                int(declared_max)
+                if isinstance(declared_max, int) and not isinstance(declared_max, bool) and declared_max > MAX_TIMEOUT_SECONDS
+                else MAX_TIMEOUT_SECONDS
+            )
+            if not isinstance(req_timeout, int) or isinstance(req_timeout, bool) or req_timeout > allowed_timeout:
+                return False, f"命令超时 {req_timeout}s 超出已批准上限 {allowed_timeout}s，须重新审批。"
             expected_digests = matched.get("script_digests") or {}
             digest_ws = script_workspace or self.workspace
             actual_digests = compute_command_script_digests(digest_ws, argv, cwd)
@@ -432,12 +461,14 @@ class PlanState:
             for path in item.get("candidate_files", [])
             if isinstance(path, str) and path.strip()
         })
-        commands = sorted({
-            (tuple(cmd["argv"]), cmd["cwd"])
-            for item in todos
-            for cmd in item.get("required_commands", [])
-            if isinstance(cmd, dict) and isinstance(cmd.get("argv"), list) and isinstance(cmd.get("cwd"), str)
-        })
+        cmd_timeouts: dict[tuple[tuple[str, ...], str], int] = {}
+        for item in todos:
+            for cmd in item.get("required_commands", []):
+                if isinstance(cmd, dict) and isinstance(cmd.get("argv"), list) and isinstance(cmd.get("cwd"), str):
+                    key = (tuple(cmd["argv"]), cmd["cwd"])
+                    ts = cmd.get("timeout_seconds")
+                    ts_val = int(ts) if isinstance(ts, int) and not isinstance(ts, bool) and ts > 300 else 0
+                    cmd_timeouts[key] = max(cmd_timeouts.get(key, 0), ts_val)
         targets = sorted({
             item["launch_target"]
             for item in todos
@@ -445,7 +476,10 @@ class PlanState:
         })
         return {
             "write_paths": paths,
-            "required_commands": [{"argv": list(argv), "cwd": cwd} for argv, cwd in commands],
+            "required_commands": [
+                {"argv": list(argv), "cwd": cwd, **({"timeout_seconds": ts} if ts > 300 else {})}
+                for (argv, cwd), ts in sorted(cmd_timeouts.items())
+            ],
             "acceptance_targets": targets,
         }
 
@@ -461,15 +495,23 @@ class PlanState:
         current = cls.scope_summary(todos)
         allowed_paths = set(authorized_scope.get("write_paths") or [])
         added_paths = sorted(set(current["write_paths"]) - allowed_paths)
-        allowed_cmds = {
-            (tuple(cmd.get("argv") or ()), str(cmd.get("cwd") or ""))
-            for cmd in (authorized_scope.get("required_commands") or [])
-            if isinstance(cmd, dict)
-        }
+        allowed_cmd_timeouts: dict[tuple[tuple[str, ...], str], int] = {}
+        for cmd in (authorized_scope.get("required_commands") or []):
+            if isinstance(cmd, dict):
+                key = (tuple(cmd.get("argv") or ()), str(cmd.get("cwd") or ""))
+                ts = cmd.get("timeout_seconds")
+                allowed_cmd_timeouts[key] = int(ts) if isinstance(ts, int) and not isinstance(ts, bool) else 300
         added_cmds = sorted({
             (tuple(cmd["argv"]), cmd["cwd"])
             for cmd in current["required_commands"]
-        } - allowed_cmds)
+        } - set(allowed_cmd_timeouts.keys()))
+        escalated_timeouts: list[str] = []
+        for cmd in current["required_commands"]:
+            key = (tuple(cmd["argv"]), cmd["cwd"])
+            if key in allowed_cmd_timeouts:
+                cur_ts = int(cmd.get("timeout_seconds") or 300)
+                if cur_ts > allowed_cmd_timeouts[key]:
+                    escalated_timeouts.append(f"{' '.join(key[0])} ({cur_ts}s > {allowed_cmd_timeouts[key]}s)")
         allowed_targets = set(authorized_scope.get("acceptance_targets") or [])
         added_targets = sorted(set(current["acceptance_targets"]) - allowed_targets)
 
@@ -479,6 +521,8 @@ class PlanState:
         if added_cmds:
             formatted = "；".join(f"{' '.join(argv)} ({cwd})" for argv, cwd in added_cmds)
             details.append(f"新增命令：{formatted}")
+        if escalated_timeouts:
+            details.append(f"上调命令超时上限：{'；'.join(escalated_timeouts)}")
         if added_targets:
             details.append(f"新增验收目标：{', '.join(added_targets)}")
         if not details:
@@ -615,16 +659,18 @@ class PlanState:
         )
         summary = budget_summary or compute_budget_summary(limits)
         with self._lock:
-            paths = sorted({path for item in self.todos for path in item.get("candidate_files", [])})
-            commands = list({(tuple(cmd["argv"]), cmd["cwd"])
-                             for item in self.todos for cmd in item.get("required_commands", [])})
-            scripts = [{"argv": list(argv), "cwd": cwd} for argv, cwd in sorted(commands)]
+            scope = self.scope_summary(self.todos)
+            paths = scope["write_paths"]
+            scripts = scope["required_commands"]
+            max_cmd_timeout = max([300, *(int(c["timeout_seconds"]) for c in scripts if isinstance(c.get("timeout_seconds"), int))], default=300)
             targets = sorted({item["launch_target"] for item in self.todos if item.get("launch_target")})
             criteria = sorted({criterion["id"] for item in self.todos
                                for criterion in item.get("acceptance_items", [])})
             extra = []
             if paths or scripts:
                 extra.append("批准本范围前仍须逐次审批；批准后，隔离副本内候选非关键文件写入与已锁定命令将自动放行并记录批准依据")
+            if max_cmd_timeout > 300:
+                extra.append(f"已声明大型套件超时放宽：最高单命令超时上限 {max_cmd_timeout} 秒（常规 300 秒）")
             if targets:
                 extra.append("启动验收实例前须核对目标与启动方式")
             if self.delivery_blocked:

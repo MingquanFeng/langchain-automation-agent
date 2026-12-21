@@ -107,13 +107,16 @@ class AcceptanceInstanceSpec:
     """受控验收实例的资源边界与超时约束。"""
 
     project_root: Path
-    mode: Literal["auto", "python_api", "web_e2e"] = "auto"
+    mode: Literal["auto", "python_api", "web_e2e", "script"] = "auto"
     host: str = "127.0.0.1"
     port: int = 0
     startup_timeout_seconds: float = 12.0
     request_timeout_seconds: float = 5.0
     total_timeout_seconds: float = 45.0
     build_command: list[str] | None = None
+    start_command: list[str] | None = None
+    readiness_path: str = ""
+    script_steps: list[dict[str, Any]] | None = None
     screenshot_dir: Path | None = None
     phase: Literal["preflight", "verify", "reverify"] = "verify"
 
@@ -288,11 +291,170 @@ def _has_frontend_entry(project_root: Path, main_text: str) -> bool:
     return any(tok in main_text for tok in ("HTMLResponse", "FileResponse", "StaticFiles", "Jinja2Templates"))
 
 
+def _validate_readiness_path(raw: str) -> str:
+    """校验就绪探测路径必须是单机相对路径，禁止协议/主机跳转或目录穿越。"""
+    path = (raw or "/").strip()
+    if not path.startswith("/") or path.startswith("//") or "://" in path or ".." in path or "\\" in path:
+        raise ValueError(f"就绪探测路径无效：{raw!r}（须为以 / 开头的相对路径）。")
+    return path
+
+
+def _validate_start_command(
+    argv: list[str],
+    project_root: Path,
+    context: AgentContext | None = None,
+) -> tuple[list[str], str]:
+    """校验声明式启动命令的白名单、路径边界与回环限制，返回 (可执行 argv, 错误说明)。"""
+    if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x.strip() for x in argv):
+        return [], "start_command 必须是非空的字符串数组。"
+    if any(tok in {";", "&&", "||", "|", ">", "<", "`"} for tok in argv):
+        return [], "start_command 禁止包含 Shell 控制符。"
+
+    head = argv[0].strip()
+    head_name = Path(head).name
+    if head_name in {"sh", "bash", "zsh", "fish", "cmd", "powershell", "pwsh"}:
+        return [], "start_command 禁止直接调用通用 Shell。"
+    if any(flag in argv[1:] for flag in ("-c", "-e", "--eval")):
+        return [], "start_command 禁止使用 -c/-e/--eval 执行内联代码。"
+
+    # 禁止绑定非回环地址
+    for idx, tok in enumerate(argv):
+        if tok in {"--host", "-H", "-b", "--bind"} and idx + 1 < len(argv):
+            val = argv[idx + 1].split(":", 1)[0].strip()
+            if val not in {"127.0.0.1", "localhost", "{host}"}:
+                return [], f"start_command 仅允许绑定回环地址 127.0.0.1，禁止绑定 {val}。"
+        elif tok.startswith("--host="):
+            val = tok.split("=", 1)[1].strip()
+            if val not in {"127.0.0.1", "localhost", "{host}"}:
+                return [], f"start_command 仅允许绑定回环地址 127.0.0.1，禁止绑定 {val}。"
+
+    resolved_argv = list(argv)
+    py_names = {"python", "python3"}
+    if head_name in py_names:
+        py_exe = _resolve_python_executable(project_root, context)
+        if py_exe is None:
+            return [], "未找到可用的 Python 解释器（请先配置项目 .venv）。"
+        resolved_argv[0] = py_exe
+        if len(argv) >= 3 and argv[1] == "-m":
+            mod = argv[2]
+            if mod not in {"uvicorn", "flask", "http.server", "gunicorn"}:
+                return [], f"Python 模块启动仅支持 uvicorn/flask/http.server/gunicorn，不支持 {mod}。"
+        elif len(argv) >= 2:
+            script_path = (project_root / argv[1]).resolve()
+            if not script_path.is_relative_to(project_root.resolve()) or not script_path.is_file() or script_path.suffix != ".py":
+                return [], "Python 启动脚本必须是当前工作目录内已存在的 .py 文件。"
+            resolved_argv[1] = str(script_path)
+        return resolved_argv, ""
+
+    if head_name in {"uvicorn", "flask"}:
+        py_exe = _resolve_python_executable(project_root, context)
+        if py_exe is not None:
+            resolved_argv = [py_exe, "-m", head_name, *argv[1:]]
+            return resolved_argv, ""
+        found = shutil.which(head_name, path=_safe_environment()["PATH"])
+        if not found:
+            return [], f"当前环境未找到 {head_name}。"
+        resolved_argv[0] = found
+        return resolved_argv, ""
+
+    if head_name == "node":
+        node_bin = shutil.which("node", path=_safe_environment()["PATH"])
+        if not node_bin:
+            return [], "当前环境未找到 node。"
+        if len(argv) < 2:
+            return [], "node 启动命令必须指定工作区内的脚本文件。"
+        script_path = (project_root / argv[1]).resolve()
+        if not script_path.is_relative_to(project_root.resolve()) or not script_path.is_file() or script_path.suffix not in {".js", ".mjs", ".cjs"}:
+            return [], "node 启动脚本必须是当前工作目录内已存在的 .js/.mjs/.cjs 文件。"
+        resolved_argv[0] = node_bin
+        resolved_argv[1] = str(script_path)
+        return resolved_argv, ""
+
+    if head_name == "npm" and len(argv) >= 3 and argv[1] == "run":
+        import json as _json
+
+        pkg = project_root / "package.json"
+        if not pkg.is_file():
+            return [], "使用 npm run 启动但项目缺少 package.json。"
+        try:
+            scripts = (_json.loads(pkg.read_text(encoding="utf-8")).get("scripts") or {})
+        except Exception:
+            return [], "无法解析项目 package.json。"
+        script_name = argv[2]
+        if script_name not in scripts:
+            return [], f"package.json scripts 中未定义 {script_name}。"
+        npm_bin = shutil.which("npm", path=_safe_environment()["PATH"])
+        if not npm_bin:
+            return [], "当前环境未找到 npm。"
+        resolved_argv[0] = npm_bin
+        return resolved_argv, ""
+
+    return [], f"start_command 不在受控白名单中：{head_name}（支持 python/uvicorn/flask/node/npm run）。"
+
+
+def _validate_script_steps(steps: Any) -> tuple[list[dict[str, Any]], str]:
+    """校验结构化验收步骤，拒绝非法协议、越界地址与超量步骤。"""
+    if not isinstance(steps, list) or not steps:
+        return [], "script_steps 必须是非空数组。"
+    if len(steps) > 40:
+        return [], "script_steps 单次最多允许 40 个步骤。"
+    allowed_methods = {"GET", "POST", "PUT", "PATCH", "DELETE"}
+    allowed_actions = {"goto", "click", "fill", "select", "expect_text", "expect_visible", "expect_hidden", "wait_ms", "screenshot"}
+    normalized: list[dict[str, Any]] = []
+    for idx, raw in enumerate(steps):
+        if not isinstance(raw, dict):
+            return [], f"script_steps[{idx}] 必须是对象。"
+        kind = str(raw.get("kind") or "http").strip().lower()
+        step_id = str(raw.get("id") or f"step-{idx + 1}").strip()
+        if kind == "http":
+            method = str(raw.get("method") or "GET").strip().upper()
+            if method not in allowed_methods:
+                return [], f"步骤 {step_id} 的 HTTP 方法不支持：{method}。"
+            try:
+                path = _validate_readiness_path(str(raw.get("path") or "/"))
+            except ValueError as exc:
+                return [], f"步骤 {step_id} 路径无效：{exc}"
+            item = dict(raw)
+            item.update({"id": step_id, "kind": "http", "method": method, "path": path})
+            normalized.append(item)
+        elif kind == "browser":
+            action = str(raw.get("action") or "").strip().lower()
+            if action not in allowed_actions:
+                return [], f"步骤 {step_id} 的浏览器动作不支持：{action}。"
+            item = dict(raw)
+            item.update({"id": step_id, "kind": "browser", "action": action})
+            if action == "goto":
+                try:
+                    item["path"] = _validate_readiness_path(str(raw.get("path") or "/"))
+                except ValueError as exc:
+                    return [], f"步骤 {step_id} 跳转路径无效：{exc}"
+            normalized.append(item)
+        else:
+            return [], f"步骤 {step_id} 的 kind 不支持：{kind}（仅支持 http 或 browser）。"
+    return normalized, ""
+
+
+def load_declarative_acceptance_config(project_root: Path) -> dict[str, Any]:
+    """只读加载工作区 `.axu/acceptance.json`（若存在），异常时忽略并交由调用方处理。"""
+    import json as _json
+
+    cfg_path = (project_root / ".axu" / "acceptance.json").resolve()
+    if not cfg_path.is_relative_to(project_root.resolve()) or not cfg_path.is_file():
+        return {}
+    try:
+        raw = _json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
 def _detect_project_case(project_root: Path, requested_mode: str) -> tuple[str, str]:
     """识别受测项目支持的启动方式、就绪接口与样本类型。"""
+    if requested_mode == "script":
+        return "script", ""
     main_py = project_root / "main.py"
     if not main_py.is_file():
-        return "", "未找到可启动的服务入口 `main.py`。"
+        return "", "未找到可启动的服务入口 `main.py`（非 FastAPI 项目请提供 `start_command` 与 `case=\"script\"` 或 `.axu/acceptance.json`）。"
     main_text = main_py.read_text(encoding="utf-8", errors="replace")
     has_index = (project_root / "index.html").is_file()
     has_frontend = _has_frontend_entry(project_root, main_text)
@@ -376,27 +538,72 @@ def preflight_acceptance_conditions(
         return result
     result["detected_case"] = detected_case
 
+    # 声明式启动与脚本步骤预检
+    use_declarative = bool(spec.start_command)
+    if use_declarative:
+        _, start_err = _validate_start_command(spec.start_command or [], spec.project_root, context)
+        if start_err:
+            result["blocked_reason"] = start_err
+            return result
+        try:
+            ready_path = _validate_readiness_path(spec.readiness_path or "/")
+        except ValueError as exc:
+            result["blocked_reason"] = str(exc)
+            return result
+        result["launch_method"] = "declarative_command"
+        result["readiness_path"] = ready_path
+        result["identity_path"] = ""
+    elif spec.readiness_path:
+        try:
+            result["readiness_path"] = _validate_readiness_path(spec.readiness_path)
+        except ValueError as exc:
+            result["blocked_reason"] = str(exc)
+            return result
+
+    needs_browser = spec.mode == "web_e2e" or detected_case in {"history", "generic_web"}
+    if detected_case == "script":
+        norm_steps, step_err = _validate_script_steps(spec.script_steps)
+        if step_err:
+            result["blocked_reason"] = step_err
+            return result
+        needs_browser = any(s.get("kind") == "browser" for s in norm_steps)
+
     if spec.build_command is not None:
         preview, err = prepare_command_preview({"argv": spec.build_command, "cwd": ".", "timeout_seconds": 30})
         if err or not preview.get("argv"):
             result["blocked_reason"] = f"构建命令不符合受控白名单：{err or '无效命令'}"
             return result
 
-    py_exe = _resolve_python_executable(spec.project_root, context)
-    if py_exe is None:
-        result["blocked_reason"] = "未找到可用的 Python 解释器（请先在项目目录配置 .venv）。"
-        return result
-    ok_loop, loop_err = verify_loopback_sandbox_connection(
-        workspace=spec.project_root,
-        python_exe=py_exe,
-        deny_write_paths=deny_write_paths,
-    )
-    if not ok_loop:
-        result["blocked_reason"] = loop_err
-        return result
-    result["loopback_verified"] = True
+    if use_declarative:
+        # 声明式命令可能为 node/npm；仅在启动 Python 时强依赖 .venv，回环自检用可用 Python。
+        py_exe = _resolve_python_executable(spec.project_root, context)
+        if py_exe is not None:
+            ok_loop, loop_err = verify_loopback_sandbox_connection(
+                workspace=spec.project_root,
+                python_exe=py_exe,
+                deny_write_paths=deny_write_paths,
+            )
+            if not ok_loop:
+                result["blocked_reason"] = loop_err
+                return result
+            result["loopback_verified"] = True
+        else:
+            result["loopback_verified"] = False
+    else:
+        py_exe = _resolve_python_executable(spec.project_root, context)
+        if py_exe is None:
+            result["blocked_reason"] = "未找到可用的 Python 解释器（请先在项目目录配置 .venv）。"
+            return result
+        ok_loop, loop_err = verify_loopback_sandbox_connection(
+            workspace=spec.project_root,
+            python_exe=py_exe,
+            deny_write_paths=deny_write_paths,
+        )
+        if not ok_loop:
+            result["blocked_reason"] = loop_err
+            return result
+        result["loopback_verified"] = True
 
-    needs_browser = spec.mode == "web_e2e" or detected_case in {"history", "generic_web"}
     browser_ok, browser_path, browser_err = check_browser_driver_available()
     result["browser_available"] = browser_ok
     result["browser_path"] = browser_path
@@ -423,6 +630,143 @@ def _is_port_free(host: str, port: int) -> bool:
     return True
 
 
+def _allocate_free_loopback_port(host: str) -> int:
+    """为声明式启动命令临时申请一个空闲回环端口。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return int(s.getsockname()[1])
+
+
+@contextmanager
+def managed_declarative_service(
+    spec: AcceptanceInstanceSpec,
+    *,
+    context: AgentContext | None,
+    cleanup_out: AcceptanceCleanupStatus,
+) -> Iterator[tuple[httpx.Client, str, dict[str, Any]]]:
+    """按声明式 `start_command` 启动受沙箱约束的本地回环服务，退出时回收进程并核对端口释放。"""
+    if spec.build_command is not None:
+        preview, err = prepare_command_preview({"argv": spec.build_command, "cwd": ".", "timeout_seconds": 30})
+        if err:
+            raise RuntimeError(f"构建命令校验失败：{err}")
+        b_status, b_code, b_out = _run_process(preview["argv"], spec.project_root, 30, context)
+        if b_status != "succeeded" or b_code != 0:
+            raise RuntimeError(f"构建失败（{b_status}，退出码 {b_code}）：{b_out[:300]}")
+
+    isolated = getattr(context, "isolated_copy", None) if context is not None else None
+    runtime_env = getattr(isolated, "runtime_env", None) if isolated is not None else None
+    deny_write_paths: list[Path] = []
+    if isolated is not None and getattr(isolated, "source_workspace", None):
+        ok_iso, iso_reason = verify_reliable_sandbox_isolation(
+            isolated.source_workspace,
+            getattr(isolated, "copy_root", spec.project_root),
+        )
+        if not ok_iso:
+            if context is not None:
+                context.pause_reason = iso_reason
+                if context.pause_event is not None:
+                    context.pause_event.set()
+            raise TaskPausedError(iso_reason)
+        deny_write_paths.append(Path(isolated.source_workspace))
+
+    resolved_argv, err = _validate_start_command(spec.start_command or [], spec.project_root, context)
+    if err:
+        raise RuntimeError(err)
+
+    target_port = spec.port if spec.port > 0 else _allocate_free_loopback_port(spec.host)
+    if spec.port > 0 and not _is_port_free(spec.host, spec.port):
+        raise RuntimeError(f"端口已被占用（{spec.host}:{spec.port}），已中止启动且未影响现有服务。")
+
+    expanded_argv = [
+        tok.replace("{port}", str(target_port)).replace("{host}", spec.host)
+        for tok in resolved_argv
+    ]
+    ready_path = _validate_readiness_path(spec.readiness_path or "/")
+    instance_id = f"axu-decl-{uuid.uuid4().hex[:8]}"
+    process: subprocess.Popen[bytes] | None = None
+    unregister_abort = lambda: None
+
+    with sandbox_temp_dir("axu-acc-") as temp_dir:
+        sandbox_argv, sandbox_active = wrap_command_for_sandbox(
+            expanded_argv,
+            workspace=spec.project_root,
+            temp_dir=temp_dir,
+            allow_network=False,
+            allow_loopback_only=True,
+            deny_write_paths=deny_write_paths,
+        )
+        if isolated is not None and not sandbox_active:
+            raise TaskPausedError("OS 进程沙箱未能激活，拒绝在无沙箱状态下启动声明式验收服务。")
+
+        env = _safe_environment(temp_dir=temp_dir, runtime_env=runtime_env)
+        env["AXU_ACCEPTANCE_INSTANCE_ID"] = instance_id
+        env["PORT"] = str(target_port)
+        env["HOST"] = spec.host
+        process = subprocess.Popen(
+            sandbox_argv,
+            cwd=spec.project_root,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=os.name == "posix",
+        )
+        if context is not None:
+            unregister_abort = context.register_abort(lambda: _terminate_process_group(process))
+
+        url = f"http://{spec.host}:{target_port}"
+        identity: dict[str, Any] = {
+            "instance_id": instance_id,
+            "pid": process.pid,
+            "cwd": str(spec.project_root),
+            "port": target_port,
+            "launch_method": "declarative_command",
+            "command": [redact_sensitive_text(x) for x in expanded_argv],
+            "readiness_path": ready_path,
+        }
+        try:
+            deadline = time.monotonic() + spec.startup_timeout_seconds
+            while time.monotonic() < deadline:
+                check_cancelled(context)
+                if process.poll() is not None:
+                    stderr_text = (process.stderr.read() if process.stderr else b"").decode("utf-8", errors="replace")
+                    raise RuntimeError(
+                        f"声明式服务在就绪前退出（退出码 {process.returncode}）：{redact_sensitive_text(stderr_text[:300])}"
+                    )
+                try:
+                    with httpx.Client(base_url=url, timeout=spec.request_timeout_seconds, trust_env=False) as probe:
+                        resp = probe.get(ready_path)
+                        if resp.status_code < 500:
+                            break
+                except httpx.HTTPError:
+                    pass
+                time.sleep(0.08)
+            else:
+                raise TimeoutError(f"声明式服务启动超时（>{spec.startup_timeout_seconds}s，探测 {ready_path}）。")
+
+            with httpx.Client(base_url=url, timeout=spec.request_timeout_seconds, trust_env=False) as client:
+                yield client, url, identity
+        finally:
+            unregister_abort()
+            if process is not None:
+                _terminate_process_group(process)
+                cleanup_out.process_exited = process.poll() is not None
+                if not cleanup_out.process_exited:
+                    cleanup_out.cleanup_complete = False
+                    cleanup_out.cleanup_error = "声明式验收服务子进程未能退出。"
+                    cleanup_out.details.append(cleanup_out.cleanup_error)
+            released = _is_port_free(spec.host, target_port)
+            if not released:
+                time.sleep(0.2)
+                released = _is_port_free(spec.host, target_port)
+            cleanup_out.port_released = released
+            if not released:
+                cleanup_out.cleanup_complete = False
+                err_msg = f"测试端口 {spec.host}:{target_port} 在退出后仍未释放。"
+                cleanup_out.cleanup_error = (cleanup_out.cleanup_error + "；" + err_msg).strip("；")
+                cleanup_out.details.append(err_msg)
+
+
 @contextmanager
 def managed_local_service(
     spec: AcceptanceInstanceSpec,
@@ -433,6 +777,11 @@ def managed_local_service(
 ) -> Iterator[tuple[httpx.Client, str, dict[str, Any]]]:
     """启动受控本地 Uvicorn 服务、校验实例身份与就绪状态，并在任何退出路径清理资源。"""
     import json
+
+    if spec.start_command:
+        with managed_declarative_service(spec, context=context, cleanup_out=cleanup_out) as yielded:
+            yield yielded
+        return
 
     if spec.build_command is not None:
         preview, err = prepare_command_preview({"argv": spec.build_command, "cwd": ".", "timeout_seconds": 30})
@@ -1254,6 +1603,213 @@ def verify_generic_web_acceptance(
 
 
 # ============================================================
+# 5.5 声明式结构化脚本验收（P6.1）
+# ============================================================
+
+def _locate_step_target(page: Any, step: dict[str, Any]) -> Any:
+    """根据 selector 或 role+name 定位页面元素。"""
+    selector = str(step.get("selector") or "").strip()
+    if selector:
+        return page.locator(selector)
+    role = str(step.get("role") or "").strip()
+    name = str(step.get("name") or "").strip()
+    if role:
+        return page.get_by_role(role, name=name) if name else page.get_by_role(role)
+    raise ValueError(f"步骤 {step.get('id')} 缺少 selector 或 role。")
+
+
+def run_declarative_script_acceptance(
+    url: str,
+    client: httpx.Client,
+    steps: list[dict[str, Any]],
+    *,
+    screenshot_dir: Path,
+    browser_executable: str | None,
+    phase: str = "verify",
+    context: AgentContext | None = None,
+    cleanup_out: AcceptanceCleanupStatus | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """按声明式步骤执行 HTTP / Playwright 验收，返回 (api_result, web_result)。"""
+    http_steps = [s for s in steps if s.get("kind") == "http"]
+    browser_steps = [s for s in steps if s.get("kind") == "browser"]
+    api_checks: dict[str, dict[str, Any]] = {}
+    web_checks: dict[str, dict[str, Any]] = {}
+    screenshots: dict[str, str] = {}
+
+    for step in http_steps:
+        check_cancelled(context)
+        step_id = str(step["id"])
+        method = str(step["method"])
+        path = str(step["path"])
+        try:
+            kwargs: dict[str, Any] = {}
+            if isinstance(step.get("params"), dict):
+                kwargs["params"] = step["params"]
+            if "json" in step:
+                kwargs["json"] = step["json"]
+            if isinstance(step.get("headers"), dict):
+                kwargs["headers"] = step["headers"]
+            resp = client.request(method, path, **kwargs)
+            expected_status = step.get("expect_status", 200)
+            valid_codes = (
+                [int(x) for x in expected_status]
+                if isinstance(expected_status, list)
+                else [int(expected_status)]
+            )
+            ok = resp.status_code in valid_codes
+            reasons: list[str] = []
+            if not ok:
+                reasons.append(f"状态码 {resp.status_code} 不在预期 {valid_codes}")
+
+            if ok and isinstance(step.get("expect_json_contains"), dict):
+                try:
+                    body_json = resp.json()
+                except Exception:
+                    ok = False
+                    reasons.append("响应不是有效 JSON")
+                else:
+                    if not isinstance(body_json, dict):
+                        ok = False
+                        reasons.append("响应 JSON 不是对象")
+                    else:
+                        for k, v in step["expect_json_contains"].items():
+                            if body_json.get(k) != v:
+                                ok = False
+                                reasons.append(f"字段 {k} 实际为 {body_json.get(k)!r}，预期 {v!r}")
+
+            if ok and step.get("expect_text_contains") is not None:
+                needles = step["expect_text_contains"]
+                needle_list = needles if isinstance(needles, list) else [str(needles)]
+                for needle in needle_list:
+                    if str(needle) not in resp.text:
+                        ok = False
+                        reasons.append(f"响应文本缺少 {needle!r}")
+
+            api_checks[step_id] = {
+                "passed": ok,
+                "expected": redact_value({
+                    "method": method,
+                    "path": path,
+                    "status": valid_codes,
+                    **({"json_contains": step["expect_json_contains"]} if "expect_json_contains" in step else {}),
+                    **({"text_contains": step["expect_text_contains"]} if "expect_text_contains" in step else {}),
+                }),
+                "actual": redact_value({
+                    "status": resp.status_code,
+                    "body_preview": redact_sensitive_text(resp.text[:240]),
+                    **({"errors": reasons} if reasons else {}),
+                }),
+            }
+        except TaskCancelledError:
+            raise
+        except Exception as exc:
+            api_checks[step_id] = {
+                "passed": False,
+                "expected": {"method": method, "path": path},
+                "actual": {"error": redact_sensitive_text(f"{type(exc).__name__}: {exc}")[:300]},
+            }
+
+    if browser_steps:
+        from playwright.sync_api import expect, sync_playwright
+
+        screenshot_dir.mkdir(parents=True, exist_ok=True)
+        browser = None
+        try:
+            with sync_playwright() as pw:
+                launch_kwargs: dict[str, Any] = {}
+                if browser_executable:
+                    launch_kwargs["executable_path"] = browser_executable
+                browser = pw.chromium.launch(**launch_kwargs)
+                if cleanup_out is not None:
+                    cleanup_out.browser_closed = False
+                try:
+                    page = browser.new_page(service_workers="block")
+                    page.set_default_timeout(4000)
+                    page.route("**/*", lambda r: r.continue_() if r.request.url.startswith(url.rstrip("/") + "/") else r.abort())
+                    for step in browser_steps:
+                        check_cancelled(context)
+                        step_id = str(step["id"])
+                        action = str(step["action"])
+                        try:
+                            if action == "goto":
+                                target_path = str(step.get("path") or "/")
+                                page.goto(url.rstrip("/") + target_path)
+                            elif action == "click":
+                                _locate_step_target(page, step).click()
+                            elif action == "fill":
+                                _locate_step_target(page, step).fill(str(step.get("value") or ""))
+                            elif action == "select":
+                                _locate_step_target(page, step).select_option(str(step.get("value") or ""))
+                            elif action == "expect_text":
+                                expected_text = str(step.get("value") or "")
+                                if step.get("selector") or step.get("role"):
+                                    expect(_locate_step_target(page, step)).to_contain_text(expected_text, timeout=4000)
+                                else:
+                                    expect(page.locator("body")).to_contain_text(expected_text, timeout=4000)
+                            elif action == "expect_visible":
+                                expect(_locate_step_target(page, step)).to_be_visible(timeout=4000)
+                            elif action == "expect_hidden":
+                                expect(_locate_step_target(page, step)).to_be_hidden(timeout=4000)
+                            elif action == "wait_ms":
+                                page.wait_for_timeout(max(0, min(int(step.get("value") or 200), 5000)))
+                            elif action == "screenshot":
+                                raw_label = re.sub(r"[^a-zA-Z0-9_-]", "_", str(step.get("label") or step_id))[:40]
+                                shot_path = screenshot_dir / f"{raw_label}.png"
+                                page.screenshot(path=str(shot_path))
+                                screenshots[raw_label] = str(shot_path)
+                            web_checks[step_id] = {
+                                "passed": True,
+                                "expected": {"action": action, "value": redact_sensitive_text(str(step.get("value") or ""))[:120]},
+                                "actual": {"action": action, "ok": True},
+                            }
+                        except Exception as exc:
+                            fail_label = re.sub(r"[^a-zA-Z0-9_-]", "_", f"failure_{step_id}")[:48]
+                            fail_shot = screenshot_dir / f"{fail_label}.png"
+                            try:
+                                page.screenshot(path=str(fail_shot))
+                                screenshots[fail_label] = str(fail_shot)
+                            except Exception:
+                                pass
+                            web_checks[step_id] = {
+                                "passed": False,
+                                "expected": {"action": action, "value": redact_sensitive_text(str(step.get("value") or ""))[:120]},
+                                "actual": redact_sensitive_text(f"{type(exc).__name__}: {exc}")[:400],
+                            }
+                            break
+                    if all(item["passed"] for item in web_checks.values()):
+                        final_name = "reverify_passed.png" if phase == "reverify" else "acceptance_passed.png"
+                        final_shot = screenshot_dir / final_name
+                        try:
+                            page.screenshot(path=str(final_shot))
+                            screenshots[final_name.removesuffix(".png")] = str(final_shot)
+                        except Exception:
+                            pass
+                finally:
+                    try:
+                        browser.close()
+                    finally:
+                        if cleanup_out is not None:
+                            cleanup_out.browser_closed = True
+        except TaskCancelledError:
+            raise
+        except Exception as exc:
+            if not web_checks:
+                web_checks["browser_session"] = {
+                    "passed": False,
+                    "expected": "独立浏览器会话成功完成",
+                    "actual": redact_sensitive_text(f"{type(exc).__name__}: {exc}")[:400],
+                }
+
+    api_res = {"passed": all(i["passed"] for i in api_checks.values()), "checks": api_checks} if api_checks else None
+    web_res = (
+        {"passed": all(i["passed"] for i in web_checks.values()), "checks": web_checks, "screenshots": screenshots}
+        if web_checks
+        else None
+    )
+    return api_res, web_res
+
+
+# ============================================================
 # 6. 统一受控验收入口
 # ============================================================
 
@@ -1264,6 +1820,20 @@ def run_local_acceptance_suite(
     seed_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """执行完整 P6 受控本地服务与浏览器真实验收，返回脱敏的结构化报告。"""
+    # 若项目存在 .axu/acceptance.json，则作为默认值补齐（显式参数优先）。
+    file_cfg = load_declarative_acceptance_config(spec.project_root)
+    if file_cfg:
+        if spec.start_command is None and isinstance(file_cfg.get("start_command"), list):
+            spec.start_command = [str(x) for x in file_cfg["start_command"]]
+        if not spec.readiness_path and isinstance(file_cfg.get("readiness_path"), str):
+            spec.readiness_path = file_cfg["readiness_path"]
+        if spec.script_steps is None and isinstance(file_cfg.get("script_steps"), list):
+            spec.script_steps = file_cfg["script_steps"]
+        if spec.port == 0 and isinstance(file_cfg.get("port"), int):
+            spec.port = file_cfg["port"]
+        if spec.mode == "auto" and spec.script_steps:
+            spec.mode = "script"
+
     preflight = preflight_acceptance_conditions(spec, context=context)
     cleanup = AcceptanceCleanupStatus()
     report: dict[str, Any] = {
@@ -1300,7 +1870,28 @@ def run_local_acceptance_suite(
     try:
         with managed_local_service(spec, seed_rows=rows, context=context, cleanup_out=cleanup) as (client, url, identity):
             report["identity"] = redact_value(identity)
-            if case == "dates" and rows is not None:
+            if case == "script":
+                norm_steps, step_err = _validate_script_steps(spec.script_steps)
+                if step_err:
+                    report["blocked"] = True
+                    report["blocked_reason"] = step_err
+                    report["passed"] = False
+                else:
+                    api_res, web_res = run_declarative_script_acceptance(
+                        url,
+                        client,
+                        norm_steps,
+                        screenshot_dir=screenshot_dir,
+                        browser_executable=preflight.get("browser_path"),
+                        phase=spec.phase,
+                        context=context,
+                        cleanup_out=cleanup,
+                    )
+                    report["api_result"] = api_res
+                    report["web_result"] = web_res
+                    checks_ok = [r["passed"] for r in (api_res, web_res) if r is not None]
+                    report["passed"] = bool(checks_ok) and all(checks_ok)
+            elif case == "dates" and rows is not None:
                 api_res = verify_dates_api_acceptance(client, rows, context=context)
                 report["api_result"] = api_res
                 report["passed"] = api_res["passed"]

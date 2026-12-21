@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from langchain_core.tools import tool
 
@@ -33,20 +33,26 @@ def _resolve_acceptance_dir(cwd: str) -> Path:
 
 @tool(parse_docstring=True)
 def run_local_acceptance(
-    case: Literal["auto", "history", "dates", "desktop"] = "auto",
+    case: Literal["auto", "history", "dates", "desktop", "script"] = "auto",
     cwd: str = ".",
     port: int = 0,
     startup_timeout_seconds: int = 12,
     phase: Literal["preflight", "verify", "reverify"] = "verify",
+    start_command: list[str] | None = None,
+    readiness_path: str = "",
+    script_steps: list[dict[str, Any]] | None = None,
 ) -> str:
     """在隔离环境下启动受控本地服务或独立测试版桌面应用并执行真实验收。每次调用均需逐次审批。
 
     Args:
-        case: 验收类型，支持 auto（自动识别）、history（Web 端到端）、dates（日期区间接口）或 desktop（macOS 独立测试版桌面应用）。
+        case: 验收类型，支持 auto、history、dates、desktop 或 script（按声明式步骤验收）。
         cwd: 相对于当前工作目录的子项目路径，默认 "."。
         port: 回环监听端口，0 表示自动分配空闲端口，或指定 1024-65535 的端口。
         startup_timeout_seconds: 服务启动就绪超时秒数（1-30，默认 12）。
         phase: 验收阶段，支持 preflight（仅预检条件）、verify（首次验收）或 reverify（修复后复验）。
+        start_command: 可选声明式启动命令数组（如 ["python", "-m", "http.server", "{port}"] 或 ["npm", "run", "dev"]），支持 {port}/{host} 占位符；也可用工作区 `.axu/acceptance.json` 声明。
+        readiness_path: 可选就绪探测相对路径（默认声明式为 "/"，FastAPI 为 "/openapi.json"）。
+        script_steps: 当 case="script" 时传入的结构化验收步骤数组（支持 kind="http" 或 kind="browser"）。
     """
     ctx = get_current_context()
     check_cancelled(ctx)
@@ -77,12 +83,20 @@ def run_local_acceptance(
                     ctx.plan_state.delivery_block_reason = reason
         return redact_sensitive_text(json.dumps(report, ensure_ascii=False, indent=2))
 
+    mode_map: dict[str, Literal["auto", "python_api", "web_e2e", "script"]] = {
+        "dates": "python_api",
+        "history": "web_e2e",
+        "script": "script",
+    }
     spec = AcceptanceInstanceSpec(
         project_root=project_root,
-        mode="python_api" if case == "dates" else ("web_e2e" if case == "history" else "auto"),
+        mode=mode_map.get(case, "auto"),
         host="127.0.0.1",
         port=port,
         startup_timeout_seconds=float(startup_timeout_seconds),
+        start_command=start_command,
+        readiness_path=readiness_path,
+        script_steps=script_steps,
         phase=phase,
     )
     report = run_local_acceptance_suite(spec, context=ctx)
@@ -164,6 +178,7 @@ def run_local_acceptance(
         "blocked_reason": report["blocked_reason"],
         "phase": report["phase"],
         "detected_case": (report.get("preflight") or {}).get("detected_case"),
+        "launch_method": (report.get("preflight") or {}).get("launch_method"),
         "identity": report.get("identity"),
         "api_result": report.get("api_result"),
         "web_result": report.get("web_result"),

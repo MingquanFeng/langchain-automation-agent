@@ -47,8 +47,12 @@
 
 | 工具 | 功能 |
 |---|---|
-| run_command | 在授权工作区执行已登记的 Git 只读或项目检查命令 |
+| run_command | 在授权工作区执行已登记的 Git 只读、Python/Node/Rust/Go 检查命令、受控依赖安装（`uv`/`pip`/`npm ci`/`npm install --ignore-scripts`/`pnpm install --frozen-lockfile`）或 `.axu-repro/` 沙箱复现脚本 |
 | install_python_dependency | 逐次审批后，从 PyPI 安装指定版本 wheel 到当前 Python 项目的 `.venv` |
+| run_local_acceptance | 在 127.0.0.1 回环沙箱中启动本地服务或独立测试版桌面应用并执行真实验收（支持 `auto`/`history`/`dates`/`desktop` 及 `case="script"` 配合 `start_command`、`readiness_path`、`script_steps` 或 `.axu/acceptance.json` 的声明式 HTTP/Playwright 验收，逐次强审批） |
+| start_local_preview / stop_local_preview | 启动或停止 127.0.0.1 沙箱隔离下的常驻本地预览服务（逐次强审批） |
+
+`run_command` 常规超时上限为 300 秒；大型测试或构建套件可在开发计划 `required_commands` 中显式声明 `timeout_seconds`（最高 1800 秒），经计划审批后仅对已锁定命令生效。虚拟环境创建、Node/Python 依赖安装及 `.axu-repro/*.{py,js,mjs,cjs}` 复现脚本始终保持逐次强审批（禁止被开发计划授权自动放行），其中复现脚本要求 OS 沙箱支持、默认禁网、审批卡展开脚本正文预览，且不同步回用户原工作区。
 
 `install_python_dependency(package, version, cwd, timeout_seconds)` 只接受包名和明确版本；固定使用官方 PyPI、隔离模式与 wheel，不接受 Shell、requirements 文件、自定义源或安装选项。项目须已有 `.venv`，且解释器符号链接指向当前 PATH 中同一个 Python。安装会联网并修改虚拟环境，审批卡显示完整参数；取消、超时和失败会进入命令审计。包及其依赖仍是第三方代码，安装后导入或运行时可能执行代码。
 

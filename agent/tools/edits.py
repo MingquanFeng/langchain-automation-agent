@@ -563,7 +563,7 @@ def prepare_approval_preview(
     elif tool_name == "restore_file_backup":
         change, err = _prepare_restore(args)
     elif tool_name == "run_command":
-        display, err = prepare_command_preview(args)
+        display, err = prepare_command_preview(args, context=context)
         return ApprovalPreview(args=display, error=redact_sensitive_text(err) if err else None)
     elif tool_name == "install_python_dependency":
         display, err = prepare_install_preview(args)

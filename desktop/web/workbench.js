@@ -2251,7 +2251,13 @@ function formatToolTimelineAction(name, args, state = "running") {
     target = cmd ? cmd.slice(0, 72) : "run_command";
   } else if (name === "run_local_acceptance") {
     verb = state === "running" ? "Verifying" : "Verified";
-    target = `run_local_acceptance (${safeArgs.case || safeArgs.mode || "auto"})`;
+    const cmdText = Array.isArray(safeArgs.start_command) && safeArgs.start_command.length
+      ? ` · ${safeArgs.start_command.join(" ").slice(0, 48)}`
+      : "";
+    const stepText = Array.isArray(safeArgs.script_steps) && safeArgs.script_steps.length
+      ? ` · ${safeArgs.script_steps.length} 步`
+      : "";
+    target = `run_local_acceptance (${safeArgs.case || safeArgs.mode || "auto"}${cmdText}${stepText})`;
   } else if (safeArgs.path || safeArgs.query || safeArgs.title) {
     target = `${name} · ${String(shortPath(safeArgs.path) || safeArgs.query || safeArgs.title).slice(0, 48)}`;
   }
@@ -2471,7 +2477,25 @@ function renderNextApproval() {
     detailsBody = JSON.stringify(args, null, 2);
     autoOpenDetails = true;
   } else if (["run_command", "install_python_dependency"].includes(event.name) && Array.isArray(args.argv)) {
-    previewText = `命令：${JSON.stringify(args.argv)} · 目录：${args.cwd || "."} · 超时：${args.timeout_seconds ?? "?"} 秒${args.project_script ? `\n项目脚本：${args.project_script}` : ""}`;
+    const scriptNote = args.project_script
+      ? `\n项目脚本：${args.project_script}`
+      : (args.repro_script_path ? `\n复现脚本：${args.repro_script_path}` : "");
+    previewText = `命令：${JSON.stringify(args.argv)} · 目录：${args.cwd || "."} · 超时：${args.timeout_seconds ?? "?"} 秒${scriptNote}`;
+    if (args.script_content) {
+      detailsSummary = `查看复现脚本正文（${args.repro_script_path || ".axu-repro"}）`;
+      detailsBody = `${args.script_content}\n\n---\n完整审批参数：\n${JSON.stringify(args, null, 2)}`;
+      autoOpenDetails = true;
+    }
+  } else if (event.name === "run_local_acceptance") {
+    const startCmd = Array.isArray(args.start_command) && args.start_command.length
+      ? ` · 启动：${JSON.stringify(args.start_command)}`
+      : "";
+    const stepCount = Array.isArray(args.script_steps) ? ` · 步骤：${args.script_steps.length} 步` : "";
+    previewText = `类型：${args.case || "auto"} · 阶段：${args.phase || "verify"} · 端口：${args.port ?? 0}${startCmd}${stepCount}`;
+    if (startCmd || stepCount) {
+      detailsSummary = "查看声明式验收启动命令与步骤摘要";
+      autoOpenDetails = true;
+    }
   } else if (diff) {
     previewText = `${groupPaths || args.path || "文件"} · ${args.summary || "内容将发生变化"}`;
   } else {

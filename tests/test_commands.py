@@ -1081,3 +1081,182 @@ def test_empty_project_venv_and_copies_validation(command_workspace, monkeypatch
     interpreter.symlink_to(evil)
     bad_link_prev, bad_link_err = commands_mod.prepare_command_preview({"argv": ["uv", "pip", "install", "httpx"], "cwd": "."})
     assert bad_link_prev == {"argv": []} and bad_link_err
+
+
+def test_p71_node_dependency_and_go_whitelist_and_approval_isolation(command_workspace, monkeypatch):
+    """P7.1：受控 npm ci / npm install --ignore-scripts / pnpm install --frozen-lockfile 与 Go 白名单校验。"""
+    from agent.context import TaskPlanAuthorization
+
+    monkeypatch.setattr(
+        commands_mod.shutil,
+        "which",
+        lambda name, path=None: f"/usr/local/bin/{name}" if name in {"node", "npm", "pnpm", "go"} else None,
+    )
+
+    # 1. 缺少 package-lock.json 时拒绝 npm ci 和 npm install --ignore-scripts
+    (command_workspace / "package.json").write_text('{"name":"demo","version":"1.0.0"}', encoding="utf-8")
+    _, no_lock_err = commands_mod.prepare_command_preview({"argv": ["npm", "ci"], "cwd": "."})
+    assert "package-lock.json" in no_lock_err
+
+    (command_workspace / "package-lock.json").write_text('{"name":"demo","lockfileVersion":3}', encoding="utf-8")
+    ci_prev, ci_err = commands_mod.prepare_command_preview({"argv": ["npm", "ci", "--ignore-scripts"], "cwd": "."})
+    assert not ci_err
+    assert ci_prev["category"] == "node_dependency"
+    assert ci_prev["allow_network"] is True
+
+    # npm install 必须显式带 --ignore-scripts 且禁止携带包名或 URL
+    _, missing_ignore = commands_mod.prepare_command_preview({"argv": ["npm", "install"], "cwd": "."})
+    assert "--ignore-scripts" in missing_ignore
+    _, with_pkg_err = commands_mod.prepare_command_preview({"argv": ["npm", "install", "--ignore-scripts", "lodash"], "cwd": "."})
+    assert with_pkg_err
+    ni_prev, ni_err = commands_mod.prepare_command_preview({"argv": ["npm", "install", "--ignore-scripts", "--no-audit"], "cwd": "."})
+    assert not ni_err and ni_prev["category"] == "node_dependency"
+
+    # pnpm install --frozen-lockfile 校验
+    _, no_pnpm_lock = commands_mod.prepare_command_preview({"argv": ["pnpm", "install", "--frozen-lockfile"], "cwd": "."})
+    assert "pnpm-lock.yaml" in no_pnpm_lock
+    (command_workspace / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+    _, no_frozen = commands_mod.prepare_command_preview({"argv": ["pnpm", "install"], "cwd": "."})
+    assert "--frozen-lockfile" in no_frozen
+    pnpm_prev, pnpm_err = commands_mod.prepare_command_preview({"argv": ["pnpm", "install", "--frozen-lockfile"], "cwd": "."})
+    assert not pnpm_err and pnpm_prev["category"] == "node_dependency" and pnpm_prev["allow_network"] is True
+
+    # Go 检查白名单与危险参数拦截
+    _, no_gomod = commands_mod.prepare_command_preview({"argv": ["go", "test", "./..."], "cwd": "."})
+    assert "go.mod" in no_gomod
+    (command_workspace / "go.mod").write_text("module example.com/demo\n\ngo 1.22\n", encoding="utf-8")
+    go_prev, go_err = commands_mod.prepare_command_preview({"argv": ["go", "test", "./..."], "cwd": "."})
+    assert not go_err and go_prev["category"] == "go_check" and go_prev["allow_network"] is False
+    for bad_go in (
+        ["go", "test", "-exec", "sh", "./..."],
+        ["go", "build", "-toolexec=sh", "./..."],
+        ["go", "build", "-o", "/tmp/out", "."],
+        ["go", "test", "../outside/..."],
+        ["go", "run", "main.go"],
+    ):
+        rej, rej_err = commands_mod.prepare_command_preview({"argv": bad_go, "cwd": "."})
+        assert rej == {"argv": []} and rej_err
+
+    # 沙箱缓存目录隔离
+    env = commands_mod._safe_environment(temp_dir=command_workspace / "sb-cache")
+    assert env["NPM_CONFIG_CACHE"] == str(command_workspace / "sb-cache" / "npm-cache")
+    assert env["PNPM_HOME"] == str(command_workspace / "sb-cache" / "pnpm-home")
+    assert env["GOCACHE"] == str(command_workspace / "sb-cache" / "go-cache")
+
+    # TaskPlanAuthorization 严禁自动放行 Node 依赖安装
+    auth = TaskPlanAuthorization(
+        authorization_id="auth-node",
+        task_id="task-node",
+        plan_version=1,
+        scope_version=1,
+        workspace=str(command_workspace.resolve()),
+        allowed_commands=(
+            {"argv": ["npm", "ci"], "cwd": ".", "script_digests": {}},
+            {"argv": ["pnpm", "install", "--frozen-lockfile"], "cwd": ".", "script_digests": {}},
+        ),
+    )
+    for dep_argv in (["npm", "ci"], ["pnpm", "install", "--frozen-lockfile"]):
+        ok, reason = auth.check_tool_call("run_command", {"argv": dep_argv, "cwd": "."}, workspace=command_workspace, current_scope_version=1)
+        assert ok is False and "单独逐次审批" in reason
+
+
+def test_p72_repro_script_preview_exclusion_and_plan_timeout_extension(command_workspace, monkeypatch):
+    """P7.2：.axu-repro 复现脚本正文预览、逐次强审批、不同步原目录，以及计划级单命令超时放宽。"""
+    from agent.change_tracking import snapshot_copy
+    from agent.context import PlanState, TaskPlanAuthorization, run_context_scope
+    from agent.task_delivery import _SYNC_EXCLUDED_DIRS
+
+    monkeypatch.setattr(commands_mod, "is_os_sandbox_supported", lambda: True)
+    repro_dir = command_workspace / ".axu-repro"
+    repro_dir.mkdir()
+    script = repro_dir / "repro_bug.py"
+    script.write_text("print('reproducing edge case 42')\n", encoding="utf-8")
+
+    # 1. 工作区根目录普通脚本仍被拒绝，只有 .axu-repro/* 被允许且展开脱敏正文预览
+    (command_workspace / "evil.py").write_text("print('nope')\n", encoding="utf-8")
+    _, root_py_err = commands_mod.prepare_command_preview({"argv": ["python3", "evil.py"], "cwd": "."})
+    assert root_py_err
+
+    prev, err = commands_mod.prepare_command_preview({"argv": ["python3", ".axu-repro/repro_bug.py"], "cwd": "."})
+    assert not err
+    assert prev["category"] == "repro_script"
+    assert prev["allow_network"] is False
+    assert prev["repro_script_path"] == ".axu-repro/repro_bug.py"
+    assert "reproducing edge case 42" in prev["script_content"]
+
+    # 2. .axu-repro 不计入副本源码快照且排除在原目录同步之外
+    snap = snapshot_copy(command_workspace)
+    assert all(not p.startswith(".axu-repro/") for p in snap)
+    assert ".axu-repro" in _SYNC_EXCLUDED_DIRS
+
+    # 3. 计划授权不得自动放行复现脚本；且仅当计划显式声明并获批时允许 >300s 超时
+    todos = [
+        {
+            "id": "s1",
+            "content": "运行大型集成测试套件",
+            "status": "in_progress",
+            "candidate_files": [],
+            "required_commands": [{"argv": [sys.executable, "-m", "pytest", "tests", "-q"], "cwd": ".", "timeout_seconds": 900}],
+            "acceptance_items": [{"id": "A1", "precondition": "就绪", "action": "pytest", "expected": "通过", "required": True}],
+            "acceptance_ids": ["A1"],
+        }
+    ]
+    # 未批准计划时 >300s 仍被拒绝
+    _, unauth_err = commands_mod.prepare_command_preview({
+        "argv": [sys.executable, "-m", "pytest", "tests", "-q"], "cwd": ".", "timeout_seconds": 600,
+    })
+    assert "1-300" in unauth_err
+
+    ctx = AgentContext(workspace=str(command_workspace.resolve()))
+    ctx.plan_state.apply_model_todos(todos)
+    snap_plan = ctx.plan_state.snapshot()
+    auth = TaskPlanAuthorization.from_plan(
+        task_id="task-timeout",
+        workspace=str(command_workspace.resolve()),
+        plan_version=snap_plan["plan_version"],
+        scope_version=snap_plan["scope_version"],
+        todos=todos,
+        budget={},
+    )
+    ctx.plan_authorization = auth
+    ctx.plan_state.bind_authorized_scope(scope_version=auth.scope_version)
+
+    with run_context_scope(ctx):
+        ext_prev, ext_err = commands_mod.prepare_command_preview({
+            "argv": [sys.executable, "-m", "pytest", "tests", "-q"], "cwd": ".", "timeout_seconds": 600,
+        })
+        assert not ext_err and ext_prev["timeout_seconds"] == 600
+
+        ok_600, _ = auth.check_tool_call(
+            "run_command",
+            {"argv": [sys.executable, "-m", "pytest", "tests", "-q"], "cwd": ".", "timeout_seconds": 600},
+            workspace=command_workspace,
+            current_scope_version=auth.scope_version,
+        )
+        assert ok_600 is True
+
+        ok_1200, reason_1200 = auth.check_tool_call(
+            "run_command",
+            {"argv": [sys.executable, "-m", "pytest", "tests", "-q"], "cwd": ".", "timeout_seconds": 1200},
+            workspace=command_workspace,
+            current_scope_version=auth.scope_version,
+        )
+        assert ok_1200 is False and "超出已批准上限 900s" in reason_1200
+
+        ok_repro, reason_repro = auth.check_tool_call(
+            "run_command",
+            {"argv": ["python3", ".axu-repro/repro_bug.py"], "cwd": "."},
+            workspace=command_workspace,
+            current_scope_version=auth.scope_version,
+        )
+        assert ok_repro is False and "单独逐次审批" in reason_repro
+
+    # 4. 新计划静默上调 timeout_seconds 必须被识别为扩大原授权范围
+    escalated_todos = [
+        {
+            **todos[0],
+            "required_commands": [{"argv": [sys.executable, "-m", "pytest", "tests", "-q"], "cwd": ".", "timeout_seconds": 1200}],
+        }
+    ]
+    expansion_err = PlanState.check_scope_expansion(auth.scope_dict(), escalated_todos)
+    assert expansion_err and "上调命令超时上限" in expansion_err

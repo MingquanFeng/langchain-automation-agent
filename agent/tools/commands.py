@@ -30,6 +30,7 @@ from ..context import (
     get_current_context,
     resolve_runtime_store,
 )
+from ..isolated_copy import REPRO_DIRNAME
 from ..redaction import redact_sensitive_text
 from ..sandbox import (
     is_os_sandbox_supported,
@@ -42,9 +43,21 @@ from . import files as files_mod
 
 DEFAULT_TIMEOUT_SECONDS = 60
 MAX_TIMEOUT_SECONDS = 300
+EXTENDED_MAX_TIMEOUT_SECONDS = 1800
+MAX_REPRO_SCRIPT_BYTES = 64 * 1024
 MAX_OUTPUT_BYTES = 64 * 1024
 _ALLOWED_NPM_SCRIPTS = frozenset({"test", "lint", "build", "check", "format:check", "format-check"})
+_NPM_CI_ALLOWED_FLAGS = frozenset({"--ignore-scripts", "--no-audit", "--no-fund", "--prefer-offline", "--offline"})
+_NPM_INSTALL_ALLOWED_FLAGS = frozenset({
+    "--ignore-scripts", "--no-audit", "--no-fund", "--prefer-offline", "--offline", "--package-lock-only",
+})
+_PNPM_INSTALL_ALLOWED_FLAGS = frozenset({"--frozen-lockfile", "--ignore-scripts", "--offline", "--prefer-offline"})
 _CARGO_SUBCOMMANDS = frozenset({"check", "test", "build", "clippy"})
+_GO_SUBCOMMANDS = frozenset({"test", "vet", "build"})
+_GO_BLOCKED_FLAGS = frozenset({"-exec", "-toolexec", "-overlay", "-o", "-c"})
+_NODE_REPRO_BLOCKED_FLAGS = frozenset({
+    "-e", "--eval", "-p", "--print", "-c", "--check", "--import", "-r", "--require", "--loader", "--experimental-loader",
+})
 _RUFF_BLOCKED_FLAGS = frozenset({"--fix", "--fix-only", "--unsafe-fixes", "--add-noqa"})
 _MYPY_BLOCKED_FLAGS = frozenset({"--python-executable", "--install-types", "--non-interactive"})
 _TSC_BLOCKED_FLAGS = frozenset({"--watch", "-w", "--outDir", "--outFile", "--declarationDir"})
@@ -55,7 +68,7 @@ _DECLARED_CHECK_BLOCKED_BINS = frozenset({
     "env", "sudo", "su", "xargs", "curl", "wget", "rm", "mv", "cp", "chmod", "chown",
 })
 _DECLARED_CHECK_BIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_NODE_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
+_NODE_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/local/go/bin")
 _PACKAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 _PACKAGE_VERSION = re.compile(r"[0-9][A-Za-z0-9.!+_-]{0,63}")
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -64,7 +77,9 @@ _PEP508_REQ_RE = re.compile(
     r"(?:\[[A-Za-z0-9._,-]+\])?"
     r"(?:\s*(?:===|==|~=|!=|>=|<=|>|<)\s*[A-Za-z0-9.*+!_-]+(?:\s*,\s*(?:===|==|~=|!=|>=|<=|>|<)\s*[A-Za-z0-9.*+!_-]+)*)?$"
 )
-_ENV_SETUP_CATEGORIES = frozenset({"python_env_local", "python_env_setup", "python_dependency"})
+_ENV_SETUP_CATEGORIES = frozenset({"python_env_local", "python_env_setup", "python_dependency", "node_dependency"})
+_NETWORK_COMMAND_CATEGORIES = frozenset({"python_env_setup", "python_dependency", "node_dependency"})
+_NON_VERIFICATION_COMMAND_CATEGORIES = _ENV_SETUP_CATEGORIES | {"repro_script"}
 _COMMAND_ALLOW_NETWORK: ContextVar[bool] = ContextVar("_command_allow_network", default=False)
 
 
@@ -352,14 +367,108 @@ def _host_python_for_venv() -> str | None:
     return None
 
 
-def _validate_argv(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[list[str], Path, str]:
+def _effective_max_timeout_seconds(
+    argv: Any,
+    cwd: str,
+    context: AgentContext | None = None,
+) -> int:
+    """返回本次命令允许的最大超时秒数：默认 300s；仅当已批准计划显式声明更长超时时放宽至 <=1800s。"""
+    ctx = context if context is not None else get_current_context()
+    auth = getattr(ctx, "plan_authorization", None) if ctx is not None else None
+    if auth is None or getattr(auth, "revoked", True):
+        return MAX_TIMEOUT_SECONDS
+    plan_state = getattr(ctx, "plan_state", None)
+    if plan_state is not None:
+        snap = plan_state.snapshot()
+        if snap.get("scope_version", 0) <= 0 or snap.get("scope_version") != getattr(auth, "scope_version", -1):
+            return MAX_TIMEOUT_SECONDS
+    if not isinstance(argv, list) or not argv or not all(isinstance(x, str) for x in argv):
+        return MAX_TIMEOUT_SECONDS
+    try:
+        root = _workspace_root()
+        resolved_cwd = _resolve_cwd(cwd)
+        rel_cwd = str(resolved_cwd.relative_to(root).as_posix())
+        if rel_cwd == ".":
+            rel_cwd = "."
+    except Exception:
+        return MAX_TIMEOUT_SECONDS
+
+    def _strip_iso(cmd_argv: list[str]) -> list[str]:
+        out = list(cmd_argv)
+        if len(out) >= 3 and out[1] == "-I":
+            out.pop(1)
+        if out and Path(out[0]).name.startswith("python") and len(out) >= 3 and out[1:3] == ["-m", "pytest"]:
+            return ["pytest", *out[3:]]
+        return out
+
+    req_norm = _strip_iso(argv)
+    best = MAX_TIMEOUT_SECONDS
+    for item in (getattr(auth, "allowed_commands", None) or ()):
+        if not isinstance(item, dict):
+            continue
+        item_argv = item.get("argv")
+        item_cwd = str(item.get("cwd") or ".")
+        if item_cwd in {"", "./"}:
+            item_cwd = "."
+        if not isinstance(item_argv, list) or item_cwd != rel_cwd:
+            continue
+        if item_argv == argv or _strip_iso([str(x) for x in item_argv]) == req_norm:
+            declared = item.get("timeout_seconds")
+            if isinstance(declared, int) and not isinstance(declared, bool):
+                best = max(best, min(declared, EXTENDED_MAX_TIMEOUT_SECONDS))
+    return best
+
+
+def _validate_repro_script(
+    script_arg: str,
+    extra_args: list[str],
+    resolved_cwd: Path,
+    root: Path,
+    *,
+    allowed_suffixes: frozenset[str],
+    blocked_flags: frozenset[str],
+) -> Path:
+    """校验沙箱复现脚本必须位于 `.axu-repro/` 目录内、非符号链接且满足大小与 OS 沙箱约束。"""
+    if not is_os_sandbox_supported():
+        raise CommandValidationError("当前环境不支持 OS 进程沙箱，禁止运行复现脚本。")
+    repro_root = root / REPRO_DIRNAME
+    if repro_root.is_symlink():
+        raise CommandValidationError(f"{REPRO_DIRNAME} 目录不能是符号链接。")
+    raw_candidate = resolved_cwd / script_arg
+    if raw_candidate.is_symlink():
+        raise CommandValidationError("复现脚本不能是符号链接。")
+    candidate = raw_candidate.resolve()
+    if not candidate.is_relative_to(repro_root.resolve()):
+        raise CommandValidationError(f"复现脚本必须位于当前工作目录的 `{REPRO_DIRNAME}/` 子目录内。")
+    cur = candidate
+    while cur != root and cur.is_relative_to(root):
+        if cur.is_symlink():
+            raise CommandValidationError("复现脚本路径中不能包含符号链接。")
+        cur = cur.parent
+    if not candidate.is_file() or candidate.suffix.lower() not in allowed_suffixes:
+        allowed_str = "/".join(sorted(allowed_suffixes))
+        raise CommandValidationError(f"复现脚本必须是 `{REPRO_DIRNAME}/` 内已存在的 {allowed_str} 普通文件。")
+    if candidate.stat().st_size > MAX_REPRO_SCRIPT_BYTES:
+        raise CommandValidationError("复现脚本不能超过 64 KiB。")
+    _validate_path_args(extra_args, resolved_cwd, root, label="复现脚本", blocked_flags=blocked_flags)
+    return candidate
+
+
+def _validate_argv(
+    argv: list[str],
+    cwd: str,
+    timeout_seconds: int,
+    *,
+    context: AgentContext | None = None,
+) -> tuple[list[str], Path, str]:
     """校验结构化命令并返回规范化 argv、cwd 与命令类别。"""
     if not isinstance(argv, list) or not argv or any(not isinstance(item, str) or not item for item in argv):
         raise CommandValidationError("argv 必须是非空字符串数组，不能传 Shell 命令文本。")
     if len(argv) > 32 or any("\x00" in item or "\n" in item or "\r" in item for item in argv):
         raise CommandValidationError("命令参数过长或包含不允许的控制字符。")
-    if not isinstance(timeout_seconds, int) or isinstance(timeout_seconds, bool) or not 1 <= timeout_seconds <= MAX_TIMEOUT_SECONDS:
-        raise CommandValidationError(f"timeout_seconds 必须在 1-{MAX_TIMEOUT_SECONDS} 秒之间。")
+    max_timeout = _effective_max_timeout_seconds(argv, cwd, context)
+    if not isinstance(timeout_seconds, int) or isinstance(timeout_seconds, bool) or not 1 <= timeout_seconds <= max_timeout:
+        raise CommandValidationError(f"timeout_seconds 必须在 1-{max_timeout} 秒之间。")
 
     resolved_cwd = _resolve_cwd(cwd)
     root = _workspace_root()
@@ -438,8 +547,26 @@ def _validate_argv(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[lis
             (len(suffix) >= 3 and suffix[:3] == ["-m", "pip", "install"])
             or (len(suffix) >= 5 and suffix[:5] == ["-m", "pip", "--isolated", "install", "--require-virtualenv"])
         )
-        if not (is_pytest or is_ruff_mod or is_mypy_mod or is_pip_install):
-            raise CommandValidationError("Python 仅允许 pytest、ruff、mypy、venv 或 .venv pip install。")
+        if command != "pytest" and not is_pytest and not is_ruff_mod and not is_mypy_mod and not is_pip_install:
+            if suffix and not suffix[0].startswith("-"):
+                repro_candidate = (resolved_cwd / suffix[0]).resolve()
+                if repro_candidate.is_relative_to((root / REPRO_DIRNAME).resolve()) or suffix[0].replace("\\", "/").lstrip("./").startswith(f"{REPRO_DIRNAME}/"):
+                    script_file = _validate_repro_script(
+                        suffix[0],
+                        suffix[1:],
+                        resolved_cwd,
+                        root,
+                        allowed_suffixes=frozenset({".py"}),
+                        blocked_flags=frozenset({"-c", "-e", "--eval"}),
+                    )
+                    repro_py = (
+                        str(venv_commands.get("python3") or venv_commands.get("python"))
+                        if (venv_commands.get("python3") or venv_commands.get("python")) is not None
+                        else (_host_python_for_venv() or command)
+                    )
+                    rel_script = str(script_file.relative_to(resolved_cwd)) if script_file.is_relative_to(resolved_cwd) else str(script_file)
+                    return [repro_py, "-B", rel_script, *suffix[1:]], resolved_cwd, "repro_script"
+            raise CommandValidationError("Python 仅允许 pytest、ruff、mypy、venv、.venv pip install 或 .axu-repro/*.py 复现脚本。")
         if is_pip_install:
             venv_py = _project_venv_python(python_project, "python" if os.name == "nt" else "python3")
             if venv_py is None:
@@ -576,12 +703,79 @@ def _validate_argv(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[lis
         _validate_path_args(eslint_args, resolved_cwd, root, label="eslint", blocked_flags=_ESLINT_BLOCKED_FLAGS)
         return argv, resolved_cwd, "node_lint"
 
-    if command == "npm" and len(argv) == 3 and argv[1] == "run":
-        script = argv[2]
+    if command == "node":
+        if len(argv) < 2 or argv[1].startswith("-"):
+            raise CommandValidationError("node 仅允许运行 `.axu-repro/` 目录内的受控复现脚本，不支持内联或交互模式。")
+        script_file = _validate_repro_script(
+            argv[1],
+            argv[2:],
+            resolved_cwd,
+            root,
+            allowed_suffixes=frozenset({".js", ".mjs", ".cjs"}),
+            blocked_flags=_NODE_REPRO_BLOCKED_FLAGS,
+        )
+        rel_script = str(script_file.relative_to(resolved_cwd)) if script_file.is_relative_to(resolved_cwd) else str(script_file)
+        return ["node", rel_script, *argv[2:]], resolved_cwd, "repro_script"
+
+    if command == "npm" and len(argv) >= 2:
+        if len(argv) == 3 and argv[1] == "run":
+            script = argv[2]
+            project_root = _nearest_project_root(resolved_cwd, root, ("package.json",))
+            if project_root is None or script not in _ALLOWED_NPM_SCRIPTS or script not in _manifest_scripts(project_root):
+                raise CommandValidationError("npm 只允许 package.json 中的 test、lint、build、check 或格式检查脚本。")
+            return argv, resolved_cwd, "node_script"
+        if argv[1] in {"ci", "install"}:
+            project_root = _nearest_project_root(resolved_cwd, root, ("package.json",))
+            if project_root is None:
+                raise CommandValidationError("当前工作目录未识别为 Node 项目（缺少 package.json）。")
+            if (project_root / "node_modules").is_symlink():
+                raise CommandValidationError("项目 node_modules 目录不能是符号链接。")
+            flags = argv[2:]
+            if argv[1] == "ci":
+                if not ((project_root / "package-lock.json").is_file() or (project_root / "npm-shrinkwrap.json").is_file()):
+                    raise CommandValidationError("npm ci 需要项目存在 package-lock.json 或 npm-shrinkwrap.json。")
+                if any(flag not in _NPM_CI_ALLOWED_FLAGS for flag in flags):
+                    raise CommandValidationError("npm ci 只允许携带 --ignore-scripts/--no-audit/--no-fund/--prefer-offline/--offline，不允许指定包名或任意选项。")
+                return argv, resolved_cwd, "node_dependency"
+            if not (project_root / "package-lock.json").is_file():
+                raise CommandValidationError("npm install 仅允许在存在 package-lock.json 时按锁文件安装。")
+            if "--ignore-scripts" not in flags or any(flag not in _NPM_INSTALL_ALLOWED_FLAGS for flag in flags):
+                raise CommandValidationError("npm install 必须显式包含 --ignore-scripts 且禁止携带包名、URL 或非白名单参数。")
+            return argv, resolved_cwd, "node_dependency"
+        raise CommandValidationError("npm 只允许 package.json 检查脚本（run test/lint/build/check）或按锁文件的 npm ci / npm install --ignore-scripts。")
+
+    if command == "pnpm" and len(argv) >= 2:
+        if argv[1] != "install":
+            raise CommandValidationError("pnpm 仅允许按锁文件执行 `pnpm install --frozen-lockfile`。")
         project_root = _nearest_project_root(resolved_cwd, root, ("package.json",))
-        if project_root is None or script not in _ALLOWED_NPM_SCRIPTS or script not in _manifest_scripts(project_root):
-            raise CommandValidationError("npm 只允许 package.json 中的 test、lint、build、check 或格式检查脚本。")
-        return argv, resolved_cwd, "node_script"
+        if project_root is None or not (project_root / "pnpm-lock.yaml").is_file():
+            raise CommandValidationError("pnpm install 需要项目同时存在 package.json 与 pnpm-lock.yaml。")
+        if (project_root / "node_modules").is_symlink():
+            raise CommandValidationError("项目 node_modules 目录不能是符号链接。")
+        flags = argv[2:]
+        if "--frozen-lockfile" not in flags or any(flag not in _PNPM_INSTALL_ALLOWED_FLAGS for flag in flags):
+            raise CommandValidationError("pnpm install 必须显式包含 --frozen-lockfile 且禁止传入包名或非白名单选项。")
+        return argv, resolved_cwd, "node_dependency"
+
+    if command == "go" and len(argv) >= 2:
+        if _nearest_project_root(resolved_cwd, root, ("go.mod",)) is None:
+            raise CommandValidationError("当前工作目录未识别为 Go 项目（缺少 go.mod），不能运行 go 命令。")
+        subcommand = argv[1]
+        if subcommand not in _GO_SUBCOMMANDS:
+            raise CommandValidationError("go 命令只允许 test、vet 或 build。")
+        for arg in argv[2:]:
+            if arg.startswith("-"):
+                flag_name = arg.split("=", 1)[0]
+                if flag_name in _GO_BLOCKED_FLAGS:
+                    raise CommandValidationError(f"go {subcommand} 不允许使用参数 {flag_name}。")
+                continue
+            pkg_target = arg[:-4] if arg.endswith("/...") else ("." if arg == "..." else arg)
+            if pkg_target == "./...":
+                pkg_target = "."
+            candidate = (resolved_cwd / pkg_target).resolve()
+            if not candidate.is_relative_to(root):
+                raise CommandValidationError(f"go {subcommand} 目标路径必须位于当前工作目录内。")
+        return argv, resolved_cwd, "go_check"
 
     if command == "cargo" and len(argv) >= 2:
         if _nearest_project_root(resolved_cwd, root, ("Cargo.toml",)) is None:
@@ -605,17 +799,22 @@ def _validate_argv(argv: list[str], cwd: str, timeout_seconds: int) -> tuple[lis
     raise CommandValidationError("命令未在当前项目的开发白名单中。")
 
 
-def prepare_command_preview(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
+def prepare_command_preview(
+    args: dict[str, Any],
+    *,
+    context: AgentContext | None = None,
+) -> tuple[dict[str, Any], str]:
     """在请求审批前校验命令，并返回不含凭据的展示参数。"""
     argv = args.get("argv")
     cwd = args.get("cwd", ".")
     timeout_seconds = args.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
     try:
-        normalized, resolved_cwd, category = _validate_argv(argv, cwd, timeout_seconds)
+        normalized, resolved_cwd, category = _validate_argv(argv, cwd, timeout_seconds, context=context)
     except CommandValidationError as exc:
         return {"argv": []}, str(exc)
     required_executables = {
         "node_script": ("node", "npm"),
+        "node_dependency": ("node", normalized[0]),
         "node_typecheck": (normalized[0],),
         "node_lint": (normalized[0],),
         "python_lint": () if normalized[0] != "ruff" else ("ruff",),
@@ -624,6 +823,8 @@ def prepare_command_preview(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
         "python_dependency": ("uv",) if normalized[0] == "uv" else (),
         "rust_check": ("cargo",),
         "rust_format_check": ("cargo",),
+        "go_check": ("go",),
+        "repro_script": ("node",) if Path(normalized[0]).name == "node" else (),
         "project_check": (normalized[0],),
     }.get(category, ())
     environment_path = _safe_environment()["PATH"]
@@ -635,7 +836,7 @@ def prepare_command_preview(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
         "cwd": str(resolved_cwd.relative_to(_workspace_root())) or ".",
         "timeout_seconds": timeout_seconds,
         "category": category,
-        "allow_network": category in {"python_env_setup", "python_dependency"},
+        "allow_network": category in _NETWORK_COMMAND_CATEGORIES,
         "sandbox": (
             "macos_sandbox_exec" if sys.platform == "darwin"
             else ("linux_bwrap" if is_os_sandbox_supported() else "none")
@@ -648,6 +849,16 @@ def prepare_command_preview(args: dict[str, Any]) -> tuple[dict[str, Any], str]:
             script_names = (f"pre{argv[2]}", argv[2], f"post{argv[2]}")
             script_text = "\n".join(f"{name}: {scripts[name]}" for name in script_names if name in scripts)
             preview["project_script"] = redact_sensitive_text(script_text[:2048]) + ("\n[脚本预览已截断]" if len(script_text) > 2048 else "")
+    elif category == "repro_script":
+        script_arg = normalized[1] if Path(normalized[0]).name == "node" else normalized[2]
+        script_file = (resolved_cwd / script_arg).resolve()
+        rel_path = script_file.relative_to(_workspace_root()).as_posix()
+        raw_content = script_file.read_text(encoding="utf-8", errors="replace")
+        preview["repro_script_path"] = rel_path
+        preview["script_content"] = (
+            redact_sensitive_text(raw_content[:4096])
+            + ("\n[脚本预览已截断]" if len(raw_content) > 4096 else "")
+        )
     return preview, ""
 
 
@@ -738,12 +949,19 @@ def _safe_environment(
     local_paths = [str(local_bin)] if local_bin is not None and local_bin.is_dir() else []
     cargo_bin = Path(home) / ".cargo" / "bin" if home else None
     cargo_paths = [str(cargo_bin)] if cargo_bin is not None and (cargo_bin / "cargo").is_file() else []
-    path_parts = [*extra_bins, *pyenv_paths, *local_paths, *std_bins, *cargo_paths, os.environ.get("PATH", os.defpath)]
+    go_bin = Path(home) / "go" / "bin" if home else None
+    go_paths = [str(go_bin)] if go_bin is not None and go_bin.is_dir() else []
+    path_parts = [*extra_bins, *pyenv_paths, *local_paths, *std_bins, *cargo_paths, *go_paths, os.environ.get("PATH", os.defpath)]
     environment = {"PATH": os.pathsep.join(path_parts), "HOME": home}
     if temp_dir is not None:
         environment["TMPDIR"] = str(temp_dir)
         environment["UV_CACHE_DIR"] = str(temp_dir / "uv-cache")
         environment["PIP_CACHE_DIR"] = str(temp_dir / "pip-cache")
+        environment["NPM_CONFIG_CACHE"] = str(temp_dir / "npm-cache")
+        environment["PNPM_HOME"] = str(temp_dir / "pnpm-home")
+        environment["npm_config_store_dir"] = str(temp_dir / "pnpm-store")
+        environment["XDG_CACHE_HOME"] = str(temp_dir / "xdg-cache")
+        environment["GOCACHE"] = str(temp_dir / "go-cache")
     for name in ("LANG", "LC_ALL", "LC_CTYPE", "TERM"):
         value = os.environ.get(name)
         if value:
@@ -1073,21 +1291,22 @@ def run_command(
     npm 脚本、pytest 测试、Cargo 构建、uv/venv 创建与依赖安装都会在审批后运行；每次运行仍须单独审批。
 
     Args:
-        argv: 参数数组，例如 ["python", "-m", "pytest", "tests", "-q"]、["uv", "venv", ".venv"] 或 ["uv", "sync"]；不要传 shell 字符串。
+        argv: 参数数组，例如 ["python", "-m", "pytest", "tests", "-q"]、["npm", "ci"]、["pnpm", "install", "--frozen-lockfile"]、["go", "test", "./..."] 或 ["python3", ".axu-repro/repro.py"]；不要传 shell 字符串。
         cwd: 当前工作目录内的相对目录，默认项目根目录。
-        timeout_seconds: 超时秒数，范围 1-300，默认 60。
+        timeout_seconds: 超时秒数，默认 60，常规上限 300（大型测试/构建套件可在开发计划 required_commands 中声明并经审批放宽至最高 1800）。
     """
     context = getattr(runtime, "context", None)
     call_id = str(getattr(runtime, "tool_call_id", "") or "")
-    preview, error = prepare_command_preview({
-        "argv": argv, "cwd": cwd, "timeout_seconds": timeout_seconds,
-    })
+    preview, error = prepare_command_preview(
+        {"argv": argv, "cwd": cwd, "timeout_seconds": timeout_seconds},
+        context=context,
+    )
     if error:
         return f"命令未执行：{error}"
 
-    normalized_argv, resolved_cwd, _ = _validate_argv(argv, cwd, timeout_seconds)
+    normalized_argv, resolved_cwd, _ = _validate_argv(argv, cwd, timeout_seconds, context=context)
     category = str(preview.get("category") or "")
-    is_env_setup = category in _ENV_SETUP_CATEGORIES
+    is_non_verification = category in _NON_VERIFICATION_COMMAND_CATEGORIES
     err_message, status, exit_code, output = _run_audited_command(
         context=context,
         call_id=call_id,
@@ -1098,7 +1317,7 @@ def run_command(
         timeout_seconds=timeout_seconds,
         cancel_note="用户取消命令",
         error_prefix="无法启动命令",
-        track_repair=not is_env_setup,
+        track_repair=not is_non_verification,
         allow_network=bool(preview.get("allow_network", False)),
     )
     if err_message is not None:

@@ -26,7 +26,7 @@ from typing import Any, Callable
 import uuid
 
 from .change_tracking import reconcile_copy, snapshot_copy
-from .isolated_copy import EXCLUDED_DIR_NAMES, ISOLATED_ENV_DIRNAME, capture_git_baseline
+from .isolated_copy import EXCLUDED_DIR_NAMES, ISOLATED_ENV_DIRNAME, REPRO_DIRNAME, capture_git_baseline
 from .redaction import redact_sensitive_text, redact_value
 from .verification import compute_code_and_config_digest
 
@@ -36,6 +36,7 @@ from .verification import compute_code_and_config_digest
 
 _SYNC_EXCLUDED_DIRS = EXCLUDED_DIR_NAMES | {
     ISOLATED_ENV_DIRNAME,
+    REPRO_DIRNAME,
     "acceptance-screenshots",
     "dist",
     "build",

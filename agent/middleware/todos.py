@@ -27,10 +27,11 @@ class AcceptanceCriterion(TypedDict):
 
 
 class PlannedCommand(TypedDict):
-    """计划中待审批的检查命令；声明不触发执行。"""
+    """计划中待审批的检查命令；声明不触发执行，timeout_seconds 可用于声明大型套件放宽超时。"""
 
     argv: list[str]
     cwd: str
+    timeout_seconds: NotRequired[int]
 
 
 class ExecutionTodo(TypedDict):
@@ -121,6 +122,10 @@ def _invalid_todo_reason(todos: list[ExecutionTodo]) -> str | None:
                 or not command["argv"] or any(not isinstance(arg, str) or not arg for arg in command["argv"])
                 or not isinstance(command.get("cwd"), str) or not command["cwd"].strip()):
                 return f"步骤 {todo_id} 的检查命令须包含 argv 和 cwd。"
+            if "timeout_seconds" in command and command["timeout_seconds"] is not None:
+                ts = command["timeout_seconds"]
+                if not isinstance(ts, int) or isinstance(ts, bool) or not 1 <= ts <= 1800:
+                    return f"步骤 {todo_id} 的检查命令 timeout_seconds 必须是 1-1800 之间的整数。"
         if not isinstance(todo.get("launch_target", ""), str):
             return f"步骤 {todo_id} 的启动目标必须是文本。"
         if status in {"failed", "skipped"} and not todo.get("reason", "").strip():

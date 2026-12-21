@@ -12,11 +12,11 @@ from pathlib import Path
 import threading
 from typing import Any
 
-from .isolated_copy import EXCLUDED_DIR_NAMES, ISOLATED_ENV_DIRNAME
+from .isolated_copy import EXCLUDED_DIR_NAMES, ISOLATED_ENV_DIRNAME, REPRO_DIRNAME
 from .redaction import redact_sensitive_text
 
 
-_SKIP_DIRS = EXCLUDED_DIR_NAMES | {ISOLATED_ENV_DIRNAME}
+_SKIP_DIRS = EXCLUDED_DIR_NAMES | {ISOLATED_ENV_DIRNAME, REPRO_DIRNAME}
 _SKIP_SUFFIXES = (
     ".sqlite",
     ".sqlite3",
