@@ -420,7 +420,8 @@ def _validate_script_steps(steps: Any) -> tuple[list[dict[str, Any]], str]:
         elif kind == "browser":
             action = str(raw.get("action") or "").strip().lower()
             if action not in allowed_actions:
-                return [], f"步骤 {step_id} 的浏览器动作不支持：{action}。"
+                valid_list = "、".join(sorted(allowed_actions))
+                return [], f"步骤 {step_id} 的浏览器动作不支持：{action}（支持：{valid_list}）。"
             item = dict(raw)
             item.update({"id": step_id, "kind": "browser", "action": action})
             if action == "goto":

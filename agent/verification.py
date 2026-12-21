@@ -444,6 +444,36 @@ def _command_argv_matches(planned_argv: list[str], actual_argv: list[str]) -> bo
     return len(actual) > len(planned) and actual[: len(planned)] == planned
 
 
+_LOCAL_ACCEPTANCE_ONLY_KEYWORDS = (
+    "浏览器",
+    "端到端",
+    "playwright",
+    "e2e",
+    "process_exited",
+    "port_released",
+    "cleanup_complete",
+    "清理状态",
+    "端口释放",
+    "进程退出",
+    "run_local_acceptance",
+    "get /",
+    "post /",
+    "put /",
+    "patch /",
+    "delete /",
+)
+
+
+def _criterion_requires_local_acceptance(criterion: dict[str, Any]) -> bool:
+    """判断单条验收项是否语义上要求受控本地服务/浏览器验收（不能被普通 pytest 替代通过）。"""
+    blob = " ".join([
+        str(criterion.get("precondition") or ""),
+        str(criterion.get("action") or ""),
+        str(criterion.get("expected") or ""),
+    ]).lower()
+    return any(kw in blob for kw in _LOCAL_ACCEPTANCE_ONLY_KEYWORDS)
+
+
 def match_command_to_acceptance_ids(
     todos: list[dict[str, Any]],
     argv: list[str],
@@ -453,12 +483,16 @@ def match_command_to_acceptance_ids(
 
     返回：(匹配列表, 是否为必验/关联了明确验收项)。
     若未匹配到任何显式 required_commands，返回空列表。
+    同一步骤同时挂有普通单测与浏览器/HTTP/清理验收项时，普通单测命令不得把后者标为通过。
     """
     required_map: dict[str, bool] = {}
+    criteria_by_id: dict[str, dict[str, Any]] = {}
     for step in todos:
         for crit in (step.get("acceptance_items") or []):
             if isinstance(crit, dict) and isinstance(crit.get("id"), str) and crit["id"].strip():
-                required_map[crit["id"].strip()] = bool(crit.get("required"))
+                cid = crit["id"].strip()
+                required_map[cid] = bool(crit.get("required"))
+                criteria_by_id[cid] = crit
 
     matches: list[tuple[str, str, bool]] = []
     norm_cwd = _norm_cwd_for_match(cwd)
@@ -484,7 +518,11 @@ def match_command_to_acceptance_ids(
                     acc_ids.append(cid)
         if not acc_ids:
             acc_ids = [f"step:{step_id}" if step_id else "general"]
-        for acc_id in acc_ids:
+        filtered_ids = [
+            cid for cid in acc_ids
+            if not (cid in criteria_by_id and _criterion_requires_local_acceptance(criteria_by_id[cid]))
+        ]
+        for acc_id in filtered_ids:
             matches.append((acc_id, step_id, required_map.get(acc_id, False)))
     return matches, bool(matches)
 

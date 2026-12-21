@@ -106,11 +106,40 @@ def test_validate_start_command_and_paths_security(tmp_path: Path) -> None:
         with pytest.raises(ValueError):
             acc_mod._validate_readiness_path(bad_path)
 
-    # 拒绝非法验收步骤
+    # 拒绝非法验收步骤，且报错须列出合法动作名（如 expect_text）
     _, step_err = acc_mod._validate_script_steps([{"id": "s1", "kind": "http", "method": "TRACE", "path": "/"}])
     assert step_err
-    _, step_err2 = acc_mod._validate_script_steps([{"id": "s2", "kind": "browser", "action": "eval_js"}])
-    assert step_err2
+    _, step_err2 = acc_mod._validate_script_steps([{"id": "s2", "kind": "browser", "action": "assert_text"}])
+    assert "expect_text" in step_err2
+
+
+def test_pytest_cannot_mark_browser_http_or_repro_acceptance_passed() -> None:
+    """回归：同一 s3 步骤混合单测与浏览器/HTTP/清理项时，pytest 不得替后者背书；.axu-repro 兜底识别为非验证命令。"""
+    from agent.middleware.events import _is_non_verification_argv
+    from agent.verification import match_command_to_acceptance_ids
+
+    todos = [
+        {
+            "id": "s3",
+            "content": "运行受控检查与声明式 HTTP+浏览器验收",
+            "required_commands": [{"argv": ["python3", "-m", "pytest", "tests", "-q"], "cwd": "."}],
+            "acceptance_items": [
+                {"id": "a1", "precondition": "服务启动", "action": "GET /health", "expected": "200 ok=true", "required": True},
+                {"id": "a2", "precondition": "服务启动", "action": "GET /api/summary", "expected": "total=3", "required": True},
+                {"id": "a3", "precondition": "页面打开", "action": "浏览器点击 #refreshBtn", "expected": "断言更新", "required": True},
+                {"id": "a4", "precondition": "退出", "action": "核对清理状态", "expected": "process_exited=true, port_released=true", "required": True},
+                {"id": "a5", "precondition": "代码就绪", "action": "运行 pytest tests", "expected": "2 passed", "required": True},
+            ],
+        }
+    ]
+    matches, matched = match_command_to_acceptance_ids(todos, ["python3", "-I", "-m", "pytest", "tests", "-q"], ".")
+    assert matched is True
+    assert [m[0] for m in matches] == ["a5"]
+
+    # 文本兜底缺少 category 时，.axu-repro 与依赖安装仍须识别为非验证命令
+    assert _is_non_verification_argv(["python3", ".axu-repro/repro_empty.py"]) is True
+    assert _is_non_verification_argv(["npm", "ci"]) is True
+    assert _is_non_verification_argv(["python3", "-I", "-m", "pytest", "tests", "-q"]) is False
 
 
 def test_declarative_http_script_acceptance_and_cleanup(tmp_path: Path) -> None:

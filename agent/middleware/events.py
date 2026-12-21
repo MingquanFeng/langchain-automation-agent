@@ -188,6 +188,23 @@ def _repair_error(ctx: object, name: str, args: dict[str, Any]) -> str:
     return ""
 
 
+def _is_non_verification_argv(argv: Any) -> bool:
+    """在 command_result 缺失 category（文本兜底路径）时，仍识别复现脚本与依赖安装命令。"""
+    if not isinstance(argv, list) or not argv:
+        return False
+    parts = [str(x).replace("\\", "/") for x in argv]
+    if any(p.removeprefix("./").startswith(".axu-repro/") or "/.axu-repro/" in p for p in parts):
+        return True
+    head = Path(parts[0]).name.lower() if parts else ""
+    if head in {"npm", "pnpm"} and len(parts) >= 2 and parts[1] in {"ci", "install"}:
+        return True
+    if head == "uv" and len(parts) >= 2 and (parts[1] in {"venv", "sync"} or parts[1:3] == ["pip", "install"]):
+        return True
+    if head.startswith("python") and ("venv" in parts[1:4] or parts[1:4] == ["-m", "pip", "install"] or parts[1:5] == ["-I", "-m", "pip", "install"]):
+        return True
+    return False
+
+
 def _command_result(ctx: object, call_id: str, result: Any) -> dict[str, Any] | None:
     """读取命令工具写入的终态；兼容中间件重试包装后丢失上下文的旧路径。"""
     detail = getattr(ctx, "command_check_details", {}).pop(call_id, None)
@@ -589,6 +606,8 @@ class EventBridgeMiddleware(AgentMiddleware):
                 from ..tools.commands import _NON_VERIFICATION_COMMAND_CATEGORIES
 
                 cmd_category = str(command_result.get("category") or "")
+                eff_argv = command_result.get("argv") or args.get("argv") or []
+                is_non_verify = cmd_category in _NON_VERIFICATION_COMMAND_CATEGORIES or _is_non_verification_argv(eff_argv)
                 self._record_command_acceptance_outcome(
                     ctx, call_id=call_id, args=args, command_result=command_result,
                 )
@@ -596,7 +615,7 @@ class EventBridgeMiddleware(AgentMiddleware):
                 after_d = command_result.get("after_digest") or ""
                 if before_d and after_d and before_d != after_d:
                     self._invalidate_acceptance_after_change(ctx, [])
-                if cmd_category not in _NON_VERIFICATION_COMMAND_CATEGORIES:
+                if not is_non_verify:
                     if cmd_status in {"succeeded", "passed"}:
                         if not (hasattr(ctx, "plan_state") and ctx.plan_state.blocking_acceptance_reasons(after_d)):
                             ctx.pending_verify_after_edit = False
@@ -936,9 +955,11 @@ class EventBridgeMiddleware(AgentMiddleware):
             return
         from ..tools.commands import _NON_VERIFICATION_COMMAND_CATEGORIES
 
+        argv = command_result.get("argv") or args.get("argv") or []
         if str(command_result.get("category") or "") in _NON_VERIFICATION_COMMAND_CATEGORIES:
             return
-        argv = command_result.get("argv") or args.get("argv") or []
+        if _is_non_verification_argv(argv):
+            return
         if not isinstance(argv, list) or not argv:
             return
         cwd = str(command_result.get("cwd") or args.get("cwd") or ".")

@@ -52,7 +52,9 @@ def run_local_acceptance(
         phase: 验收阶段，支持 preflight（仅预检条件）、verify（首次验收）或 reverify（修复后复验）。
         start_command: 可选声明式启动命令数组（如 ["python", "-m", "http.server", "{port}"] 或 ["npm", "run", "dev"]），支持 {port}/{host} 占位符；也可用工作区 `.axu/acceptance.json` 声明。
         readiness_path: 可选就绪探测相对路径（默认声明式为 "/"，FastAPI 为 "/openapi.json"）。
-        script_steps: 当 case="script" 时传入的结构化验收步骤数组（支持 kind="http" 或 kind="browser"）。
+        script_steps: 当 case="script" 时传入的结构化验收步骤数组（最多 40 步）。支持两类步骤：
+            1）kind="http"：method 支持 GET/POST/PUT/PATCH/DELETE，必填 path（以 / 开头），可选 params/json/headers/expect_status/expect_json_contains/expect_text_contains；
+            2）kind="browser"：action 仅支持 goto、click、fill、select、expect_text、expect_visible、expect_hidden、wait_ms、screenshot（注意是 expect_text 不是 assert_text），配合 selector 或 role+name 与 value/path/label。
     """
     ctx = get_current_context()
     check_cancelled(ctx)
@@ -172,6 +174,12 @@ def run_local_acceptance(
             )
             build_and_archive_task_report(store, task_id=dev_task_id, workspace=ws)
 
+    web_result = report.get("web_result")
+    screenshot_paths = (
+        dict(web_result.get("screenshots"))
+        if isinstance(web_result, dict) and isinstance(web_result.get("screenshots"), dict)
+        else {}
+    )
     summary_payload = {
         "passed": report["passed"],
         "blocked": report["blocked"],
@@ -181,7 +189,8 @@ def run_local_acceptance(
         "launch_method": (report.get("preflight") or {}).get("launch_method"),
         "identity": report.get("identity"),
         "api_result": report.get("api_result"),
-        "web_result": report.get("web_result"),
+        "web_result": web_result,
+        "screenshot_paths": screenshot_paths,
         "cleanup": report.get("cleanup"),
     }
     return redact_sensitive_text(json.dumps(summary_payload, ensure_ascii=False, indent=2))
