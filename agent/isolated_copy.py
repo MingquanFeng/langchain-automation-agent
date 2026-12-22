@@ -363,7 +363,21 @@ def capture_git_baseline(source_workspace: Path) -> dict[str, Any]:
 # 4. 创建、核对与清理隔离副本
 # ============================================================
 
-def _default_copy_base_dir() -> Path:
+def _default_copy_base_dir(source_workspace: Path | None = None) -> Path:
+    """确定任务隔离副本的根目录：显式环境变量优先，AXU 桌面测试目录默认落在 ~/Documents/AXU/workcopies。"""
+    override = os.environ.get("AXU_WORKCOPIES_DIR", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    # 桌面开发任务的工作目录位于 ~/Documents/AXU/<项目> 时，将新副本统一放在 ~/Documents/AXU/workcopies，
+    # 避免散落到应用支持目录，同时不影响已存在的历史副本路径（由数据库中的 copy_root 绝对路径继续关联）。
+    if source_workspace is not None:
+        try:
+            source_resolved = source_workspace.expanduser().resolve()
+            axu_root = (Path.home() / "Documents" / "AXU").resolve()
+            if source_resolved != axu_root and source_resolved.is_relative_to(axu_root):
+                return axu_root / "workcopies"
+        except OSError:
+            pass
     if APP_HOME is not None:
         return APP_HOME / "workcopies"
     return Path(tempfile.gettempdir()) / "axu-workcopies"
@@ -523,7 +537,7 @@ def create_isolated_workspace_copy(
         raise ValueError("原工作目录不存在或不是文件夹。")
 
     inherited_rules = rules if rules is not None else load_workspace_rules(source_root)
-    base_dir = Path(copy_base_dir).expanduser().resolve() if copy_base_dir else _default_copy_base_dir().resolve()
+    base_dir = Path(copy_base_dir).expanduser().resolve() if copy_base_dir else _default_copy_base_dir(source_root).resolve()
     if base_dir.is_relative_to(source_root):
         raise ValueError("隔离副本根目录不得位于原工作目录内部。")
     base_dir.mkdir(parents=True, exist_ok=True)

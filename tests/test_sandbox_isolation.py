@@ -432,6 +432,25 @@ def test_source_workspace_write_denied_by_sandbox():
         cleanup_isolated_workspace_copy(copy)
 
 
+def test_default_copy_base_dir_for_axu_workspace(monkeypatch, tmp_path):
+    """桌面开发任务位于 ~/Documents/AXU/<项目> 时，默认副本根目录应在 ~/Documents/AXU/workcopies；显式环境变量优先。"""
+    from agent.isolated_copy import _default_copy_base_dir
+
+    monkeypatch.delenv("AXU_WORKCOPIES_DIR", raising=False)
+    axu_project = Path.home() / "Documents" / "AXU" / "unit-test-project"
+    expected_axu = (Path.home() / "Documents" / "AXU" / "workcopies").resolve()
+    assert _default_copy_base_dir(axu_project).resolve() == expected_axu
+
+    # 非 AXU 目录仍保持原有默认策略，不改变其他工作目录的副本位置。
+    non_axu = tmp_path / "regular-project"
+    assert _default_copy_base_dir(non_axu).resolve() != expected_axu
+
+    # 显式 AXU_WORKCOPIES_DIR 始终拥有最高优先级。
+    custom_dir = tmp_path / "custom-workcopies"
+    monkeypatch.setenv("AXU_WORKCOPIES_DIR", str(custom_dir))
+    assert _default_copy_base_dir(axu_project).resolve() == custom_dir.resolve()
+
+
 def test_p33_unreliable_sandbox_isolation_pauses_with_clear_reason(tmp_path, monkeypatch):
     """P3.3：OS 沙箱不可用时，不得降级为无沙箱执行，必须在命令执行与计划批准时暂停并明确说明原因。"""
     import threading

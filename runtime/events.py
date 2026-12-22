@@ -230,6 +230,7 @@ class ReportVerification(BaseModel):
 
     status: Literal["passed", "failed"]
     path: str | None = None
+    paths: list[str] = Field(default_factory=list)
     checks: dict[str, bool] = Field(default_factory=dict)
     message: str
 

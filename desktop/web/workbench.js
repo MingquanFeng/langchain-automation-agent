@@ -4916,7 +4916,8 @@ async function loadTaskReport(taskId) {
     const accList = document.createElement("ul");
     for (const item of accItems) {
       const li = document.createElement("li");
-      li.textContent = `${item.id} [${item.status}] · 预期：${item.expected || "-"} · 实际：${item.actual || "-"} · 版本：${(item.version?.code_digest || "").slice(0, 12) || "-"}`;
+      const blockSuffix = item.block_reason ? ` · 阻塞：${item.block_reason}` : "";
+      li.textContent = `${item.id} [${item.status}] · 预期：${item.expected || "-"} · 实际：${item.actual || "-"} · 版本：${(item.version?.code_digest || "").slice(0, 12) || "-"}${blockSuffix}`;
       accList.append(li);
     }
     if (!accItems.length) {
@@ -4976,6 +4977,28 @@ async function loadTaskReport(taskId) {
     diffSec.append(diffList);
     taskReportBody.append(diffSec);
 
+    // 计划命令、实际执行命令与退出码（如 python3 -I -m pytest -q），确保交付报告透明展示真实执行参数。
+    const cmds = Array.isArray(rep.commands) ? rep.commands : [];
+    const cmdSec = document.createElement("div");
+    cmdSec.innerHTML = "<strong>命令执行记录</strong>";
+    const cmdList = document.createElement("ul");
+    for (const c of cmds) {
+      const li = document.createElement("li");
+      const actualList = Array.isArray(c.actual_argv) && c.actual_argv.length ? c.actual_argv : c.argv;
+      const actualText = Array.isArray(actualList) ? actualList.join(" ") : String(actualList || "");
+      const plannedList = Array.isArray(c.planned_argv) ? c.planned_argv : [];
+      const plannedPrefix = plannedList.length ? `计划: ${plannedList.join(" ")} | ` : "";
+      li.textContent = `${plannedPrefix}实际: ${actualText} (cwd: ${c.cwd || "."}) · 退出码: ${c.exit_code ?? "-"} · 状态: ${c.status || "-"}`;
+      cmdList.append(li);
+    }
+    if (!cmds.length) {
+      const li = document.createElement("li");
+      li.textContent = "暂无命令执行记录";
+      cmdList.append(li);
+    }
+    cmdSec.append(cmdList);
+    taskReportBody.append(cmdSec);
+
     // Phase 12.1：里程碑与结构化任务笔记（读取失败不阻塞主报告展示）
     const [msResp, notesResp] = await Promise.all([
       serviceFetch(historyPath(`/dev-tasks/${encodeURIComponent(taskId)}/milestones`, "current")).catch(() => null),
@@ -5029,17 +5052,22 @@ async function loadTaskReport(taskId) {
       saveNotesBtn.disabled = true;
       const splitLines = (v) => v.split("\n").map((s) => s.trim()).filter(Boolean);
       try {
+        // serviceFetch 会自动序列化 body 并设置 Content-Type，此处必须传对象，避免二次 JSON.stringify 导致 422。
         const r = await serviceFetch(historyPath(`/dev-tasks/${encodeURIComponent(taskId)}/notes`, "current"), {
           method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
+          body: {
             decisions: splitLines(dec.ta.value),
             contracts: splitLines(con.ta.value),
             pitfalls: splitLines(pit.ta.value),
             replace: true,
-          }),
+          },
         });
         if (!r.ok) throw await apiError(r, "保存任务笔记失败");
+        const saved = await r.json();
+        const savedNotes = saved?.notes || {};
+        dec.ta.value = (Array.isArray(savedNotes.decisions) ? savedNotes.decisions : []).join("\n");
+        con.ta.value = (Array.isArray(savedNotes.contracts) ? savedNotes.contracts : []).join("\n");
+        pit.ta.value = (Array.isArray(savedNotes.pitfalls) ? savedNotes.pitfalls : []).join("\n");
         addNotice(`已保存任务 ${taskId} 的结构化笔记。`);
       } catch (err) {
         addNotice(err.message || "保存任务笔记失败。", true);
@@ -5196,32 +5224,60 @@ if (syncTaskReportButton) syncTaskReportButton.addEventListener("click", async (
     taskBranchNameInput?.focus();
     return;
   }
+  let delivered = false;
   syncTaskReportButton.disabled = true;
   try {
+    // 传递原始对象给 serviceFetch，避免二次 stringify 引发 FastAPI 422。
     const resp = await serviceFetch(historyPath(`/dev-tasks/${encodeURIComponent(taskId)}/sync`, "current"), {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+      body: {
         delivery_mode: deliveryMode,
         branch_name: branchName,
         commit_message: (taskCommitMessageInput?.value || "").trim(),
-      }),
+      },
     });
+    if (!resp.ok) {
+      throw await apiError(resp, deliveryMode === "branch" ? "创建分支并提交失败" : "安全同步失败");
+    }
     const data = await resp.json();
+    delivered = Boolean(data.ok);
     if (data.ok && deliveryMode === "branch") {
-      addNotice(`任务 ${taskId} 已在分支 ${data.branch_name || branchName} 提交（${data.commit_sha || ""}，未 push）。`);
+      const msg = `任务 ${taskId} 已在分支 ${data.branch_name || branchName} 提交（${data.commit_sha || ""}，未 push）。`;
+      if (taskReportStatus) taskReportStatus.textContent = msg;
+      addNotice(msg);
+    } else if (data.ok) {
+      addNotice(`任务 ${taskId} 已安全同步并交付。`);
     } else {
-      addNotice(data.ok ? `任务 ${taskId} 已安全同步并交付。` : `同步受阻：${data.reason || "存在冲突"}`, !data.ok);
+      const errMsg = `交付受阻：${data.reason || "存在冲突或校验未通过"}`;
+      if (taskReportStatus) taskReportStatus.textContent = errMsg;
+      addNotice(errMsg, true);
+    }
+    if (data.ok && taskReportSelect?.selectedOptions?.[0]) {
+      const opt = taskReportSelect.selectedOptions[0];
+      opt.textContent = opt.textContent.replace(/\([^)]*\)\s*$/, `(${syncStateLabels.delivered || "已交付"})`);
     }
     await loadTaskReport(taskId);
+    if (data.ok && deliveryMode === "branch" && taskReportStatus) {
+      taskReportStatus.textContent = `已交付到分支 ${data.branch_name || branchName}（commit ${data.commit_sha || "-"}，未 push）`;
+    }
     if (data.changelog && taskReportBody) {
       const pre = document.createElement("pre");
       pre.style.cssText = "white-space:pre-wrap;font-size:12px;padding:8px;border:1px solid var(--border);border-radius:6px;";
       pre.textContent = data.changelog;
       taskReportBody.prepend(pre);
     }
+    if (!data.ok && taskReportBody && data.reason) {
+      const errBox = document.createElement("div");
+      errBox.style.cssText = "font-size:12px;padding:8px 10px;border:1px solid #fecaca;background:#fef2f2;color:#991b1b;border-radius:6px;";
+      errBox.textContent = `同步/交付失败：${data.reason}`;
+      taskReportBody.prepend(errBox);
+    }
   } catch (error) {
-    addNotice(error.message, true);
-    syncTaskReportButton.disabled = false;
+    const errMsg = error.message || "请求失败";
+    if (taskReportStatus) taskReportStatus.textContent = `交付失败：${errMsg}`;
+    addNotice(errMsg, true);
+  } finally {
+    // 交付成功后保持按钮禁用避免重复提交；仅失败/异常时恢复可点击。
+    syncTaskReportButton.disabled = delivered;
   }
 });

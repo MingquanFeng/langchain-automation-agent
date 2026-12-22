@@ -180,13 +180,19 @@ def reconcile_copy(
     *, root: str | Path, baseline: dict[str, str],
     allowed_paths: set[str], store: Any, task_id: str,
 ) -> dict[str, Any]:
-    """核对副本所有差异及账本末次摘要，未知、未登记和外部改写均阻止交付。"""
+    """核对副本所有差异及账本末次摘要，未知、未登记和外部改写均阻止交付。
+
+    比较仅基于文件内容 SHA-256 摘要，忽略时间戳和复制产生的元数据差异。
+    """
     current = snapshot_copy(root)
     recorded = {row["path"]: row for row in store.list_dev_file_changes(task_id)}
     expected: list[str] = []
     unknown: list[str] = []
+    unknown_details: dict[str, str] = {}
     for path in sorted(baseline.keys() | current.keys()):
-        if baseline.get(path) == current.get(path):
+        base_sha = baseline.get(path)
+        cur_sha = current.get(path)
+        if base_sha == cur_sha:
             continue
         row = recorded.get(path)
         is_approved_tool_write = (
@@ -196,8 +202,23 @@ def reconcile_copy(
         )
         if ((path in allowed_paths or is_approved_tool_write) and row is not None
                 and row["classification"] == "expected"
-                and row["after_sha256"] == current.get(path)):
+                and row["after_sha256"] == cur_sha):
             expected.append(path)
         else:
             unknown.append(path)
-    return {"expected": expected, "unknown": unknown, "deliverable": not unknown}
+            if base_sha is None and row is None:
+                unknown_details[path] = "不在基线中且未登记"
+            elif row is None:
+                unknown_details[path] = "内容摘要与基线不一致且未登记"
+            elif row["classification"] != "expected":
+                unknown_details[path] = f"账本分类为 {row['classification']}"
+            elif row["after_sha256"] != cur_sha:
+                unknown_details[path] = "当前内容摘要与账本末次记录不一致"
+            else:
+                unknown_details[path] = "未在授权写入范围内"
+    return {
+        "expected": expected,
+        "unknown": unknown,
+        "unknown_details": unknown_details,
+        "deliverable": not unknown,
+    }

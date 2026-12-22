@@ -283,6 +283,17 @@ def build_task_recovery_context(
     }
 
 
+def _extract_baseline_hashes(source_baseline: dict[str, Any] | None) -> dict[str, str]:
+    """统一读取持久化副本基线文件摘要：优先使用 file_digests，兼容旧测试夹具中的 file_hashes。"""
+    if not isinstance(source_baseline, dict):
+        return {}
+    digests = source_baseline.get("file_digests")
+    if isinstance(digests, dict) and digests:
+        return dict(digests)
+    hashes = source_baseline.get("file_hashes")
+    return dict(hashes) if isinstance(hashes, dict) else {}
+
+
 def verify_before_reauthorize_resume(
     store: Any,
     *,
@@ -300,7 +311,7 @@ def verify_before_reauthorize_resume(
     source_warnings: list[str] = []
     if source_root and source_root.is_dir() and latest_auth and latest_auth.get("source_baseline"):
         baseline = latest_auth["source_baseline"]
-        baseline_hashes = baseline.get("file_hashes") or {}
+        baseline_hashes = _extract_baseline_hashes(baseline)
         for rel, old_sha in baseline_hashes.items():
             cur_sha = _sha256_file(source_root / rel)
             if cur_sha != old_sha:
@@ -309,7 +320,7 @@ def verify_before_reauthorize_resume(
     copy_reconcile: dict[str, Any] = {"expected": [], "unknown": [], "deliverable": True}
     stale_marked = 0
     if copy_root and copy_root.is_dir():
-        baseline_hashes = (latest_auth or {}).get("source_baseline", {}).get("file_hashes") or {}
+        baseline_hashes = _extract_baseline_hashes((latest_auth or {}).get("source_baseline"))
         allowed = set((latest_auth or {}).get("write_paths") or [])
         if baseline_hashes:
             copy_reconcile = reconcile_copy(
@@ -527,6 +538,7 @@ def _infer_sync_state(
     sync_batches: list[dict[str, Any]],
     acceptance_checks: list[dict[str, Any]],
     explicit_state: str | None = None,
+    plan_acceptance_items: list[dict[str, Any]] | None = None,
 ) -> str:
     if explicit_state:
         return explicit_state
@@ -542,6 +554,19 @@ def _infer_sync_state(
         return "delivered"
     if dev_task.get("delivery_blocked"):
         return "sync_blocked"
+    # 必须核对计划中声明的全部必验项，不能只看已落库的 acceptance_checks 子集，
+    # 否则未执行（not_run）的验收项会被漏掉并误判为“验收通过（待同步）”。
+    if plan_acceptance_items is not None:
+        req_items = [item for item in plan_acceptance_items if item.get("required")]
+        if not req_items:
+            return "not_synced"
+        for item in req_items:
+            if item.get("status") != "passed":
+                return "not_synced"
+            linked = (item.get("evidence") or {}).get("checks") or []
+            if linked and not linked[0].get("effective_passed", True):
+                return "not_synced"
+        return "acceptance_passed"
     req_checks = [c for c in acceptance_checks if c.get("required")]
     if req_checks and all(c.get("status") == "passed" and c.get("effective_passed") for c in req_checks):
         return "acceptance_passed"
@@ -570,11 +595,6 @@ def build_and_archive_task_report(
     issues = store.list_task_issues(task_id, workspace=workspace)
     sync_batches = store.list_sync_batches(task_id=task_id, workspace=workspace)
 
-    resolved_sync_state = _infer_sync_state(dev_task, sync_batches, checks, explicit_state=sync_state)
-    resolved_block_reason = sync_block_reason or (
-        sync_batches[0]["error_message"] if sync_batches and resolved_sync_state == "sync_blocked" else ""
-    ) or (dev_task.get("delivery_block_reason") or "")
-
     # 组装每个验收项的预期、实际、版本与证据
     checks_by_acc: dict[str, list[dict[str, Any]]] = {}
     for chk in checks:
@@ -598,19 +618,28 @@ def build_and_archive_task_report(
             linked_checks = checks_by_acc.get(acc_id, [])
             linked_shots = shots_by_acc.get(acc_id, [])
             latest_check = linked_checks[0] if linked_checks else None
+            chk_status = (latest_check or {}).get("status") or "not_run"
+            chk_digest = (latest_check or {}).get("code_digest") or ""
+            actual_text = (
+                (latest_check or {}).get("summary")
+                or (f"未执行（无验证证据；计划备注：{todo.get('actual_result')}）" if chk_status == "not_run" and todo.get("actual_result") else "未执行")
+            )
             acceptance_items.append({
                 "id": acc_id,
                 "required": bool(item.get("required", True)),
                 "expected": redact_sensitive_text(str(item.get("expected") or "")),
-                "actual": redact_sensitive_text(
-                    (latest_check or {}).get("summary") or str(todo.get("actual_result") or "未执行")
-                ),
+                "actual": redact_sensitive_text(str(actual_text)),
                 "version": {
                     "plan_version": dev_task["plan_version"],
                     "scope_version": dev_task["scope_version"],
-                    "code_digest": (latest_check or {}).get("code_digest") or "",
+                    "code_digest": chk_digest,
                 },
-                "status": (latest_check or {}).get("status") or "not_run",
+                "status": chk_status,
+                "block_reason": (
+                    f"必验项 {acc_id} 尚未通过（当前状态：{chk_status}）。"
+                    if bool(item.get("required", True)) and (chk_status != "passed" or not (latest_check or {}).get("effective_passed"))
+                    else ""
+                ),
                 "evidence": {
                     "checks": linked_checks,
                     "screenshots": [
@@ -646,6 +675,18 @@ def build_and_archive_task_report(
             },
         })
 
+    # 在汇总完计划声明的全部验收项后再推断同步状态，避免未执行必验项被漏判为通过。
+    resolved_sync_state = _infer_sync_state(
+        dev_task,
+        sync_batches,
+        checks,
+        explicit_state=sync_state,
+        plan_acceptance_items=acceptance_items,
+    )
+    resolved_block_reason = sync_block_reason or (
+        sync_batches[0]["error_message"] if sync_batches and resolved_sync_state == "sync_blocked" else ""
+    ) or (dev_task.get("delivery_block_reason") or "")
+
     # 仅保留最后一次有效变更并脱敏
     latest_diff_by_path: dict[str, dict[str, Any]] = {}
     for ch in changes:
@@ -660,17 +701,45 @@ def build_and_archive_task_report(
             "diff": redact_sensitive_text(ch.get("diff") or ""),
         }
 
-    redacted_commands = [
-        {
+    # 匹配计划中的 required_commands，便于交付报告同时展示计划命令、实际命令与退出码。
+    auth_scope = dev_task.get("authorized_scope") or {}
+    planned_cmds = auth_scope.get("required_commands") if isinstance(auth_scope, dict) else []
+    if not isinstance(planned_cmds, list):
+        planned_cmds = []
+
+    def _find_planned_argv(actual_argv: list[str], cmd_cwd: str) -> list[str]:
+        def _strip_iso(tokens: list[str]) -> list[str]:
+            out = list(tokens)
+            if len(out) >= 3 and out[1] == "-I":
+                out.pop(1)
+            return out
+
+        norm_actual = _strip_iso(actual_argv)
+        norm_cwd = "." if cmd_cwd in {"", "./"} else cmd_cwd
+        for item in planned_cmds:
+            if not isinstance(item, dict):
+                continue
+            p_argv = [str(a) for a in (item.get("argv") or [])]
+            p_cwd = str(item.get("cwd") or ".")
+            p_cwd = "." if p_cwd in {"", "./"} else p_cwd
+            if p_argv and p_cwd == norm_cwd and (p_argv == actual_argv or _strip_iso(p_argv) == norm_actual):
+                return [redact_sensitive_text(a) for a in p_argv]
+        return []
+
+    redacted_commands = []
+    for cmd in commands:
+        actual_argv = [redact_sensitive_text(str(a)) for a in cmd["argv"]]
+        planned_argv = _find_planned_argv([str(a) for a in cmd["argv"]], str(cmd["cwd"] or "."))
+        redacted_commands.append({
             "category": cmd["category"],
-            "argv": [redact_sensitive_text(str(a)) for a in cmd["argv"]],
+            "argv": actual_argv,
+            "actual_argv": actual_argv,
+            "planned_argv": planned_argv,
             "cwd": cmd["cwd"],
             "exit_code": cmd["exit_code"],
             "status": cmd["status"],
             "output_summary": redact_sensitive_text(cmd.get("output_summary") or ""),
-        }
-        for cmd in commands
-    ]
+        })
 
     report_payload: dict[str, Any] = redact_value({
         "task_id": task_id,
@@ -893,8 +962,8 @@ def preflight_sync_to_source(
             build_and_archive_task_report(store, task_id=task_id, workspace=workspace, sync_state="sync_blocked", sync_block_reason=reason)
             return {"ok": False, "sync_state": "sync_blocked", "reason": reason, "conflicts": []}
 
-    # 核对副本差异账本
-    baseline = (latest_auth.get("source_baseline") or {}).get("file_hashes") or {}
+    # 核对副本差异账本（统一兼容 file_digests 与 file_hashes，与 review_copy_changes 规则一致）
+    baseline = _extract_baseline_hashes(latest_auth.get("source_baseline"))
     allowed_paths = set(latest_auth.get("write_paths") or [])
     reconcile = reconcile_copy(
         root=copy_root,
@@ -904,7 +973,12 @@ def preflight_sync_to_source(
         task_id=task_id,
     )
     if not reconcile["deliverable"]:
-        reason = f"副本存在未登记或未知变更：{'、'.join(reconcile['unknown'][:5])}"
+        details = reconcile.get("unknown_details") or {}
+        items = [
+            f"{p}（{details[p]}）" if p in details else p
+            for p in reconcile["unknown"][:5]
+        ]
+        reason = f"副本存在未登记或未知变更：{'、'.join(items)}"
         build_and_archive_task_report(store, task_id=task_id, workspace=workspace, sync_state="sync_blocked", sync_block_reason=reason)
         return {"ok": False, "sync_state": "sync_blocked", "reason": reason, "conflicts": []}
 

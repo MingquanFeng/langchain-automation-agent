@@ -474,6 +474,33 @@ def _criterion_requires_local_acceptance(criterion: dict[str, Any]) -> bool:
     return any(kw in blob for kw in _LOCAL_ACCEPTANCE_ONLY_KEYWORDS)
 
 
+def _is_test_command_argv(argv: list[str]) -> bool:
+    """判断命令是否为可用于关联前置实现步骤的测试命令（目前保守限定为 pytest）。"""
+    norm = _normalize_command_argv_for_match(argv)
+    return bool(norm) and norm[0] == "pytest"
+
+
+def _collect_step_acceptance_items(
+    step: dict[str, Any],
+    criteria_by_id: dict[str, dict[str, Any]],
+) -> list[str]:
+    """收集单个步骤声明的验收项 ID（保留顺序并去重）。"""
+    acc_ids = [
+        str(a).strip() for a in (step.get("acceptance_ids") or [])
+        if isinstance(a, str) and a.strip()
+    ]
+    for crit in (step.get("acceptance_items") or []):
+        if isinstance(crit, dict) and isinstance(crit.get("id"), str) and crit["id"].strip():
+            cid = crit["id"].strip()
+            if cid not in acc_ids:
+                acc_ids.append(cid)
+    # 过滤掉语义上要求受控本地服务/浏览器验收的条目，避免普通单测越权替代通过。
+    return [
+        cid for cid in acc_ids
+        if not (cid in criteria_by_id and _criterion_requires_local_acceptance(criteria_by_id[cid]))
+    ]
+
+
 def match_command_to_acceptance_ids(
     todos: list[dict[str, Any]],
     argv: list[str],
@@ -483,11 +510,20 @@ def match_command_to_acceptance_ids(
 
     返回：(匹配列表, 是否为必验/关联了明确验收项)。
     若未匹配到任何显式 required_commands，返回空列表。
-    同一步骤同时挂有普通单测与浏览器/HTTP/清理验收项时，普通单测命令不得把后者标为通过。
+    1. 直接匹配 required_commands 命中的步骤。
+    2. 若命中的是测试命令（pytest），沿 depends_on 回溯无独立 required_commands、
+       无 acceptance_target 且非浏览器/HTTP/清理类的前置步骤，把真实测试结果一并关联到
+       其验收项（避免开发计划将实现与测试拆为 s1/s2/s3 时 a1/a2/a3 永久停留在 not_run）。
     """
     required_map: dict[str, bool] = {}
     criteria_by_id: dict[str, dict[str, Any]] = {}
+    steps_by_id: dict[str, dict[str, Any]] = {}
     for step in todos:
+        if not isinstance(step, dict):
+            continue
+        sid = str(step.get("id") or "").strip()
+        if sid:
+            steps_by_id[sid] = step
         for crit in (step.get("acceptance_items") or []):
             if isinstance(crit, dict) and isinstance(crit.get("id"), str) and crit["id"].strip():
                 cid = crit["id"].strip()
@@ -495,8 +531,19 @@ def match_command_to_acceptance_ids(
                 criteria_by_id[cid] = crit
 
     matches: list[tuple[str, str, bool]] = []
+    seen_acc_ids: set[str] = set()
     norm_cwd = _norm_cwd_for_match(cwd)
+    is_test_cmd = _is_test_command_argv(list(argv))
+
+    def _add_match(acc_id: str, step_id: str) -> None:
+        if acc_id in seen_acc_ids:
+            return
+        seen_acc_ids.add(acc_id)
+        matches.append((acc_id, step_id, required_map.get(acc_id, False)))
+
     for step in todos:
+        if not isinstance(step, dict):
+            continue
         step_id = str(step.get("id") or "").strip()
         cmds = step.get("required_commands") or []
         cmd_hit = any(
@@ -507,23 +554,31 @@ def match_command_to_acceptance_ids(
         )
         if not cmd_hit:
             continue
-        acc_ids = [
-            str(a).strip() for a in (step.get("acceptance_ids") or [])
-            if isinstance(a, str) and a.strip()
-        ]
-        for crit in (step.get("acceptance_items") or []):
-            if isinstance(crit, dict) and isinstance(crit.get("id"), str) and crit["id"].strip():
-                cid = crit["id"].strip()
-                if cid not in acc_ids:
-                    acc_ids.append(cid)
-        if not acc_ids:
-            acc_ids = [f"step:{step_id}" if step_id else "general"]
-        filtered_ids = [
-            cid for cid in acc_ids
-            if not (cid in criteria_by_id and _criterion_requires_local_acceptance(criteria_by_id[cid]))
-        ]
-        for acc_id in filtered_ids:
-            matches.append((acc_id, step_id, required_map.get(acc_id, False)))
+        direct_ids = _collect_step_acceptance_items(step, criteria_by_id)
+        if not direct_ids and not (step.get("acceptance_ids") or step.get("acceptance_items")):
+            direct_ids = [f"step:{step_id}" if step_id else "general"]
+        for acc_id in direct_ids:
+            _add_match(acc_id, step_id)
+
+        # 保守回溯 depends_on 前置实现步骤：仅在 pytest 命令命中时生效，且跳过自带命令或本地验收步骤。
+        if is_test_cmd:
+            stack = [str(d).strip() for d in (step.get("depends_on") or []) if isinstance(d, str) and d.strip()]
+            visited: set[str] = {step_id} if step_id else set()
+            while stack:
+                dep_id = stack.pop()
+                if dep_id in visited:
+                    continue
+                visited.add(dep_id)
+                dep_step = steps_by_id.get(dep_id)
+                if dep_step is None:
+                    continue
+                for next_dep in (dep_step.get("depends_on") or []):
+                    if isinstance(next_dep, str) and next_dep.strip():
+                        stack.append(next_dep.strip())
+                if dep_step.get("required_commands") or str(dep_step.get("acceptance_target") or "").strip():
+                    continue
+                for acc_id in _collect_step_acceptance_items(dep_step, criteria_by_id):
+                    _add_match(acc_id, dep_id)
     return matches, bool(matches)
 
 

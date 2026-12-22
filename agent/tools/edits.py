@@ -290,8 +290,24 @@ def _backup_path(backup_id: str) -> Path | None:
     return BACKUP_DIR / f"{backup_id}.json"
 
 
-def _load_backup(backup_id: str) -> tuple[dict[str, Any] | None, str]:
-    """读取并校验备份元数据、工作区归属和内容摘要。"""
+def _norm_workspace_key(path: str | Path) -> str:
+    """把工作目录路径规范化为可比对的字符串键，兼容符号链接与尾斜杠差异。"""
+    try:
+        return str(Path(path).expanduser().resolve())
+    except OSError:
+        return str(path)
+
+
+def _load_backup(
+    backup_id: str,
+    *,
+    allowed_workspaces: tuple[str | Path, ...] | list[str | Path] | set[str | Path] | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """读取并校验备份元数据、工作区归属和内容摘要。
+
+    除当前 `files_mod.workspace_root()` 外，仅额外放行调用方明确传入、已核验属于
+    当前任务的合法副本目录（`allowed_workspaces`）；跨工作目录或无关副本的备份仍会被拦截。
+    """
     path = _backup_path(backup_id)
     if path is None:
         return None, "backup_id 格式无效。请先调用 list_file_backups 获取可用 ID。"
@@ -305,8 +321,18 @@ def _load_backup(backup_id: str) -> tuple[dict[str, Any] | None, str]:
         return None, f"无法读取备份 {backup_id}：{type(exc).__name__}: {exc}"
     if not isinstance(record, dict):
         return None, f"备份 {backup_id} 格式无效。"
-    if record.get("workspace") != str(files_mod.workspace_root()):
-        return None, "该备份属于另一个工作目录，不能恢复到当前工作目录。"
+    current_ws = files_mod.workspace_root()
+    allowed_keys = {_norm_workspace_key(current_ws)}
+    if allowed_workspaces:
+        for ws in allowed_workspaces:
+            if ws:
+                allowed_keys.add(_norm_workspace_key(ws))
+    backup_ws = record.get("workspace")
+    if not isinstance(backup_ws, str) or not backup_ws or _norm_workspace_key(backup_ws) not in allowed_keys:
+        return None, (
+            f"该备份属于另一个工作目录（备份目录：{backup_ws or '未知'}，"
+            f"当前目录：{current_ws}），不能恢复到当前工作目录。"
+        )
     content = record.get("content")
     relative = record.get("path")
     if not isinstance(content, str) or not isinstance(relative, str):

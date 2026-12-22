@@ -191,3 +191,54 @@ def test_general_write_verifier_checks_docx_and_xlsx(sandbox):
     bad_xlsx = v_xlsx.verify()
     assert bad_xlsx is not None and bad_xlsx.status == "failed"
     assert bad_xlsx.checks["targets_verified"] is False
+
+
+def test_general_write_verifier_collects_all_verified_paths(sandbox):
+    workspace, _ = sandbox
+    write_docx.invoke({"path": "out/a.docx", "markdown": "# 文档 A"})
+    write_xlsx.invoke({"path": "out/b.xlsx", "sheets": [{"name": "S1", "headers": ["K"], "rows": [["v"]]}]})
+
+    verifier = create_output_verifier(str(workspace), "生成 out/a.docx 和 out/b.xlsx")
+    assert isinstance(verifier, GeneralWriteVerifier)
+    _observe(verifier, "write_docx", "out/a.docx", "c1")
+    _observe(verifier, "write_xlsx", "out/b.xlsx", "c2")
+    _observe(verifier, "write_docx", "out/a.docx", "c3")  # 重复写入应去重
+
+    res = verifier.verify()
+    assert res is not None and res.status == "passed"
+    assert res.paths == [
+        str((workspace / "out/a.docx").resolve()),
+        str((workspace / "out/b.xlsx").resolve()),
+    ]
+    assert res.path == str((workspace / "out/a.docx").resolve())
+
+
+def test_write_docx_embeds_svg_chart_and_blocks_traversal(sandbox):
+    workspace, _ = sandbox
+    svg_dir = workspace / "charts"
+    svg_dir.mkdir()
+    (svg_dir / "sales.svg").write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="160">'
+        '<rect width="320" height="160" fill="#f8fafc"/>'
+        '<rect x="40" y="60" width="60" height="80" fill="#2563eb"/>'
+        '<text x="40" y="36" fill="#0f172a">Sales</text></svg>',
+        encoding="utf-8",
+    )
+    md = "\n".join([
+        "# 图表报告",
+        "",
+        "![销售柱状图](charts/sales.svg)",
+        "",
+        "![越界图片](../outside.svg)",
+    ])
+    res = write_docx.invoke({"path": "reports/with_chart.docx", "markdown": md})
+    assert "图片 1" in res
+    target = workspace / "reports/with_chart.docx"
+    with zipfile.ZipFile(target) as zf:
+        media = [n for n in zf.namelist() if n.startswith("word/media/")]
+    assert len(media) == 1
+    assert media[0].lower().endswith(".png")
+    payload = json.loads(read_docx.invoke({"path": "reports/with_chart.docx"}))
+    joined = "\n".join(payload["paragraphs"])
+    assert "销售柱状图" in joined
+    assert "图片未嵌入：越界图片" in joined

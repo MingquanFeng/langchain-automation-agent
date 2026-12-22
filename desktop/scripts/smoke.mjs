@@ -87,7 +87,17 @@ def handle_route(route):
         elif p == "/dev-tasks/task-smoke/milestones":
             body = {"items": [{"id": "m1", "title": "首期里程碑", "status": "verified", "summary": "已完成"}]}
         elif p == "/dev-tasks/task-smoke/notes":
-            body = {"notes": {"decisions": ["保留现有 API"], "contracts": ["返回 JSON"], "pitfalls": []}}
+            if route.request.method == "PUT":
+                payload = json.loads(route.request.post_data or "{}")
+                assert isinstance(payload, dict), f"PUT /notes body must be JSON object, got {type(payload)}"
+                body = {"task_id": "task-smoke", "notes": {k: payload.get(k) or [] for k in ("decisions", "contracts", "pitfalls")}}
+            else:
+                body = {"notes": {"decisions": ["保留现有 API"], "contracts": ["返回 JSON"], "pitfalls": []}}
+        elif p == "/dev-tasks/task-smoke/sync":
+            payload = json.loads(route.request.post_data or "{}")
+            assert isinstance(payload, dict), f"POST /sync body must be JSON object, got {type(payload)}"
+            assert payload.get("delivery_mode") == "branch"
+            body = {"ok": True, "delivery_mode": "branch", "branch_name": payload.get("branch_name"), "commit_sha": "abc1234", "changelog": "mock changelog"}
         else:
             body = {"items": [], "threads": [], "ok": True}
         route.fulfill(status=200, content_type="application/json", body=json.dumps(body, ensure_ascii=False))
@@ -138,6 +148,14 @@ try:
         body_text = page.locator("#taskReportBody").inner_text()
         assert "里程碑进度" in body_text, "milestones section missing"
         assert "结构化任务笔记" in body_text, "notes section missing"
+        page.locator("button:has-text('保存任务笔记')").click()
+        page.wait_for_timeout(120)
+        page.fill("#taskBranchNameInput", "feat/smoke-branch")
+        page.fill("#taskCommitMessageInput", "feat: smoke test")
+        page.locator("#syncTaskReportButton").click()
+        page.wait_for_timeout(150)
+        status_text = page.locator("#taskReportStatus").inner_text()
+        assert "feat/smoke-branch" in status_text and "abc1234" in status_text, f"unexpected status: {status_text}"
         browser.close()
 finally:
     httpd.shutdown()

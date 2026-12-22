@@ -697,7 +697,7 @@ def test_baseline_warnings_check_isolated_copy_root_before_source(isolated_store
     )
     monkeypatch.setattr(
         edits_mod, "_load_backup",
-        lambda bid: ({"path": "static/app.js", "after": "console.log(2);\n"}, None),
+        lambda bid, **_kwargs: ({"path": "static/app.js", "after": "console.log(2);\n"}, None),
     )
 
     warnings = isolated_store.get_run_baseline_warnings(run_id, workspace=ws)

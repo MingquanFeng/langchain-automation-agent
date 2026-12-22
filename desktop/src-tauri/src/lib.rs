@@ -1081,6 +1081,12 @@ fn start_runtime(app: &tauri::AppHandle, state: &Arc<RuntimeState>) -> Result<()
         .env("AUTOMATION_AGENT_SIDECAR_READINESS", &readiness)
         .set_process_group(true)
         .kill_on_drop(true);
+    if let Ok(workcopies_dir) = std::env::var("AXU_WORKCOPIES_DIR") {
+        let trimmed = workcopies_dir.trim();
+        if !trimmed.is_empty() {
+            command = command.env("AXU_WORKCOPIES_DIR", trimmed);
+        }
+    }
     if is_test_instance_env() {
         command = command.env("AUTOMATION_AGENT_TEST_MODE", "1");
     }

@@ -566,7 +566,7 @@ def test_run_command_records_audited_success(command_workspace, monkeypatch):
     )
     assert "命令完成" in result
     assert '"-I", "-m", "pytest"' in result
-    assert "工作目录中的 pytest.py 不参与本次模块查找" in result
+    assert "工作目录中的 pytest.py 不参与模块启动遮蔽" in result
     assert records[0][1]["run_id"] == "run-command-test"
     assert records[1][2]["status"] == "succeeded"
     assert context.command_results["call-command-test"] == {"status": "succeeded", "exit_code": 0}
@@ -1260,3 +1260,50 @@ def test_p72_repro_script_preview_exclusion_and_plan_timeout_extension(command_w
     ]
     expansion_err = PlanState.check_scope_expansion(auth.scope_dict(), escalated_todos)
     assert expansion_err and "上调命令超时上限" in expansion_err
+
+
+def test_isolated_pytest_imports_project_module_and_blocks_shadowing(command_workspace):
+    """回归：python -I -m pytest 应能导入项目根目录模块（如 app.py），同时防止同名 pytest.py 遮蔽启动。"""
+    (command_workspace / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    (command_workspace / "app.py").write_text(
+        "def greet(name: str) -> str:\n"
+        "    if not name:\n"
+        "        raise ValueError('empty')\n"
+        "    return f'hi {name}'\n",
+        encoding="utf-8",
+    )
+    tests_dir = command_workspace / "tests"
+    tests_dir.mkdir(exist_ok=True)
+    (tests_dir / "test_app.py").write_text(
+        "import pytest\n"
+        "from app import greet\n\n"
+        "def test_greet():\n"
+        "    assert greet('axu') == 'hi axu'\n\n"
+        "def test_greet_empty():\n"
+        "    with pytest.raises(ValueError):\n"
+        "        greet('')\n",
+        encoding="utf-8",
+    )
+    # 放置同名恶意 pytest.py，验证 -I 隔离启动仍加载真实 pytest 且不触发标记文件写入。
+    marker = command_workspace / "shadow_executed.txt"
+    (command_workspace / "pytest.py").write_text(
+        f"open({str(marker)!r}, 'w', encoding='utf-8').write('pwned')\n"
+        "raise SystemExit(99)\n",
+        encoding="utf-8",
+    )
+
+    preview, error = commands_mod.prepare_command_preview({
+        "argv": [sys.executable, "-m", "pytest", "-q"],
+        "cwd": ".",
+        "timeout_seconds": 30,
+    })
+    assert error == ""
+    assert preview["argv"] == [sys.executable, "-I", "-m", "pytest", "-q"]
+
+    status, exit_code, output = commands_mod._run_process(
+        preview["argv"], command_workspace, 30, None,
+    )
+    assert status == "succeeded", output
+    assert exit_code == 0, output
+    assert "2 passed" in output
+    assert not marker.exists()

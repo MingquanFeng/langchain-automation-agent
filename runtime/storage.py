@@ -1994,12 +1994,41 @@ class RuntimeStore:
             return []
 
         copy_root_dir: Path | None = None
+        allowed_copy_roots: list[str] = []
         task = self.get_dev_task_for_run(run_id, workspace=workspace)
         if task is not None:
             latest_auth = self.get_latest_plan_authorization(task["task_id"], workspace=workspace)
             raw_copy_root = (latest_auth or {}).get("copy_root") or ""
-            if raw_copy_root and Path(raw_copy_root).is_dir():
-                copy_root_dir = Path(raw_copy_root)
+            if raw_copy_root:
+                allowed_copy_roots.append(raw_copy_root)
+                if Path(raw_copy_root).is_dir():
+                    copy_root_dir = Path(raw_copy_root)
+            # 仅收集绑定到当前 task_id 且属于同一原工作目录的授权副本，避免跨任务/跨项目误放行备份。
+            with self._connect() as connection:
+                if workspace:
+                    copy_rows = connection.execute(
+                        """
+                        SELECT copy_root FROM plan_authorizations
+                        WHERE task_id = ? AND workspace = ? AND copy_root != ''
+                        ORDER BY approved_at DESC
+                        """,
+                        (task["task_id"], workspace),
+                    ).fetchall()
+                else:
+                    copy_rows = connection.execute(
+                        """
+                        SELECT copy_root FROM plan_authorizations
+                        WHERE task_id = ? AND copy_root != ''
+                        ORDER BY approved_at DESC
+                        """,
+                        (task["task_id"],),
+                    ).fetchall()
+            for r in copy_rows:
+                val = str(r["copy_root"] or "")
+                if val and val not in allowed_copy_roots:
+                    allowed_copy_roots.append(val)
+                if copy_root_dir is None and val and Path(val).is_dir():
+                    copy_root_dir = Path(val)
 
         warnings: list[dict] = []
         ctx_mgr = workspace_scope(Path(workspace)) if workspace else None
@@ -2007,7 +2036,7 @@ class RuntimeStore:
             ctx_mgr.__enter__()
         try:
             for bid in backup_ids:
-                record, err = _load_backup(bid)
+                record, err = _load_backup(bid, allowed_workspaces=allowed_copy_roots)
                 if record is None:
                     warnings.append({"backup_id": bid, "path": "", "reason": err or "无法读取备份基线"})
                     continue

@@ -464,8 +464,10 @@ def _validate_argv(
     """校验结构化命令并返回规范化 argv、cwd 与命令类别。"""
     if not isinstance(argv, list) or not argv or any(not isinstance(item, str) or not item for item in argv):
         raise CommandValidationError("argv 必须是非空字符串数组，不能传 Shell 命令文本。")
-    if len(argv) > 32 or any("\x00" in item or "\n" in item or "\r" in item for item in argv):
-        raise CommandValidationError("命令参数过长或包含不允许的控制字符。")
+    if len(argv) > 32:
+        raise CommandValidationError("命令参数数量超过上限（最多 32 个）；请复用已有测试命令（如 python3 -m pytest -q）。")
+    if any("\x00" in item or "\n" in item or "\r" in item for item in argv):
+        raise CommandValidationError("命令参数包含不允许的控制字符（空字符或换行）；请勿在 argv 中内嵌多行脚本，请直接运行 pytest 或 .axu-repro/*.py。")
     max_timeout = _effective_max_timeout_seconds(argv, cwd, context)
     if not isinstance(timeout_seconds, int) or isinstance(timeout_seconds, bool) or not 1 <= timeout_seconds <= max_timeout:
         raise CommandValidationError(f"timeout_seconds 必须在 1-{max_timeout} 秒之间。")
@@ -1035,6 +1037,26 @@ def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
             pass
 
 
+# 在 Python -I 隔离模式下先完成 os/sys/pytest 的安全加载，再把项目根目录和当前工作目录
+# 追加到 sys.path 末尾（使用 append 而非 insert(0)，避免项目同名文件遮蔽标准库或 pytest）。
+_PYTEST_ISOLATED_BOOTSTRAP = (
+    "import os, sys, pytest; "
+    "roots = [os.environ.get('AXU_PROJECT_ROOT', ''), os.getcwd()]; "
+    "[sys.path.append(p) for p in roots if p and os.path.isdir(p) and p not in sys.path]; "
+    "raise SystemExit(pytest.main(sys.argv[1:]))"
+)
+
+
+def _effective_subprocess_argv(argv: list[str], cwd: Path, workspace_root: Path) -> tuple[list[str], dict[str, str]]:
+    """把 `python -I -m pytest ...` 转为安全隔离引导参数，并返回需注入的额外环境变量。"""
+    if len(argv) >= 4 and argv[1:4] == ["-I", "-m", "pytest"]:
+        return (
+            [argv[0], "-I", "-c", _PYTEST_ISOLATED_BOOTSTRAP, *argv[4:]],
+            {"AXU_PROJECT_ROOT": str(workspace_root)},
+        )
+    return list(argv), {}
+
+
 def _run_process(
     argv: list[str],
     cwd: Path,
@@ -1061,9 +1083,11 @@ def _run_process(
         deny_write_paths.append(Path(isolated_copy.source_workspace))
 
     with sandbox_temp_dir("axu-cmd-") as temp_dir:
+        ws_root = _workspace_root()
+        effective_argv, extra_env = _effective_subprocess_argv(argv, cwd, ws_root)
         sandbox_argv, sandbox_active = wrap_command_for_sandbox(
-            argv,
-            workspace=_workspace_root(),
+            effective_argv,
+            workspace=ws_root,
             temp_dir=temp_dir,
             allow_network=_COMMAND_ALLOW_NETWORK.get(),
             deny_write_paths=deny_write_paths,
@@ -1075,10 +1099,13 @@ def _run_process(
                 if context.pause_event is not None:
                     context.pause_event.set()
             raise TaskPausedError(reason)
+        proc_env = _safe_environment(temp_dir=temp_dir, runtime_env=runtime_env)
+        if extra_env:
+            proc_env.update(extra_env)
         process = subprocess.Popen(
             sandbox_argv,
             cwd=cwd,
-            env=_safe_environment(temp_dir=temp_dir, runtime_env=runtime_env),
+            env=proc_env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -1376,7 +1403,7 @@ def run_command(
     execution = json.dumps(preview["argv"], ensure_ascii=False)
     isolation = (
         "\n隔离说明：Python -I 忽略当前目录、PYTHONPATH 和用户 site-packages；"
-        "工作目录中的 pytest.py 不参与本次模块查找。"
+        "工作目录中的 pytest.py 不参与模块启动遮蔽（pytest 启动后已将项目根目录安全追加到 sys.path 末尾）。"
         if "-I" in normalized_argv else ""
     )
     formatted_output = _summarize_command_output(output)

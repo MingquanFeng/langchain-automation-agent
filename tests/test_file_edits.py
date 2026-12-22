@@ -561,6 +561,23 @@ def test_backup_ids_and_workspace_ownership_are_validated(edit_workspace, monkey
     )
     assert "另一个工作目录" in wrong_workspace.error
 
+    # 合法的任务副本归属（allowed_workspaces）应允许读取该备份。
+    allowed_record, allowed_err = edits_mod._load_backup(
+        backup_id, allowed_workspaces=[workspace],
+    )
+    assert allowed_err == ""
+    assert allowed_record is not None
+    assert allowed_record["backup_id"] == backup_id
+
+    # 无关副本目录即使出现在 allowed_workspaces 中，也不能放行其他项目的备份。
+    unrelated_copy = tmp_path / "unrelated-copy"
+    unrelated_copy.mkdir()
+    denied_record, denied_err = edits_mod._load_backup(
+        backup_id, allowed_workspaces=[unrelated_copy],
+    )
+    assert denied_record is None
+    assert "另一个工作目录" in denied_err
+
 
 def test_backup_pruning_keeps_other_workspace_records(edit_workspace, tmp_path):
     """一个项目超过备份上限时，只删除本项目最旧备份。"""

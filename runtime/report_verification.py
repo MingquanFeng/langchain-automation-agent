@@ -491,6 +491,7 @@ class GeneralWriteVerifier:
             "targets_verified": False,
         }
         primary_path: Path | None = None
+        verified_paths: list[str] = []
         if self.succeeded_ops:
             all_ok = True
             for name, args in self.succeeded_ops:
@@ -499,6 +500,9 @@ class GeneralWriteVerifier:
                     all_ok = False
                 elif file_path is not None and file_path.is_file():
                     primary_path = file_path
+                    resolved_str = str(file_path.resolve())
+                    if resolved_str not in verified_paths:
+                        verified_paths.append(resolved_str)
             checks["targets_verified"] = all_ok
         passed = checks["write_executed"] and checks["targets_verified"]
         if passed:
@@ -510,6 +514,7 @@ class GeneralWriteVerifier:
         return ReportVerification(
             status="passed" if passed else "failed",
             path=str(primary_path) if primary_path is not None else None,
+            paths=verified_paths if passed else [],
             checks=checks,
             message=message,
         )

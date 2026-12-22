@@ -1218,9 +1218,47 @@ _INLINE_MD_RE = re.compile(r"(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _ORDERED_LIST_RE = re.compile(r"^\d+[.)]\s+(.*)$")
 _TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$")
+_IMAGE_MD_RE = re.compile(r"^!\[([^\]]*)\]\(([^)]+)\)$")
 _XLSX_FORBIDDEN_SHEET_RE = re.compile(r"[\\/?*\[\]:]")
 MAX_OFFICE_SHEETS = 20
 MAX_OFFICE_ROWS_PER_SHEET = 5000
+
+
+def _svg_to_png_bytes(svg_path: Path) -> bytes | None:
+    """将工作区内的 SVG 图表转为 PNG 字节（优先 rsvg-convert，macOS 回退 qlmanage）。"""
+    import subprocess
+    import tempfile
+
+    rsvg = shutil.which("rsvg-convert")
+    if rsvg:
+        try:
+            proc = subprocess.run(
+                [rsvg, "-f", "png", "-w", "1200", str(svg_path)],
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                return proc.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    qlmanage = "/usr/bin/qlmanage" if Path("/usr/bin/qlmanage").is_file() else shutil.which("qlmanage")
+    if qlmanage:
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                proc = subprocess.run(
+                    [qlmanage, "-t", "-s", "1200", "-o", tmp_dir, str(svg_path)],
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
+                png_file = Path(tmp_dir) / f"{svg_path.name}.png"
+                if proc.returncode == 0 and png_file.is_file():
+                    return png_file.read_bytes()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return None
 
 
 def _add_markdown_runs(paragraph: Any, text: str) -> None:
@@ -1296,11 +1334,43 @@ def write_docx(path: str, markdown: str) -> str:
     para_count = 0
     table_count = 0
     list_count = 0
+    image_count = 0
 
     while i < len(lines):
         raw_line = lines[i]
         stripped = raw_line.strip()
         if not stripped:
+            i += 1
+            continue
+
+        # 图片 / SVG 图表嵌入（仅允许工作区内安全文件，SVG 自动转 PNG）
+        im = _IMAGE_MD_RE.match(stripped)
+        if im:
+            alt_text = im.group(1).strip()
+            img_ref = im.group(2).strip()
+            img_target, img_err = _resolve_source_file(img_ref, "嵌入")
+            if img_target is not None:
+                from docx.shared import Inches
+
+                suffix = img_target.suffix.lower()
+                img_bytes: bytes | None = None
+                if suffix == ".svg":
+                    img_bytes = _svg_to_png_bytes(img_target)
+                elif suffix in {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"}:
+                    img_bytes = img_target.read_bytes()
+                if img_bytes:
+                    doc.add_picture(io.BytesIO(img_bytes), width=Inches(5.5))
+                    if alt_text:
+                        cap = doc.add_paragraph(alt_text)
+                        if cap.runs:
+                            cap.runs[0].italic = True
+                    image_count += 1
+                    i += 1
+                    continue
+            fallback_p = doc.add_paragraph(f"[图片未嵌入：{alt_text or img_ref}（{img_err or '不支持或转换失败'}）]")
+            if fallback_p.runs:
+                fallback_p.runs[0].italic = True
+            para_count += 1
             i += 1
             continue
 
@@ -1385,7 +1455,7 @@ def write_docx(path: str, markdown: str) -> str:
     rel = target.relative_to(workspace_root())
     return (
         f"已生成 Word 文档 {rel}（{len(data)} 字节，"
-        f"标题 {heading_count}，段落 {para_count}，列表 {list_count}，表格 {table_count}）；"
+        f"标题 {heading_count}，段落 {para_count}，列表 {list_count}，表格 {table_count}，图片 {image_count}）；"
         f"绝对路径：{target}"
     )
 

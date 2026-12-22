@@ -972,7 +972,17 @@ class EventBridgeMiddleware(AgentMiddleware):
         if not code_digest:
             ws = getattr(getattr(ctx, "isolated_copy", None), "copy_root", None) or getattr(ctx, "workspace", None)
             code_digest, _ = compute_code_and_config_digest(ws)
-        summary = str(command_result.get("reason") or output[:300])
+        summary = str(command_result.get("reason") or "")
+        if not summary:
+            # 优先提取 pytest/测试末尾汇总行（避免把 warnings summary 噪声塞进验收项实际结果）
+            lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
+            picked = [
+                ln for ln in lines
+                if (" passed" in ln or " failed" in ln or " error" in ln or " skipped" in ln)
+                and not ln.startswith("===")
+                and "warnings summary" not in ln.lower()
+            ]
+            summary = picked[-1][:300] if picked else output[:300]
 
         todos = ctx.plan_state.snapshot().get("todos", [])
         matches, matched = match_command_to_acceptance_ids(todos, argv, cwd)
