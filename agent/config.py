@@ -534,9 +534,60 @@ class RuntimeConfig:
         default_factory=lambda: max(0, int(_env("MAX_RUN_DURATION_SECONDS", "0")))
     )
 
+    # Phase 10：上下文预算与摘要阈值（默认值与既有常量保持一致）。
+    context_input_budget: int = field(
+        default_factory=lambda: max(2000, int(_env("CONTEXT_INPUT_BUDGET", "18000")))
+    )
+    recent_history_budget: int = field(
+        default_factory=lambda: max(1000, int(_env("RECENT_HISTORY_BUDGET", "8000")))
+    )
+    summary_max_chars: int = field(
+        default_factory=lambda: max(200, int(_env("SUMMARY_MAX_CHARS", "1800")))
+    )
+    # Phase 10：用户禁用的工具组（只收窄不越权，逗号分隔，如 "web,chart"）。
+    disabled_tool_groups: tuple[str, ...] = field(
+        default_factory=lambda: tuple(
+            g.strip().lower() for g in _env("DISABLED_TOOL_GROUPS", "").split(",") if g.strip()
+        )
+    )
+
+
+TOOL_GROUPS: dict[str, frozenset[str]] = {
+    "office": frozenset({"read_docx", "read_xlsx", "read_pdf"}),
+    "ocr": frozenset({"ocr_document"}),
+    "chart": frozenset({"generate_chart"}),
+    "web": frozenset({"web_search", "fetch_web_page", "github_source", "deepwiki_structure", "deepwiki_question"}),
+    "notify": frozenset({"notify", "notify_summary"}),
+    "file_mgmt": frozenset({
+        "copy_file", "move_file", "delete_file", "copy_directory", "move_directory", "delete_directory",
+    }),
+    "mcp": frozenset({"install_skill", "configure_mcp_server", "call_mcp_tool", "read_mcp_resource", "get_mcp_prompt"}),
+}
+
+
+def disabled_tool_names() -> frozenset[str]:
+    """返回当前在设置中心禁用的全部工具名集合（只收窄不越权）。"""
+    names: set[str] = set()
+    for group in getattr(RUNTIME, "disabled_tool_groups", ()):
+        names.update(TOOL_GROUPS.get(group.strip().lower(), ()))
+    return frozenset(names)
+
+
+def reload_runtime_config() -> RuntimeConfig:
+    """从 .env 重新加载 RUNTIME 配置并原地刷新全局单例。"""
+    if APP_HOME is None:
+        load_dotenv(override=True)
+    else:
+        APP_HOME.mkdir(parents=True, exist_ok=True)
+        load_dotenv(dotenv_path=APP_HOME / ".env", override=True)
+    fresh = RuntimeConfig()
+    for field_name in RuntimeConfig.__dataclass_fields__:
+        object.__setattr__(RUNTIME, field_name, getattr(fresh, field_name))
+    return RUNTIME
+
 
 def reload_model_config() -> ModelConfig:
-    """从 .env 与系统凭据重新加载模型配置，并原地刷新全局 MODEL 与 FAST_MODEL。"""
+    """从 .env 与系统凭据重新加载模型配置，并原地刷新全局 MODEL、FAST_MODEL 与 RUNTIME。"""
     if APP_HOME is None:
         load_dotenv(override=True)
     else:
@@ -548,6 +599,7 @@ def reload_model_config() -> ModelConfig:
     fresh_fast = _load_fast_model_config()
     for field_name in ModelConfig.__dataclass_fields__:
         object.__setattr__(FAST_MODEL, field_name, getattr(fresh_fast, field_name))
+    reload_runtime_config()
     return MODEL
 
 

@@ -316,6 +316,133 @@ def open_preview_route(payload: dict[str, Any] | None = Body(default=None)) -> d
     return {"opened": bool(opened), "url": raw_url}
 
 
+def _env_file_path() -> Path:
+    from agent.config import APP_HOME
+
+    return (APP_HOME / ".env") if APP_HOME is not None else (Path(__file__).resolve().parent.parent / ".env")
+
+
+def _update_env_file(updates: dict[str, str]) -> None:
+    """原子更新 .env 中指定键，保留未涉及的现有配置（含 API Key）。"""
+    import os
+
+    env_path = _env_file_path()
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.is_file() else []
+    remaining = dict(updates)
+    out: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if "=" in stripped and not stripped.startswith("#"):
+            key = stripped.split("=", 1)[0].strip()
+            if key in remaining:
+                out.append(f"{key}={remaining.pop(key)}")
+                continue
+        out.append(line)
+    for key, val in remaining.items():
+        out.append(f"{key}={val}")
+    tmp = env_path.with_name(f".env.{os.getpid()}.tmp")
+    tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
+    os.replace(tmp, env_path)
+
+
+@app.get("/settings/runtime")
+def get_runtime_settings_route() -> dict[str, Any]:
+    """Phase 10：返回当前运行时预算、上下文阈值与工具组启用状态。"""
+    from agent.config import TOOL_GROUPS
+
+    return {
+        "max_model_calls": RUNTIME.max_model_calls,
+        "max_run_tokens": RUNTIME.max_run_tokens,
+        "max_run_cost_usd": RUNTIME.max_run_cost_usd,
+        "max_run_duration_seconds": RUNTIME.max_run_duration_seconds,
+        "context_input_budget": RUNTIME.context_input_budget,
+        "recent_history_budget": RUNTIME.recent_history_budget,
+        "summary_max_chars": RUNTIME.summary_max_chars,
+        "disabled_tool_groups": list(RUNTIME.disabled_tool_groups),
+        "available_tool_groups": sorted(TOOL_GROUPS.keys()),
+    }
+
+
+@app.put("/settings/runtime")
+async def update_runtime_settings_route(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Phase 10：校验并原子写入 .env 后热重载 RUNTIME 配置（免重启）。"""
+    from agent.config import TOOL_GROUPS, reload_runtime_config
+
+    updates: dict[str, str] = {}
+    int_fields = {
+        "max_model_calls": ("MAX_MODEL_CALLS", 1, 500),
+        "max_run_tokens": ("MAX_RUN_TOKENS", 0, 10_000_000),
+        "max_run_duration_seconds": ("MAX_RUN_DURATION_SECONDS", 0, 86_400),
+        "context_input_budget": ("CONTEXT_INPUT_BUDGET", 2000, 200_000),
+        "recent_history_budget": ("RECENT_HISTORY_BUDGET", 1000, 100_000),
+        "summary_max_chars": ("SUMMARY_MAX_CHARS", 200, 20_000),
+    }
+    for key, (env_key, lo, hi) in int_fields.items():
+        if key in payload and payload[key] is not None:
+            val = payload[key]
+            if isinstance(val, bool) or not isinstance(val, int) or not (lo <= val <= hi):
+                raise HTTPException(status_code=422, detail=f"{key} 必须是 {lo}~{hi} 的整数")
+            updates[env_key] = str(val)
+    if "max_run_cost_usd" in payload and payload["max_run_cost_usd"] is not None:
+        raw_cost = payload["max_run_cost_usd"]
+        if isinstance(raw_cost, bool) or not isinstance(raw_cost, (int, float)) or raw_cost < 0:
+            raise HTTPException(status_code=422, detail="max_run_cost_usd 必须是非负数字")
+        updates["MAX_RUN_COST_USD"] = str(round(float(raw_cost), 4))
+    if "disabled_tool_groups" in payload and payload["disabled_tool_groups"] is not None:
+        groups = payload["disabled_tool_groups"]
+        if not isinstance(groups, list) or any(not isinstance(g, str) for g in groups):
+            raise HTTPException(status_code=422, detail="disabled_tool_groups 必须是字符串列表")
+        normalized = sorted({g.strip().lower() for g in groups if g.strip().lower() in TOOL_GROUPS})
+        updates["DISABLED_TOOL_GROUPS"] = ",".join(normalized)
+    if updates:
+        await asyncio.to_thread(_update_env_file, updates)
+        await asyncio.to_thread(reload_runtime_config)
+    return get_runtime_settings_route()
+
+
+@app.get("/data/usage")
+def get_data_usage_route() -> dict[str, Any]:
+    """Phase 10：查看 DATA_DIR 下数据库与备份文件占用。"""
+    files: list[dict[str, Any]] = []
+    total = 0
+    if DATA_DIR.exists():
+        for path in sorted(DATA_DIR.rglob("*")):
+            if path.is_file():
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    continue
+                total += size
+                files.append({"name": path.relative_to(DATA_DIR).as_posix(), "size_bytes": size})
+    return {"data_dir": str(DATA_DIR), "total_bytes": total, "files": files[:50]}
+
+
+@app.post("/data/backup")
+async def create_data_backup_route() -> dict[str, Any]:
+    """Phase 10：复用 runtime/data_backup.py 一键在线备份。"""
+    from datetime import datetime
+    from runtime.data_backup import backup
+
+    backups_dir = DATA_DIR / "backups"
+    backups_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest = backups_dir / f"axu-backup-{stamp}.zip"
+    entries = await asyncio.to_thread(backup, DATA_DIR, dest)
+    size = dest.stat().st_size if dest.is_file() else 0
+    return {"archive_path": str(dest), "files": entries, "size_bytes": size}
+
+
+@app.post("/data/cleanup")
+def cleanup_old_runs_route(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Phase 10：清理 N 天前已结束的运行记录。"""
+    days = payload.get("days", 30)
+    if isinstance(days, bool) or not isinstance(days, int) or days < 1 or days > 3650:
+        raise HTTPException(status_code=422, detail="days 必须是 1~3650 的整数")
+    deleted = app.state.runtime_store.cleanup_runs_older_than(days)
+    return {"days": days, "deleted": deleted}
+
+
 app.include_router(tasks_router)
 app.include_router(memories_router)
 app.include_router(history_router)

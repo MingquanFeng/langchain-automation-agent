@@ -2200,6 +2200,27 @@ class RuntimeStore:
                     connection.execute(f"DELETE FROM agent_runs WHERE run_id IN ({placeholders})", batch)
             return len(run_ids)
 
+    def cleanup_runs_older_than(self, days: int) -> int:
+        """Phase 10：清理 N 天前的已结束运行记录（跳过活跃修复来源），返回删除条数。"""
+        self.initialize()
+        cutoff = time.time() - max(1, int(days)) * 86400
+        active_repair_guard = (
+            "run_id NOT IN (SELECT rs.source_run_id FROM repair_sessions rs "
+            "JOIN agent_runs rr ON rr.run_id = rs.repair_run_id WHERE rr.status = 'running')"
+        )
+        with self._connect() as connection:
+            run_ids = [row["run_id"] for row in connection.execute(
+                f"SELECT run_id FROM agent_runs WHERE status != 'running' AND started_at < ? AND {active_repair_guard}",
+                (cutoff,),
+            )]
+            if run_ids:
+                self._delete_run_children(connection, run_ids)
+                for index in range(0, len(run_ids), 400):
+                    batch = run_ids[index : index + 400]
+                    placeholders = ",".join("?" for _ in batch)
+                    connection.execute(f"DELETE FROM agent_runs WHERE run_id IN ({placeholders})", batch)
+            return len(run_ids)
+
     @staticmethod
     def _serialize_run(row: sqlite3.Row) -> dict:
         """把 SQLite 行转成 API 可直接返回的字典。"""

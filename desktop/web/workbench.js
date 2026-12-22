@@ -4612,6 +4612,145 @@ openHistorySettingsButton.addEventListener("click", () => {
   void loadThreadHistory(true);
   void loadRunHistory(true);
 });
+
+const openAgentSettingsButton = $("#openAgentSettingsButton");
+const agentSettingsDialog = $("#agentSettingsDialog");
+const closeAgentSettingsDialog = $("#closeAgentSettingsDialog");
+const agentSettingsStatus = $("#agentSettingsStatus");
+const agentSettingsForm = $("#agentSettingsForm");
+const cfgToolGroups = $("#cfgToolGroups");
+const openDataSettingsButton = $("#openDataSettingsButton");
+const dataSettingsDialog = $("#dataSettingsDialog");
+const closeDataSettingsDialog = $("#closeDataSettingsDialog");
+const dataSettingsStatus = $("#dataSettingsStatus");
+const dataUsageSummary = $("#dataUsageSummary");
+const createBackupButton = $("#createBackupButton");
+const cleanupDaysInput = $("#cleanupDaysInput");
+const cleanupRunsButton = $("#cleanupRunsButton");
+const toolGroupLabels = {
+  office: "办公读取", ocr: "OCR 识别", chart: "图表生成", web: "联网检索",
+  notify: "通知推送", file_mgmt: "文件管理", mcp: "MCP 与技能",
+};
+
+async function loadAgentSettings() {
+  if (!agentSettingsStatus || !cfgToolGroups) return;
+  agentSettingsStatus.textContent = "正在读取当前配置…";
+  try {
+    const resp = await serviceFetch("/settings/runtime");
+    if (!resp.ok) throw await apiError(resp, "读取配置失败");
+    const data = await resp.json();
+    $("#cfgMaxModelCalls").value = data.max_model_calls ?? 60;
+    $("#cfgMaxRunTokens").value = data.max_run_tokens ?? 0;
+    $("#cfgMaxRunCostUsd").value = data.max_run_cost_usd ?? 0;
+    $("#cfgMaxRunDuration").value = data.max_run_duration_seconds ?? 0;
+    $("#cfgContextBudget").value = data.context_input_budget ?? 18000;
+    $("#cfgRecentBudget").value = data.recent_history_budget ?? 8000;
+    $("#cfgSummaryChars").value = data.summary_max_chars ?? 1800;
+    const disabled = new Set(data.disabled_tool_groups || []);
+    cfgToolGroups.replaceChildren(...(data.available_tool_groups || []).map((group) => {
+      const label = document.createElement("label");
+      label.style.display = "inline-flex";
+      label.style.alignItems = "center";
+      label.style.gap = "4px";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = group;
+      cb.checked = !disabled.has(group);
+      label.append(cb, document.createTextNode(toolGroupLabels[group] || group));
+      return label;
+    }));
+    agentSettingsStatus.textContent = "已加载当前运行时配置。";
+  } catch (error) {
+    agentSettingsStatus.textContent = error.message;
+  }
+}
+
+openAgentSettingsButton?.addEventListener("click", () => {
+  settingsDialog.close();
+  agentSettingsDialog?.showModal();
+  void loadAgentSettings();
+});
+closeAgentSettingsDialog?.addEventListener("click", () => agentSettingsDialog?.close());
+agentSettingsForm?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  agentSettingsStatus.textContent = "正在保存并热重载…";
+  const disabledGroups = Array.from(cfgToolGroups?.querySelectorAll("input[type='checkbox']") || [])
+    .filter((cb) => !cb.checked)
+    .map((cb) => cb.value);
+  try {
+    const resp = await serviceFetch("/settings/runtime", {
+      method: "PUT",
+      body: {
+        max_model_calls: Number($("#cfgMaxModelCalls").value),
+        max_run_tokens: Number($("#cfgMaxRunTokens").value),
+        max_run_cost_usd: Number($("#cfgMaxRunCostUsd").value),
+        max_run_duration_seconds: Number($("#cfgMaxRunDuration").value),
+        context_input_budget: Number($("#cfgContextBudget").value),
+        recent_history_budget: Number($("#cfgRecentBudget").value),
+        summary_max_chars: Number($("#cfgSummaryChars").value),
+        disabled_tool_groups: disabledGroups,
+      },
+    });
+    if (!resp.ok) throw await apiError(resp, "保存配置失败");
+    agentSettingsStatus.textContent = "已保存并立即热生效。";
+  } catch (error) {
+    agentSettingsStatus.textContent = error.message;
+  }
+});
+
+async function loadDataUsage() {
+  if (!dataUsageSummary || !dataSettingsStatus) return;
+  dataSettingsStatus.textContent = "正在统计数据目录占用…";
+  try {
+    const resp = await serviceFetch("/data/usage");
+    if (!resp.ok) throw await apiError(resp, "统计占用失败");
+    const data = await resp.json();
+    const mb = (Number(data.total_bytes || 0) / (1024 * 1024)).toFixed(2);
+    dataUsageSummary.textContent = `目录：${data.data_dir} · 共 ${(data.files || []).length} 个文件 · 总占用 ${mb} MB`;
+    dataSettingsStatus.textContent = "";
+  } catch (error) {
+    dataSettingsStatus.textContent = error.message;
+  }
+}
+
+openDataSettingsButton?.addEventListener("click", () => {
+  settingsDialog.close();
+  dataSettingsDialog?.showModal();
+  void loadDataUsage();
+});
+closeDataSettingsDialog?.addEventListener("click", () => dataSettingsDialog?.close());
+createBackupButton?.addEventListener("click", async () => {
+  createBackupButton.disabled = true;
+  dataSettingsStatus.textContent = "正在创建在线备份…";
+  try {
+    const resp = await serviceFetch("/data/backup", { method: "POST" });
+    if (!resp.ok) throw await apiError(resp, "备份失败");
+    const data = await resp.json();
+    const kb = (Number(data.size_bytes || 0) / 1024).toFixed(1);
+    dataSettingsStatus.textContent = `备份成功：${data.archive_path}（${kb} KB）`;
+    void loadDataUsage();
+  } catch (error) {
+    dataSettingsStatus.textContent = error.message;
+  } finally {
+    createBackupButton.disabled = false;
+  }
+});
+cleanupRunsButton?.addEventListener("click", async () => {
+  const days = Number(cleanupDaysInput?.value || 30);
+  if (!window.confirm(`确定清理 ${days} 天前已结束的运行记录吗？此操作无法恢复。`)) return;
+  cleanupRunsButton.disabled = true;
+  try {
+    const resp = await serviceFetch("/data/cleanup", { method: "POST", body: { days } });
+    if (!resp.ok) throw await apiError(resp, "清理失败");
+    const data = await resp.json();
+    dataSettingsStatus.textContent = `已清理 ${data.deleted || 0} 条 ${data.days} 天前的运行记录。`;
+    void loadDataUsage();
+  } catch (error) {
+    dataSettingsStatus.textContent = error.message;
+  } finally {
+    cleanupRunsButton.disabled = false;
+  }
+});
 closeMemoryDialogButton.addEventListener("click", () => memoryDialog.close());
 memoryDialog.addEventListener("close", resetMemoryForm);
 memoryScope.addEventListener("change", () => {

@@ -292,7 +292,75 @@
         </div>
         <button id="openHistorySettingsButton" type="button">查看历史</button>
       </div>
+      <div class="settings-option">
+        <span class="settings-option-icon" aria-hidden="true">⚙</span>
+        <div class="settings-option-copy">
+          <strong>Agent 与工具设置</strong>
+          <span>调整预算、上下文阈值及按工具组启停（保存即热生效）。</span>
+        </div>
+        <button id="openAgentSettingsButton" type="button">配置参数</button>
+      </div>
+      <div class="settings-option">
+        <span class="settings-option-icon" aria-hidden="true">▤</span>
+        <div class="settings-option-copy">
+          <strong>数据备份与清理</strong>
+          <span>查看数据目录占用、一键在线备份或清理旧运行记录。</span>
+        </div>
+        <button id="openDataSettingsButton" type="button">管理数据</button>
+      </div>
       <p class="settings-panel-foot">当前连接地址显示在左侧栏底部。API Key 保存在本机配置文件中。</p>
+    </section>
+  </dialog>
+
+  <dialog class="memory-dialog" id="agentSettingsDialog" aria-labelledby="agentSettingsTitle">
+    <section class="memory-panel settings-panel">
+      <header class="settings-panel-head">
+        <div>
+          <h2 id="agentSettingsTitle">Agent、上下文与工具设置</h2>
+          <p>保存后写入本机 .env 并立即热重载，无需重启应用。</p>
+        </div>
+        <button class="settings-close" id="closeAgentSettingsDialog" type="button" aria-label="关闭">×</button>
+      </header>
+      <div class="memory-status" id="agentSettingsStatus" role="status" aria-live="polite"></div>
+      <form id="agentSettingsForm" class="runtime-settings-form">
+        <label>最大模型调用次数（MAX_MODEL_CALLS）<input id="cfgMaxModelCalls" type="number" min="1" max="500" required></label>
+        <label>单轮 Token 硬预算（MAX_RUN_TOKENS，0 不限）<input id="cfgMaxRunTokens" type="number" min="0" max="10000000" required></label>
+        <label>单轮费用上限 USD（MAX_RUN_COST_USD，0 不限）<input id="cfgMaxRunCostUsd" type="number" min="0" step="0.01" required></label>
+        <label>单轮时长上限秒（MAX_RUN_DURATION_SECONDS，0 不限）<input id="cfgMaxRunDuration" type="number" min="0" max="86400" required></label>
+        <label>上下文输入预算（CONTEXT_INPUT_BUDGET）<input id="cfgContextBudget" type="number" min="2000" max="200000" required></label>
+        <label>最近历史保留预算（RECENT_HISTORY_BUDGET）<input id="cfgRecentBudget" type="number" min="1000" max="100000" required></label>
+        <label>历史摘要最大字符数（SUMMARY_MAX_CHARS）<input id="cfgSummaryChars" type="number" min="200" max="20000" required></label>
+        <fieldset style="border:1px solid var(--line);border-radius:10px;padding:10px;">
+          <legend style="font-size:12px;color:var(--muted);">启用工具组（取消勾选即禁用，只收窄不越权）</legend>
+          <div id="cfgToolGroups" style="display:flex;flex-wrap:wrap;gap:10px;font-size:12px;"></div>
+        </fieldset>
+        <div style="display:flex;justify-content:flex-end;gap:8px;">
+          <button type="submit" class="history-action">保存并热生效</button>
+        </div>
+      </form>
+    </section>
+  </dialog>
+
+  <dialog class="memory-dialog" id="dataSettingsDialog" aria-labelledby="dataSettingsTitle">
+    <section class="memory-panel settings-panel">
+      <header class="settings-panel-head">
+        <div>
+          <h2 id="dataSettingsTitle">数据备份与清理</h2>
+          <p>查看本地数据库占用、一键在线备份及清理历史运行记录。</p>
+        </div>
+        <button class="settings-close" id="closeDataSettingsDialog" type="button" aria-label="关闭">×</button>
+      </header>
+      <div class="memory-status" id="dataSettingsStatus" role="status" aria-live="polite"></div>
+      <div style="display:flex;flex-direction:column;gap:14px;padding:6px 0 2px;">
+        <div id="dataUsageSummary" style="font-size:12px;line-height:1.6;color:var(--muted);overflow-wrap:anywhere;">尚未加载</div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="history-action" id="createBackupButton">一键在线备份</button>
+          <label style="font-size:12px;display:flex;align-items:center;gap:6px;">
+            清理 <input id="cleanupDaysInput" type="number" min="1" max="3650" value="30" style="width:72px;"> 天前已结束记录
+          </label>
+          <button type="button" class="history-action danger" id="cleanupRunsButton">执行清理</button>
+        </div>
+      </div>
     </section>
   </dialog>
 

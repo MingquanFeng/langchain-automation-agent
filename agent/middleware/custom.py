@@ -158,7 +158,14 @@ class TaskGateMiddleware(AgentMiddleware):
         scope_ver = plan_state.snapshot()["scope_version"] if plan_state is not None else 0
         has_active_plan = scope_ver > 0 or plan_auth is not None
         has_plan_auth = plan_auth is not None and not getattr(plan_auth, "revoked", False)
+        from ..config import disabled_tool_names
+
+        disabled_now = disabled_tool_names()
         for tc in tool_calls:
+            tc_name = str(tc.get("name") or "")
+            if tc_name in disabled_now:
+                blocked.append((tc, "disabled"))
+                continue
             decision = decide_tool_permission(
                 tc.get("name"),
                 allow_write=ctx.allow_write,
@@ -229,6 +236,8 @@ def _blocked_tool_message(
 ) -> str:
     """给模型一条与拦截原因对应的工具结果。"""
     name = tool_name or "<未知>"
+    if decision == "disabled":
+        return f"工具 {name} 所在工具组已在设置中心禁用，未执行。"
     if decision == "deny":
         if execution_mode == "readonly":
             return f"当前处于只读执行模式，工具 {name} 已被禁止执行。"
@@ -339,8 +348,10 @@ def _summarize_turn_groups(
         lines.append("已记录的副作用/计划操作：" + "；".join(side_effects[-8:]))
 
     summary = "\n".join(lines)
-    if len(summary) > SUMMARY_MAX_CHARS:
-        summary = summary[: SUMMARY_MAX_CHARS - 1] + "…"
+    from ..config import RUNTIME as _RT
+    max_chars = getattr(_RT, "summary_max_chars", SUMMARY_MAX_CHARS)
+    if len(summary) > max_chars:
+        summary = summary[: max_chars - 1] + "…"
     return summary
 
 
@@ -348,15 +359,19 @@ def _compact_messages_for_budget(
     messages: list[Any],
     system_message: SystemMessage,
     *,
-    budget: int = CONTEXT_INPUT_BUDGET,
+    budget: int | None = None,
     file_digests: dict[str, dict[str, Any]] | None = None,
     stale_files: list[str] | None = None,
     constraints: list[str] | None = None,
     extra_messages: list[Any] | None = None,
 ) -> list[Any]:
     """当单次请求消息与系统提示超过预算时，仅对本次请求压缩较早轮次。"""
+    from ..config import RUNTIME as _RT
+
+    effective_budget = int(budget if budget is not None else getattr(_RT, "context_input_budget", CONTEXT_INPUT_BUDGET))
+    recent_budget = int(getattr(_RT, "recent_history_budget", RECENT_HISTORY_BUDGET))
     tail = list(extra_messages or [])
-    if count_tokens_approximately([system_message, *messages, *tail]) <= budget:
+    if count_tokens_approximately([system_message, *messages, *tail]) <= effective_budget:
         return messages
 
     groups = _split_turn_groups(messages)
@@ -368,7 +383,7 @@ def _compact_messages_for_budget(
     while split_index > 0:
         candidate_group = groups[split_index - 1]
         candidate_kept = [msg for group in [candidate_group, *kept_groups] for msg in group]
-        if count_tokens_approximately(candidate_kept) > RECENT_HISTORY_BUDGET:
+        if count_tokens_approximately(candidate_kept) > recent_budget:
             break
         summary_preview = HumanMessage(
             content=_summarize_turn_groups(
@@ -379,7 +394,7 @@ def _compact_messages_for_budget(
             ),
             name="context_summary",
         )
-        if count_tokens_approximately([system_message, summary_preview, *candidate_kept, *tail]) > budget:
+        if count_tokens_approximately([system_message, summary_preview, *candidate_kept, *tail]) > effective_budget:
             break
         kept_groups.insert(0, candidate_group)
         split_index -= 1
@@ -775,6 +790,12 @@ class ContextInjectionMiddleware(AgentMiddleware):
         if ctx.plan_state.terminated_by_user:
             available_tools = []
 
+        from ..config import RUNTIME, disabled_tool_names
+
+        disabled_now = disabled_tool_names()
+        if disabled_now:
+            available_tools = [tool for tool in available_tools if getattr(tool, "name", "") not in disabled_now]
+
         # 保持 SystemMessage 为静态前缀，动态上下文放到请求末尾 context_hint 以命中前缀缓存。
         system_message = SystemMessage(content=content or "")
         hint_text = extra.strip()
@@ -820,7 +841,7 @@ class ContextInjectionMiddleware(AgentMiddleware):
             "compacted": summary_msg is not None,
             "compacted_summary_chars": len(str(summary_msg.content)) if summary_msg is not None else 0,
             "estimated_input_tokens": count_tokens_approximately([system_message, *sent_messages]),
-            "budget_tokens": CONTEXT_INPUT_BUDGET,
+            "budget_tokens": int(getattr(RUNTIME, "context_input_budget", CONTEXT_INPUT_BUDGET)),
             "available_tools_count": len(available_tools),
             "tool_count": len(available_tools),
             "tool_schema_chars": schema_chars,
