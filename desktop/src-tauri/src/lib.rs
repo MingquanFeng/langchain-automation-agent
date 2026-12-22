@@ -601,6 +601,49 @@ fn effective_scheduler_enabled(requested: bool, test_or_disabled: bool) -> bool 
     }
 }
 
+#[tauri::command]
+fn get_autostart_enabled(app: tauri::AppHandle) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        return app
+            .autolaunch()
+            .is_enabled()
+            .map_err(|error| format!("无法读取开机启动状态：{error}"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Err("当前平台暂不支持开机启动设置。".into())
+    }
+}
+
+#[tauri::command]
+fn set_autostart_enabled(enabled: bool, app: tauri::AppHandle) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        if is_test_instance_env() {
+            return Err("测试实例不允许修改系统开机启动项。".into());
+        }
+        let manager = app.autolaunch();
+        let res = if enabled {
+            manager.enable()
+        } else {
+            manager.disable()
+        };
+        res.map_err(|error| format!("无法更新开机启动状态：{error}"))?;
+        return manager
+            .is_enabled()
+            .map_err(|error| format!("无法校验开机启动状态：{error}"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (enabled, app);
+        Err("当前平台暂不支持开机启动设置。".into())
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ModelSettings {
@@ -1258,9 +1301,15 @@ fn send_system_notification(title: String, body: String) -> Result<(), String> {
 
 /// 创建并运行 Tauri 应用。
 pub fn run() {
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_dialog::init());
+    #[cfg(target_os = "macos")]
+    let builder = builder.plugin(tauri_plugin_autostart::init(
+        tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+        Some(vec![]),
+    ));
+    let app = builder
         .invoke_handler(tauri::generate_handler![
             runtime_info,
             read_runtime_log,
@@ -1269,6 +1318,8 @@ pub fn run() {
             save_model_settings,
             get_desktop_settings,
             save_desktop_settings,
+            get_autostart_enabled,
+            set_autostart_enabled,
             set_working_directory,
             remove_working_directory,
             reveal_workspace_file,

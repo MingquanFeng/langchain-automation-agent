@@ -146,7 +146,7 @@ runtime/   — 运行时外壳（课件未覆盖，需自行实现）
 - `server.py` — FastAPI。定时任务与运行历史 API、调度状态、探活、桌面 WebView 的 loopback CORS 和 **`/ws` 事件流端点**。`/ws` 收 `run.start` / `cancel` / `approval.respond` 命令，推 `run.start` / `approval.request` / `model.text` / `tool.*` / `run.end` / `run.cancelled` / `run.error` 事件。**单一发送点** —— Starlette 的 `WebSocket.send` 没有锁，并发发帧会交错，所以所有消息都进同一个队列由唯一的推送任务发出。
 - `events.py` — 事件模型 + 归一化层。`BaseEvent` 加 10 种事件构成桌面版的事件协议；`StreamNormalizer` 把 `agent.stream()` 的 `(模式名, 载荷)` 二元组变成事件。
 - `consumer.py` — 同步流消费器（桌面版阶段 3）。在**工作线程**里跑 `agent.stream()`，把归一化后的事件投进 asyncio 队列。两层上限做背压：队列容量管「已入队」、`max_pending` 管「在途未入队」。**不要改成等 `future.result()`** —— 事件循环在 resolve 前关闭时那会永久阻塞。
-- `runs.py` — Run Manager（桌面版阶段 4）。管 run 的生命周期：`start` / `get` / `cancel` / `finish` / `active`。**run_id 是一次执行的身份、thread_id 是会话的记忆隔离键，两回事**。第一版单连接单任务 —— 同一 owner 第二次 `start` 抛 `RunBusyError`，由调用方回一条 `run.error`，不静默取消旧的。
+- `runs.py` — Run Manager（桌面版阶段 4）。管 run 的生命周期：`start` / `get` / `cancel` / `finish` / `active`。**run_id 是一次执行的身份、thread_id 是会话的记忆隔离键，两回事**。Phase 9 已将互斥收窄为“同 owner 同 `thread_id` 互斥”，支持不同会话并行并保留 `MAX_CONCURRENT_RUNS` 全局上限。
 - `desktop/web/workbench.html` — 随 Tauri 应用打包的连续对话工作台；通过 loopback API 和 `/ws` 连接 sidecar，复用 `thread_id` 展示对话与运行事件。成果卡片仅列当前工作目录的已核验报告；主题设置保存在 WebView 本地。
 - `tasks.py` — 定时任务定义与进程内注册表。首次启动把 `TASKS` 默认值种入 `runtime.sqlite3`；之后动态增删写入 SQLite，重启后从数据库恢复。桌面托管 sidecar 禁用调度和任务管理；独立服务仅在启用调度时运行任务。`scheduler.py` 原位同步 APScheduler job，休眠后超过 30 秒的触发跳过。
 - `__main__.py` — CLI 入口，唯一子命令 `serve`（默认，起 HTTP 服务 + 可选调度器）。`--no-schedule` / `--reload` / `--host` / `--port` 都在这里解析。**它同时是陷阱 10 的落地文件** —— 调度开关必须在 `import runtime.server` 之前生效，顺序不能改。
@@ -205,59 +205,17 @@ LLM_BASE_URL=              # 自带端点留空；走兼容端点时填地址
 - 🧩 **SYSTEM_PROMPT 的服从度因模型而异**。「先用 TodoList 拆解」「仅在用户明确要求时 notify」
   是靠模型自觉的，不是代码强制的。弱模型可能只回一句话就完事 —— 代码层看不出异常，
   界面体验却差很多。换模型后第一件事就是看它听不听话。
-- 🧩 **没有 fallback 模型**。`ModelFallbackMiddleware` 没启用（见「可选增强」），主模型挂了就直接失败。
+- 🧩 **模型降级仅在配置了降级目标时启用**。Phase 9 已在 `graph.py` 的 `RETRY` 后装配 `ModelFallbackMiddleware`，429/402/5xx/超时重试耗尽后切换并记录 `model.fallback`；未配置时零影响。
 
 ## 关键 API 陷阱
 
-这几处是实际调试踩出来的，与直觉不符，改代码时注意：
-
-1. **`context` 是 `invoke` 的独立参数，不在 config 里。**
-   ```python
-   agent.invoke(msgs, {"configurable": {...}}, context=ctx)   # ✅
-   agent.invoke(msgs, {"configurable": {...}, "context": ctx})  # ❌ runtime.context 为 None
-   ```
-
-2. **`runtime.context` 可能是 None。** context 是可选参数，不传时中间件里取到的是 `None`。`middleware/custom.py` 的 `_ctx()` 做了兜底 —— **新增中间件钩子必须用 `_ctx(runtime)` 而不是直接 `runtime.context`**。
-
-3. **`SqliteSaver.from_conn_string()` 是上下文管理器**，直接传给 `create_agent` 会报 `Invalid checkpointer`（连接会被关掉）。`graph.py` 里直接持有一个 `sqlite3` 连接。
-
-4. **`ContextEditingMiddleware` 参数是 `edits=[ClearToolUsesEdit(...)]`**，不是 `token_limit`/`truncate`。
-
-5. **`create_agent` 收中间件实例，不是类。**
-
-6. **`hook_config` 只用于 `can_jump_to`**，无参装饰器写法是错的。
-
-7. **测试用的假模型必须实现 `bind_tools`** —— `BaseChatModel.bind_tools` 默认抛 `NotImplementedError`，任何带工具的 Agent 都会走到这。`FakeListChatModel` 不支持 tool_calls，要测工具调用链得用 `GenericFakeChatModel`（接受 `AIMessage` 迭代器）。`tests/test_e2e.py` 里的 `ToolCapableFakeModel` 已经处理好了。
-
-8. **`GenericFakeChatModel._generate` 必须返回 `ChatResult`**，不是 `AIMessage`。
-
-9. **`ModelRequest` 是不可变的，改字段要用 `override()`。** `system_prompt` 只是只读 property（返回 `system_message.text`），直接赋值会抛 `DeprecationWarning`。改系统提示词要造新 request：
-   ```python
-   new_request = request.override(
-       system_message=SystemMessage(content=(request.system_message.text or "") + extra)
-   )
-   return handler(new_request)
-   ```
-   注意 `override` 是**替换**语义 —— 要在原提示词后追加，得自己把原文拼进去，否则原提示词会被冲掉。`ContextInjectionMiddleware.wrap_model_call` 是正例。
-
-10. **`SCHEDULER_ENABLED` 必须在 import `runtime.server` 之前生效。** `server.py` 在模块导入时就读了 `RUNTIME.scheduler_enabled` 做启动钩子，所以 `runtime/__main__.py` 里 `--no-schedule` 要先写覆盖再 `importlib.reload(agent.config)` 和 `reload(server)`。改启动逻辑时别把这个顺序弄丢了。
-
-    **写覆盖要用 `agent.config.set_cli_override("SCHEDULER_ENABLED", "0")`，不能直接 `os.environ["SCHEDULER_ENABLED"] = "0"`。** 因为 `config.py` 用的是 `load_dotenv(override=True)`（.env 覆盖环境变量），直接设进 `os.environ` 的值会在 reload 时重新读 `.env` 的动作里被顶掉 —— `.env` 里默认带着 `SCHEDULER_ENABLED=1`，`--no-schedule` 形同虚设（`/health` 仍返回 `scheduler: true`）。`set_cli_override` 写的是 `__CLI_SCHEDULER_ENABLED__` 这种独立前缀的键，`.env` 里不会有它，reload 也不会清掉它。
-
-11. **FastAPI 的 `@app.on_event` 已废弃**（fastapi 0.135），要用 `lifespan` 上下文管理器。`server.py` 里是 `lifespan` 写法：启动逻辑放 `yield` 前，清理逻辑放 `yield` 后。
-
-12. **1.x 的 `response_format` 必须显式包策略类**：`create_agent(response_format=Schema)` 直接传 Pydantic 类已不支持，要写 `ToolStrategy(Schema)` / `ProviderStrategy(Schema)` / `AutoStrategy()`。（项目目前没用 `response_format`，但加结构化输出时会撞上。）
-
-
-13. **只读闸门拦下工具时必须补 ToolMessage。** `TaskGateMiddleware` 拦掉写工具后，要给每个被拦的 `tool_call` 补一条对应 `tool_call_id` 的 `ToolMessage`。少了它，消息历史里留着没有结果的 `tool_call`，下一轮请求被 OpenAI / MiniMax 兼容接口直接 400（`tool call result does not follow tool call`）。**只补 ToolMessage、不补收尾消息** —— agent 图的路由（`langchain/agents/factory.py`）看的是最后一条 AIMessage 的 `tool_calls`：都已回应就判定为「人工注入的工具消息」，跳回模型节点重新回答，于是 agent 会改用文字给结论。这跟官方 `HumanInTheLoopMiddleware` 的拒绝路径一致。
-
-14. **`build_agent(checkpointer=None)` 不是「不要记忆」，是「用默认的」。** 源码写的是 `checkpointer if checkpointer is not None else _build_checkpointer()`，传 None 会建**真实的 sqlite checkpointer**。测试里要显式传 `InMemorySaver()`，否则测试会话会落进 `data/memory.sqlite` 并跨次累积，最后把测试搞挂。
+14 条实际调试踩出的 LangChain / LangGraph / FastAPI / 测试替身陷阱已拆分至 [docs/PITFALLS.md](docs/PITFALLS.md)（避免本文件超过 24KB 被截断），改中间件、checkpointer、环境变量覆盖或假模型前请先查阅。
 
 ## 可选增强
 
-langchain 1.x 的 `ModelFallbackMiddleware`（模型降级）、`HumanInTheLoopMiddleware`（人工审批）、`SummarizationMiddleware`（摘要压缩）都可用，但当前**没有启用**：
+langchain 1.x 的 `HumanInTheLoopMiddleware`（人工审批）、`SummarizationMiddleware`（摘要压缩）等可用，但当前**没有启用**：
 
-- 降级需要显式给 fallback 模型（`ModelFallbackMiddleware("openai:gpt-4o-mini")`），要先决定备用供应商和 key 从哪来，属于配置决策。
+- `ModelFallbackMiddleware`（模型降级）—— **已按需启用**（Phase 9），仅在配置降级目标时生效。
 - 人工审批适合交互式场景，与"无人值守定时任务"的项目定位冲突。
 - 摘要压缩与已有的 `ContextEditingMiddleware`（`ClearToolUsesEdit`）功能部分重叠。
 - ~~`PIIMiddleware`~~ —— **已启用**，见 `agent/middleware/pii.py`。用 `redact` 而不是 `mask`：mask 只保留末尾几位（手机号是 `****5678`），那几位仍是真实个人信息，照样会进供应商和 LangSmith。

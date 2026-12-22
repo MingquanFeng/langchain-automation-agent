@@ -250,6 +250,10 @@
         <input id="backgroundSchedulerToggle" type="checkbox">
         <span>允许关闭窗口后在托盘后台保活并运行定时调度（更改后自动重启本机服务）</span>
       </label>
+      <label class="runtime-details" id="autostartWrap" hidden style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:13px;color:#35435c;cursor:pointer;">
+        <input id="autostartToggle" type="checkbox">
+        <span>开机自动启动阿序（macOS）</span>
+      </label>
       <p class="runtime-details" id="runtimeDetails" hidden></p>
       <pre class="runtime-log" id="runtimeLog" hidden></pre>
       <p class="scope-note">桌面服务只监听本机地址。模型与服务选项统一从工作台侧栏“设置”进入；API Key 保存后重启桌面应用生效。连接或重试不会重发 Agent 命令。</p>
@@ -351,6 +355,8 @@
     const toggleRuntimeLogButton = $("#toggleRuntimeLog");
     const backgroundSchedulerWrap = $("#backgroundSchedulerWrap");
     const backgroundSchedulerToggle = $("#backgroundSchedulerToggle");
+    const autostartWrap = $("#autostartWrap");
+    const autostartToggle = $("#autostartToggle");
     const runtimeDetails = $("#runtimeDetails");
     const runtimeLog = $("#runtimeLog");
     const STORAGE_KEY = "automation-agent.desktop.service-url";
@@ -983,7 +989,30 @@
       } catch {
         backgroundSchedulerWrap.hidden = true;
       }
+      try {
+        const autoEnabled = await nativeInvoke("get_autostart_enabled");
+        autostartToggle.checked = Boolean(autoEnabled);
+        autostartWrap.hidden = false;
+      } catch {
+        autostartWrap.hidden = true;
+      }
     }
+
+    autostartToggle.addEventListener("change", async () => {
+      if (!nativeInvoke) return;
+      const enabled = autostartToggle.checked;
+      autostartToggle.disabled = true;
+      try {
+        const actual = await nativeInvoke("set_autostart_enabled", { enabled });
+        autostartToggle.checked = Boolean(actual);
+        setStatus("connected", actual ? "已开启开机自动启动。" : "已关闭开机自动启动。");
+      } catch (error) {
+        autostartToggle.checked = !enabled;
+        setStatus("error", `更新开机启动设置失败：${error.message || error}`);
+      } finally {
+        autostartToggle.disabled = false;
+      }
+    });
 
     backgroundSchedulerToggle.addEventListener("change", async () => {
       if (!nativeInvoke) return;

@@ -145,7 +145,7 @@ flowchart LR
 
 ---
 
-### Phase 10：设置中心补齐（P1，覆盖 G7，**状态：已完成（除开机启动待联网拉取 Tauri 插件）**）
+### Phase 10：设置中心补齐（P1，覆盖 G7，**状态：已完成**）
 
 只做 UI 与既有配置读写，不新增运行时引擎：
 
@@ -192,7 +192,7 @@ flowchart LR
 
 ### 贯穿项：工程债（随各 Phase 顺带处理）
 
-1. **`CLAUDE.md` 拆分与修订**：把“关键 API 陷阱”外移到 `docs/LEARNING_GUIDE.md` 或新建 `docs/PITFALLS.md`，修正过时描述，控制在 24KB 以内。
+1. **`CLAUDE.md` 拆分与修订（已完成）**：已将“关键 API 陷阱”外移至 `docs/PITFALLS.md`，修正模型降级与多会话并发的过时描述，`CLAUDE.md` 现控制在 24KB 以内（约 21.6KB）。
 2. **前端冒烟测试**：新增 `desktop/scripts/smoke.mjs`，用 Playwright 加载 `workbench.html` + Python 假 sidecar（复用 `ToolCapableFakeModel`），覆盖“发消息 → 工具卡 → 审批 → 完成”并接入 `npm run check`。
 3. **局部拆分**：仅把本次修改涉及的 `workbench.js` 区块拆出为独立模块（如 `history.js`、`composer.js`），不单独立项重写。
 
