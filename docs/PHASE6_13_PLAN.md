@@ -161,12 +161,12 @@ flowchart LR
 
 ---
 
-### Phase 11：办公成果生成（P1，覆盖 G8）
+### Phase 11：办公成果生成（P1，覆盖 G8，**状态：已完成**）
 
-- 新增 `write_docx(path, markdown)`：标题、段落、列表、表格与图片转为 Word。
-- 新增 `write_xlsx(path, sheets)`：多工作表、表头样式、数值类型。
-- 可选：`generate_chart` 嵌入 docx（SVG→PNG 方案待定）。
-- 风险等级沿用 `write_file` 并在 `risk.py` 登记；`GeneralWriteVerifier` 增加“可解压且能被 `read_docx`/`read_xlsx` 回读”核验。
+- 新增 `write_docx(path, markdown)`（`python-docx`）：标题、段落、列表、表格与代码块转为 Word 文档，支持行内粗体/斜体/代码样式。
+- 新增 `write_xlsx(path, sheets)`（`openpyxl`）：多工作表、表头样式（加粗/底色/底边框/冻结首行）、数值类型与自适应列宽，公式前缀字符串按纯文本写入。
+- 风险等级沿用 `write_file`（`workspace_write`）并在 `agent/tools/risk.py`、`ALL_TOOLS` 与 `agent/config.py` 的 `TOOL_GROUPS["office"]` 登记；`GeneralWriteVerifier` 增加“可解压且能被 `read_docx`/`read_xlsx` 回读”核验。
+- 可选：`generate_chart` 嵌入 docx（SVG→PNG 方案待定，留作后续增强）。
 
 ---
 

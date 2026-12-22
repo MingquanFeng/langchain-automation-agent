@@ -25,6 +25,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 # datetime：标准库，取文件的修改时间并格式化成可读文本。
 from datetime import datetime, timezone
 
@@ -585,6 +587,20 @@ def _read_lines(target: Path, offset: int, limit: int) -> str:
             notes.append(f"还有 {total - end} 行，用 read_file 传 offset={end} 继续读")
 
     return f"{body}\n\n（" + "；".join(notes) + "）"
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    """原子写入二进制文件（同目录临时文件 + os.replace，失败清理）。"""
+    tmp = target.with_name(target.name + TMP_SUFFIX)
+    try:
+        existing_mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
+        tmp.write_bytes(data)
+        if existing_mode is not None:
+            os.chmod(tmp, existing_mode)
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _atomic_write(target: Path, text: str) -> None:
@@ -1196,6 +1212,292 @@ def _col_ref_to_index(ref: str) -> int | None:
     for ch in letters:
         idx = idx * 26 + (ord(ch) - ord("A") + 1)
     return idx - 1
+
+
+_INLINE_MD_RE = re.compile(r"(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)")
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+_ORDERED_LIST_RE = re.compile(r"^\d+[.)]\s+(.*)$")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$")
+_XLSX_FORBIDDEN_SHEET_RE = re.compile(r"[\\/?*\[\]:]")
+MAX_OFFICE_SHEETS = 20
+MAX_OFFICE_ROWS_PER_SHEET = 5000
+
+
+def _add_markdown_runs(paragraph: Any, text: str) -> None:
+    """解析行内粗体、斜体和行内代码写入 docx 段落。"""
+    from docx.shared import Pt
+
+    pos = 0
+    for match in _INLINE_MD_RE.finditer(text):
+        if match.start() > pos:
+            paragraph.add_run(text[pos:match.start()])
+        token = match.group(0)
+        if token.startswith("**") and token.endswith("**"):
+            run = paragraph.add_run(token[2:-2])
+            run.bold = True
+        elif token.startswith("`") and token.endswith("`"):
+            run = paragraph.add_run(token[1:-1])
+            run.font.name = "Menlo"
+            run.font.size = Pt(9.5)
+        elif token.startswith("*") and token.endswith("*"):
+            run = paragraph.add_run(token[1:-1])
+            run.italic = True
+        pos = match.end()
+    if pos < len(text):
+        paragraph.add_run(text[pos:])
+
+
+def _split_md_table_row(line: str) -> list[str]:
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    return [cell.strip() for cell in stripped.split("|")]
+
+
+def _sanitize_sheet_name(raw: Any, fallback: str, used: set[str]) -> str:
+    base = _XLSX_FORBIDDEN_SHEET_RE.sub("_", str(raw or "").strip())[:31] or fallback
+    candidate = base
+    idx = 2
+    while candidate in used:
+        suffix = f"_{idx}"
+        candidate = f"{base[:31 - len(suffix)]}{suffix}"
+        idx += 1
+    used.add(candidate)
+    return candidate
+
+
+@tool(parse_docstring=True)
+def write_docx(path: str, markdown: str) -> str:
+    """将 Markdown 内容（标题、段落、列表、表格、代码块）生成为工作区内的 .docx Word 文档。
+
+    Args:
+        path: 目标 .docx 文件路径，相对于工作目录。父目录会自动创建。
+        markdown: 要转换的 Markdown 文本内容。
+
+    Returns:
+        写入后的相对路径、绝对路径和段落/表格统计。
+    """
+    if not isinstance(markdown, str) or not markdown.strip():
+        return "markdown 内容不能为空。"
+    target, err = _resolve_writable(path)
+    if target is None:
+        return err
+    if target.suffix.lower() != ".docx":
+        return f"{path} 不是 .docx 文件路径。"
+
+    from docx import Document
+
+    doc = Document()
+    lines = markdown.splitlines()
+    i = 0
+    heading_count = 0
+    para_count = 0
+    table_count = 0
+    list_count = 0
+
+    while i < len(lines):
+        raw_line = lines[i]
+        stripped = raw_line.strip()
+        if not stripped:
+            i += 1
+            continue
+
+        # 代码块
+        if stripped.startswith("```"):
+            i += 1
+            code_lines: list[str] = []
+            while i < len(lines) and not lines[i].strip().startswith("```"):
+                code_lines.append(lines[i])
+                i += 1
+            if i < len(lines):
+                i += 1
+            if code_lines:
+                p = doc.add_paragraph("\n".join(code_lines))
+                if p.runs:
+                    p.runs[0].font.name = "Menlo"
+                para_count += 1
+            continue
+
+        # 标题
+        hm = _HEADING_RE.match(stripped)
+        if hm:
+            level = min(len(hm.group(1)), 6)
+            heading = doc.add_heading(level=level)
+            _add_markdown_runs(heading, hm.group(2).strip())
+            heading_count += 1
+            i += 1
+            continue
+
+        # Markdown 表格（当前行含 | 且下一行为分隔行）
+        if "|" in stripped and i + 1 < len(lines) and _TABLE_SEP_RE.match(lines[i + 1]):
+            header_cells = _split_md_table_row(raw_line)
+            i += 2
+            data_rows: list[list[str]] = []
+            while i < len(lines) and lines[i].strip() and "|" in lines[i]:
+                data_rows.append(_split_md_table_row(lines[i]))
+                i += 1
+            col_count = max([len(header_cells), *(len(r) for r in data_rows)], default=1)
+            table = doc.add_table(rows=1 + len(data_rows), cols=col_count)
+            table.style = "Table Grid"
+            for c_idx in range(col_count):
+                cell_p = table.rows[0].cells[c_idx].paragraphs[0]
+                text = header_cells[c_idx] if c_idx < len(header_cells) else ""
+                run = cell_p.add_run(text)
+                run.bold = True
+            for r_idx, row_vals in enumerate(data_rows, start=1):
+                for c_idx in range(col_count):
+                    cell_p = table.rows[r_idx].cells[c_idx].paragraphs[0]
+                    text = row_vals[c_idx] if c_idx < len(row_vals) else ""
+                    _add_markdown_runs(cell_p, text)
+            table_count += 1
+            continue
+
+        # 无序列表
+        if stripped.startswith(("- ", "* ", "+ ")):
+            p = doc.add_paragraph(style="List Bullet")
+            _add_markdown_runs(p, stripped[2:].strip())
+            list_count += 1
+            i += 1
+            continue
+
+        # 有序列表
+        om = _ORDERED_LIST_RE.match(stripped)
+        if om:
+            p = doc.add_paragraph(style="List Number")
+            _add_markdown_runs(p, om.group(1).strip())
+            list_count += 1
+            i += 1
+            continue
+
+        # 普通段落
+        p = doc.add_paragraph()
+        _add_markdown_runs(p, stripped)
+        para_count += 1
+        i += 1
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    data = buf.getvalue()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_bytes(target, data)
+    rel = target.relative_to(workspace_root())
+    return (
+        f"已生成 Word 文档 {rel}（{len(data)} 字节，"
+        f"标题 {heading_count}，段落 {para_count}，列表 {list_count}，表格 {table_count}）；"
+        f"绝对路径：{target}"
+    )
+
+
+@tool(parse_docstring=True)
+def write_xlsx(path: str, sheets: list[dict[str, Any]]) -> str:
+    """将结构化工作表数据生成为工作区内的 .xlsx Excel 工作簿（支持多工作表、表头样式与数值类型）。
+
+    Args:
+        path: 目标 .xlsx 文件路径，相对于工作目录。父目录会自动创建。
+        sheets: 工作表列表，每项为对象：{"name": "工作表名", "headers": ["列1", "列2"], "rows": [["文本", 123.4]]}。
+
+    Returns:
+        写入后的相对路径、绝对路径和工作表/行数统计。
+    """
+    if not isinstance(sheets, list) or not sheets:
+        return "sheets 必须为非空列表。"
+    if len(sheets) > MAX_OFFICE_SHEETS:
+        return f"单次最多生成 {MAX_OFFICE_SHEETS} 个工作表。"
+    target, err = _resolve_writable(path)
+    if target is None:
+        return err
+    if target.suffix.lower() != ".xlsx":
+        return f"{path} 不是 .xlsx 文件路径。"
+
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    wb = Workbook()
+    # 移除默认空白工作表，按传入 sheets 顺序创建
+    default_ws = wb.active
+    used_names: set[str] = set()
+    header_font = Font(bold=True, color="1F2937")
+    header_fill = PatternFill(start_color="E8EEF5", end_color="E8EEF5", fill_type="solid")
+    header_border = Border(bottom=Side(style="thin", color="94A3B8"))
+    header_align = Alignment(vertical="center")
+
+    total_rows = 0
+    created_names: list[str] = []
+
+    for idx, spec in enumerate(sheets, start=1):
+        if not isinstance(spec, dict):
+            return f"第 {idx} 个工作表定义必须是对象。"
+        sheet_name = _sanitize_sheet_name(spec.get("name"), f"Sheet{idx}", used_names)
+        headers = spec.get("headers") or []
+        rows = spec.get("rows") or []
+        if not isinstance(headers, list) or not isinstance(rows, list):
+            return f"工作表 {sheet_name} 的 headers 与 rows 必须是列表。"
+        if len(rows) > MAX_OFFICE_ROWS_PER_SHEET:
+            return f"工作表 {sheet_name} 行数超过上限 {MAX_OFFICE_ROWS_PER_SHEET}。"
+
+        ws = wb.create_sheet(title=sheet_name)
+        created_names.append(sheet_name)
+        col_widths: dict[int, int] = {}
+        current_row = 1
+
+        if headers:
+            for c_idx, h_val in enumerate(headers, start=1):
+                cell = ws.cell(row=current_row, column=c_idx)
+                text = "" if h_val is None else str(h_val)
+                cell.value = text
+                cell.data_type = "s"
+                cell.font = header_font
+                cell.fill = header_fill
+                cell.border = header_border
+                cell.alignment = header_align
+                col_widths[c_idx] = max(col_widths.get(c_idx, 0), len(text))
+            ws.freeze_panes = "A2"
+            current_row += 1
+
+        for row_vals in rows:
+            if not isinstance(row_vals, (list, tuple)):
+                return f"工作表 {sheet_name} 中存在非列表行数据。"
+            for c_idx, val in enumerate(row_vals, start=1):
+                cell = ws.cell(row=current_row, column=c_idx)
+                if val is None:
+                    cell.value = None
+                elif isinstance(val, bool):
+                    cell.value = val
+                elif isinstance(val, (int, float)):
+                    cell.value = val
+                elif isinstance(val, str):
+                    cell.value = val
+                    # 以 =/+/-/@ 开头的字符串强制按纯文本写入，避免误触发公式求值。
+                    if val.startswith(("=", "+", "-", "@")):
+                        cell.data_type = "s"
+                else:
+                    cell.value = str(val)
+                    cell.data_type = "s"
+                disp = "" if val is None else str(val)
+                col_widths[c_idx] = max(col_widths.get(c_idx, 0), len(disp))
+            current_row += 1
+            total_rows += 1
+
+        for c_idx, width in col_widths.items():
+            ws.column_dimensions[get_column_letter(c_idx)].width = max(10, min(50, width * 1.4 + 2))
+
+    if default_ws is not None:
+        wb.remove(default_ws)
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    data = buf.getvalue()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_bytes(target, data)
+    rel = target.relative_to(workspace_root())
+    return (
+        f"已生成 Excel 工作簿 {rel}（{len(data)} 字节，"
+        f"工作表 {len(created_names)} 个：{', '.join(created_names)}，数据行 {total_rows} 行）；"
+        f"绝对路径：{target}"
+    )
 
 
 @tool(parse_docstring=True)
@@ -1847,6 +2149,8 @@ FILE_TOOLS = [
     read_xlsx,
     read_pdf,
     write_file,
+    write_docx,
+    write_xlsx,
     append_file,
     save_json,
     create_directory,

@@ -89,6 +89,8 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
 
     # 文件写入工具：会修改 data/ 沙箱内的项目数据。
     "write_file": "workspace_write",
+    "write_docx": "workspace_write",
+    "write_xlsx": "workspace_write",
     "append_file": "workspace_write",
     "save_json": "workspace_write",
     "generate_chart": "workspace_write",

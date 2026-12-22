@@ -433,6 +433,7 @@ _FILE_MGMT_TOOLS = frozenset({
     "delete_file", "copy_directory", "move_directory", "delete_directory",
 })
 _DOC_TOOLS = frozenset({"read_docx", "read_xlsx", "read_pdf", "ocr_document"})
+_DOC_WRITE_TOOLS = frozenset({"write_docx", "write_xlsx"})
 _CHART_TOOLS = frozenset({"generate_chart"})
 _WEB_TOOLS = frozenset({"web_search", "fetch_web_page", "github_source", "deepwiki_structure", "deepwiki_question"})
 _MCP_CAP_TOOLS = frozenset({"install_skill", "configure_mcp_server", "call_mcp_tool", "read_mcp_resource", "get_mcp_prompt"})
@@ -505,6 +506,7 @@ def _select_run_tool_profile(instruction: str, ctx: AgentContext) -> tuple[str, 
         selected.update(_FILE_MGMT_TOOLS)
     if _DOC_HINT_RE.search(instruction):
         selected.update(_DOC_TOOLS)
+        selected.update(_DOC_WRITE_TOOLS)
         has_office = True
     if _CHART_HINT_RE.search(instruction):
         selected.update(_CHART_TOOLS)

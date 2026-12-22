@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -72,7 +73,7 @@ _READONLY_PLAN_GUARD_RE = re.compile(
 )
 
 _SEQUENTIAL_FILE_OUTPUT_RE = re.compile(
-    r"(?:然后|接着|随后|最后)\s*(?:再)?\s*(?:写入|保存|生成|创建|输出|导出)[^，。；,.!?\n]*[\w./-]+\.(?:md|txt|json|csv|py|js|ts|html|css|ya?ml|toml|xml|log)\b",
+    r"(?:然后|接着|随后|最后)\s*(?:再)?\s*(?:写入|保存|生成|创建|输出|导出)[^，。；,.!?\n]*[\w./-]+\.(?:md|txt|json|csv|docx|xlsx|py|js|ts|html|css|ya?ml|toml|xml|log)\b",
     re.I,
 )
 
@@ -84,7 +85,7 @@ _WRITE_QUESTION_RE = re.compile(
     re.I,
 )
 _EXPLICIT_FILE_TARGET_RE = re.compile(
-    r"[\w./-]+\.(?:md|txt|json|csv|py|js|ts|jsx|tsx|html|css|ya?ml|toml|xml|log)\b",
+    r"[\w./-]+\.(?:md|txt|json|csv|docx|xlsx|py|js|ts|jsx|tsx|html|css|ya?ml|toml|xml|log)\b",
     re.I,
 )
 
@@ -444,6 +445,39 @@ class GeneralWriteVerifier:
                 text = target.read_text(encoding="utf-8")
                 return "<svg" in text.lower() and "</svg>" in text.lower(), target
             except (OSError, UnicodeError):
+                return False, None
+        if name == "write_docx" or suffix == ".docx":
+            try:
+                if target.stat().st_size <= 0 or not zipfile.is_zipfile(target):
+                    return False, None
+                with zipfile.ZipFile(target) as archive:
+                    if archive.testzip() is not None:
+                        return False, None
+                rel = target.relative_to(self.root).as_posix()
+                with workspace_scope(self.root):
+                    raw = files_mod.read_docx.func(rel)
+                payload = json.loads(raw)
+                return isinstance(payload, dict) and isinstance(payload.get("paragraphs"), list), target
+            except (OSError, ValueError, zipfile.BadZipFile, RuntimeError):
+                return False, None
+        if name == "write_xlsx" or suffix == ".xlsx":
+            try:
+                if target.stat().st_size <= 0 or not zipfile.is_zipfile(target):
+                    return False, None
+                with zipfile.ZipFile(target) as archive:
+                    if archive.testzip() is not None:
+                        return False, None
+                rel = target.relative_to(self.root).as_posix()
+                with workspace_scope(self.root):
+                    raw = files_mod.read_xlsx.func(rel)
+                payload = json.loads(raw)
+                return (
+                    isinstance(payload, dict)
+                    and isinstance(payload.get("sheets"), list)
+                    and bool(payload["sheets"])
+                    and isinstance(payload.get("rows"), list)
+                ), target
+            except (OSError, ValueError, zipfile.BadZipFile, RuntimeError):
                 return False, None
         if name == "write_file" and args.get("content") == "":
             return True, target

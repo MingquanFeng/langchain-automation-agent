@@ -553,7 +553,7 @@ class RuntimeConfig:
 
 
 TOOL_GROUPS: dict[str, frozenset[str]] = {
-    "office": frozenset({"read_docx", "read_xlsx", "read_pdf"}),
+    "office": frozenset({"read_docx", "read_xlsx", "read_pdf", "write_docx", "write_xlsx"}),
     "ocr": frozenset({"ocr_document"}),
     "chart": frozenset({"generate_chart"}),
     "web": frozenset({"web_search", "fetch_web_page", "github_source", "deepwiki_structure", "deepwiki_question"}),

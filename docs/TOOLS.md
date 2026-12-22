@@ -78,7 +78,9 @@
 |---|---|
 | read_pdf | 读取 PDF |
 | read_docx | 读取 Word 文档 |
-| read_excel | 读取 Excel |
+| write_docx | 将 Markdown（标题、段落、列表、表格、代码块）生成为 `.docx` Word 文档（已实现，基于 `python-docx`，`workspace_write` 风险等级） |
+| read_xlsx | 读取 Excel 工作簿 |
+| write_xlsx | 将多工作表结构化数据生成为 `.xlsx` Excel 工作簿，支持表头样式、数值类型与列宽自适应（已实现，基于 `openpyxl`，`workspace_write` 风险等级） |
 | read_csv | 读取 CSV |
 | generate_report | 生成报告 |
 | generate_chart | 生成图表 |

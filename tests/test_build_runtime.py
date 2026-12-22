@@ -48,6 +48,8 @@ def test_build_pyinstaller_args_keeps_runtime_assets_and_excludes_heavy_deps():
     assert "rfc3987_syntax" in args
     assert "langchain_deepseek" in args
     assert "langchain_openai" in args
+    assert "docx" in args
+    assert "openpyxl" in args
 
     excluded = {
         args[idx + 1]
@@ -56,6 +58,8 @@ def test_build_pyinstaller_args_keeps_runtime_assets_and_excludes_heavy_deps():
     }
     for name in ("torch", "cv2", "transformers", "scipy", "numpy", "pandas", "pytest"):
         assert name in excluded
+    for name in ("docx", "openpyxl", "lxml"):
+        assert name not in excluded
 
 
 def test_p8_test_build_config_and_script_keep_release_isolated():
