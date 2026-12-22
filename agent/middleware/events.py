@@ -89,7 +89,8 @@ from ..verification import (
 
 # 这些工具可直接或间接改变副本。命令也必须纳入扫描，才能发现脚本额外写入。
 _P4_AUDITED_TOOLS = {
-    "edit_file", "edit_files", "restore_file_backup", "write_file", "append_file",
+    "edit_file", "edit_files", "restore_file_backup", "write_file", "write_docx",
+    "write_xlsx", "append_file",
     "save_json", "generate_chart", "create_directory", "copy_file", "move_file",
     "delete_file", "copy_directory", "move_directory", "delete_directory",
     "run_command", "install_python_dependency", "git_stage", "git_commit", "git_branch",

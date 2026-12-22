@@ -1,6 +1,6 @@
 # 需求与实现差距
 
-状态复核日期：2026-12-19。原始 2026-12-01 审计快照保留在 [PROJECT_AUDIT.md](PROJECT_AUDIT.md)，后续实施与实测以 [NEXT_DEVELOPMENT_PLAN.md](NEXT_DEVELOPMENT_PLAN.md)、[DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) 和 `evals/results/` 为准。“已完成”只表示本行明确的范围有代码和验收证据；“部分完成”表示已有可用子集，不能把后续目标算作交付。优先级按单 Agent 业务闭环排序，不等于必须立即开发。
+状态复核日期：2026-12-22。原始 2026-12-01 审计快照保留在 [PROJECT_AUDIT.md](PROJECT_AUDIT.md)，后续实施与实测以 [PHASE6_13_PLAN.md](PHASE6_13_PLAN.md)、[NEXT_DEVELOPMENT_PLAN.md](NEXT_DEVELOPMENT_PLAN.md)、[DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) 和 `evals/results/` 为准。Phase 6～12、macOS 开机启动、`CLAUDE.md` 拆分与前端冒烟测试（`desktop/scripts/smoke.mjs`）均已完成；“已完成”只表示本行明确的范围有代码和验收证据，“部分完成”表示已有可用子集，不能把后续目标算作交付。优先级按单 Agent 业务闭环排序，不等于必须立即开发。
 
 ## 1. MVP 必选项逐项对照
 

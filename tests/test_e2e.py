@@ -115,6 +115,8 @@ def test_tool_is_callable(tool, tmp_path, monkeypatch):
         "content": "hello",
         "data": {"a": 1},
         "data_json": '{"a":1}',
+        "markdown": "# probe",
+        "sheets": [{"name": "S1", "headers": ["k"], "rows": [[1]]}],
         "pattern": "*",
         "query": "probe",
         "old_text": "hello",
