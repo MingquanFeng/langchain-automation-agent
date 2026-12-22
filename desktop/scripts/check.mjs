@@ -16,6 +16,7 @@ const jsFiles = [
   "scripts/move_app_to_desktop.mjs",
   "scripts/build_test_app.mjs",
   "scripts/check.mjs",
+  "scripts/smoke.mjs",
   "web/shared.js",
   "web/markdown.js",
   "web/history_date_filter.mjs",

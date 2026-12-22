@@ -728,24 +728,32 @@
     </section>
   </dialog>
 
-  <dialog id="taskReportDialog" aria-labelledby="taskReportTitle">
-    <section class="dialog-panel" style="max-width:760px;">
-      <header class="dialog-head">
+  <dialog id="taskReportDialog" aria-labelledby="taskReportTitle" style="border:1px solid var(--border, #d8e1ee);border-radius:16px;padding:0;max-width:760px;width:calc(100% - 40px);box-shadow:0 24px 60px rgba(15,23,42,0.18);background:var(--surface, #fff);color:var(--text, #1f2937);">
+    <section class="dialog-panel" style="padding:20px 24px;display:flex;flex-direction:column;gap:14px;">
+      <header class="dialog-head" style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;border-bottom:1px solid var(--border, #e5e7eb);padding-bottom:12px;">
         <div>
-          <h2 id="taskReportTitle">开发任务交付报告与安全同步</h2>
-          <p class="dialog-subtitle" id="taskReportStatus">按原工作区与任务编号回看证据（清理测试副本后仍可访问）。</p>
+          <h2 id="taskReportTitle" style="margin:0;font-size:18px;">开发任务交付报告与安全同步</h2>
+          <p class="dialog-subtitle" id="taskReportStatus" style="margin:4px 0 0;font-size:13px;color:var(--muted, #64748b);">按原工作区与任务编号回看证据（清理测试副本后仍可访问）。</p>
         </div>
-        <div style="display:flex;gap:8px;align-items:center;">
+        <div style="display:flex;gap:8px;align-items:center;flex-shrink:0;">
           <button class="history-refresh" id="refreshTaskReportButton" type="button">刷新</button>
           <button class="dialog-close" id="closeTaskReportDialog" type="button">关闭</button>
         </div>
       </header>
       <div class="dialog-body" style="display:flex;flex-direction:column;gap:12px;">
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <select id="taskReportSelect" aria-label="选择开发任务" style="flex:1;min-width:220px;"></select>
+          <select id="taskReportSelect" aria-label="选择开发任务" style="flex:1;min-width:200px;"></select>
+          <select id="taskDeliveryModeSelect" aria-label="交付模式" style="min-width:140px;">
+            <option value="worktree">写回工作树</option>
+            <option value="branch">新建功能分支提交</option>
+          </select>
           <button class="history-action" id="syncTaskReportButton" type="button" disabled>安全同步到原目录</button>
         </div>
-        <div id="taskReportBody" style="max-height:60vh;overflow:auto;display:flex;flex-direction:column;gap:10px;"></div>
+        <div id="taskBranchOptions" hidden style="display:none;gap:8px;align-items:center;flex-wrap:wrap;">
+          <input id="taskBranchNameInput" type="text" placeholder="新分支名（如 feat/phase12-demo）" style="flex:1;min-width:180px;">
+          <input id="taskCommitMessageInput" type="text" placeholder="提交说明（可选）" style="flex:1;min-width:180px;">
+        </div>
+        <div id="taskReportBody" style="max-height:58vh;overflow:auto;display:flex;flex-direction:column;gap:10px;"></div>
       </div>
     </section>
   </dialog>

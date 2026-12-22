@@ -151,6 +151,10 @@ const openTaskReportButton = $("#openTaskReportButton");
 const taskReportDialog = $("#taskReportDialog");
 const taskReportStatus = $("#taskReportStatus");
 const taskReportSelect = $("#taskReportSelect");
+const taskDeliveryModeSelect = $("#taskDeliveryModeSelect");
+const taskBranchOptions = $("#taskBranchOptions");
+const taskBranchNameInput = $("#taskBranchNameInput");
+const taskCommitMessageInput = $("#taskCommitMessageInput");
 const taskReportBody = $("#taskReportBody");
 const refreshTaskReportButton = $("#refreshTaskReportButton");
 const syncTaskReportButton = $("#syncTaskReportButton");
@@ -4971,6 +4975,80 @@ async function loadTaskReport(taskId) {
     }
     diffSec.append(diffList);
     taskReportBody.append(diffSec);
+
+    // Phase 12.1：里程碑与结构化任务笔记（读取失败不阻塞主报告展示）
+    const [msResp, notesResp] = await Promise.all([
+      serviceFetch(historyPath(`/dev-tasks/${encodeURIComponent(taskId)}/milestones`, "current")).catch(() => null),
+      serviceFetch(historyPath(`/dev-tasks/${encodeURIComponent(taskId)}/notes`, "current")).catch(() => null),
+    ]);
+    const msData = msResp && msResp.ok ? await msResp.json() : { items: [] };
+    const notesData = notesResp && notesResp.ok ? await notesResp.json() : { notes: {} };
+    const msItems = Array.isArray(msData.items) ? msData.items : [];
+    const msSec = document.createElement("div");
+    msSec.innerHTML = "<strong>里程碑进度</strong>";
+    const msList = document.createElement("ul");
+    for (const m of msItems) {
+      const li = document.createElement("li");
+      li.textContent = `${m.id} · ${m.title} [${m.status || "pending"}]` + (m.summary ? ` — ${m.summary}` : "");
+      msList.append(li);
+    }
+    if (!msItems.length) {
+      const li = document.createElement("li");
+      li.textContent = "暂无里程碑记录";
+      msList.append(li);
+    }
+    msSec.append(msList);
+    taskReportBody.append(msSec);
+
+    const notesObj = notesData.notes || {};
+    const notesSec = document.createElement("div");
+    notesSec.style.cssText = "display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--border);padding-top:8px;";
+    const notesTitle = document.createElement("strong");
+    notesTitle.textContent = "结构化任务笔记（每行一条，保存后跨轮压缩与续跑优先注入）";
+    notesSec.append(notesTitle);
+    const makeNoteArea = (label, key) => {
+      const wrap = document.createElement("label");
+      wrap.style.cssText = "display:flex;flex-direction:column;gap:2px;font-size:12px;";
+      const span = document.createElement("span");
+      span.textContent = label;
+      const ta = document.createElement("textarea");
+      ta.rows = 2;
+      ta.value = (Array.isArray(notesObj[key]) ? notesObj[key] : []).join("\n");
+      wrap.append(span, ta);
+      return { wrap, ta };
+    };
+    const dec = makeNoteArea("已确认设计决策", "decisions");
+    const con = makeNoteArea("接口约定", "contracts");
+    const pit = makeNoteArea("踩坑记录", "pitfalls");
+    const saveNotesBtn = document.createElement("button");
+    saveNotesBtn.type = "button";
+    saveNotesBtn.className = "history-action";
+    saveNotesBtn.style.alignSelf = "flex-start";
+    saveNotesBtn.textContent = "保存任务笔记";
+    saveNotesBtn.addEventListener("click", async () => {
+      saveNotesBtn.disabled = true;
+      const splitLines = (v) => v.split("\n").map((s) => s.trim()).filter(Boolean);
+      try {
+        const r = await serviceFetch(historyPath(`/dev-tasks/${encodeURIComponent(taskId)}/notes`, "current"), {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            decisions: splitLines(dec.ta.value),
+            contracts: splitLines(con.ta.value),
+            pitfalls: splitLines(pit.ta.value),
+            replace: true,
+          }),
+        });
+        if (!r.ok) throw await apiError(r, "保存任务笔记失败");
+        addNotice(`已保存任务 ${taskId} 的结构化笔记。`);
+      } catch (err) {
+        addNotice(err.message || "保存任务笔记失败。", true);
+      } finally {
+        saveNotesBtn.disabled = false;
+      }
+    });
+    notesSec.append(dec.wrap, con.wrap, pit.wrap, saveNotesBtn);
+    taskReportBody.append(notesSec);
   } catch (error) {
     taskReportStatus.textContent = error.message;
   }
@@ -5096,15 +5174,52 @@ if (refreshTaskReportButton) refreshTaskReportButton.addEventListener("click", (
 if (taskReportSelect) taskReportSelect.addEventListener("change", () => {
   if (taskReportSelect.value) void loadTaskReport(taskReportSelect.value);
 });
+if (taskDeliveryModeSelect) {
+  taskDeliveryModeSelect.addEventListener("change", () => {
+    const isBranch = taskDeliveryModeSelect.value === "branch";
+    if (taskBranchOptions) {
+      taskBranchOptions.hidden = !isBranch;
+      taskBranchOptions.style.display = isBranch ? "flex" : "none";
+    }
+    if (syncTaskReportButton) {
+      syncTaskReportButton.textContent = isBranch ? "创建分支并提交（不推送）" : "安全同步到原目录";
+    }
+  });
+}
 if (syncTaskReportButton) syncTaskReportButton.addEventListener("click", async () => {
   const taskId = taskReportSelect?.value;
   if (!taskId) return;
+  const deliveryMode = taskDeliveryModeSelect?.value === "branch" ? "branch" : "worktree";
+  const branchName = (taskBranchNameInput?.value || "").trim();
+  if (deliveryMode === "branch" && !branchName) {
+    addNotice("请输入新功能分支名。", true);
+    taskBranchNameInput?.focus();
+    return;
+  }
   syncTaskReportButton.disabled = true;
   try {
-    const resp = await serviceFetch(historyPath(`/dev-tasks/${encodeURIComponent(taskId)}/sync`, "current"), { method: "POST" });
+    const resp = await serviceFetch(historyPath(`/dev-tasks/${encodeURIComponent(taskId)}/sync`, "current"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        delivery_mode: deliveryMode,
+        branch_name: branchName,
+        commit_message: (taskCommitMessageInput?.value || "").trim(),
+      }),
+    });
     const data = await resp.json();
-    addNotice(data.ok ? `任务 ${taskId} 已安全同步并交付。` : `同步受阻：${data.reason || "存在冲突"}`, !data.ok);
+    if (data.ok && deliveryMode === "branch") {
+      addNotice(`任务 ${taskId} 已在分支 ${data.branch_name || branchName} 提交（${data.commit_sha || ""}，未 push）。`);
+    } else {
+      addNotice(data.ok ? `任务 ${taskId} 已安全同步并交付。` : `同步受阻：${data.reason || "存在冲突"}`, !data.ok);
+    }
     await loadTaskReport(taskId);
+    if (data.changelog && taskReportBody) {
+      const pre = document.createElement("pre");
+      pre.style.cssText = "white-space:pre-wrap;font-size:12px;padding:8px;border:1px solid var(--border);border-radius:6px;";
+      pre.textContent = data.changelog;
+      taskReportBody.prepend(pre);
+    }
   } catch (error) {
     addNotice(error.message, true);
     syncTaskReportButton.disabled = false;
