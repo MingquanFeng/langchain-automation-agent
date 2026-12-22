@@ -170,15 +170,15 @@ flowchart LR
 
 ---
 
-### Phase 12：大需求编排与高级交付（P2，覆盖 C5）
+### Phase 12：大需求编排与高级交付（P2，覆盖 C5，**状态：已完成**）
 
 **12.1 里程碑拆分与结构化任务笔记**
-- 支持将大需求拆为多个里程碑，每个里程碑独立授权、独立验证与交付，状态持久化至 `dev_tasks`。
-- 新增工作区/任务级结构化笔记（已确认设计决策、接口约定、踩坑记录），在跨轮压缩与重启续跑时优先注入，避免推理丢失。
+- `runtime/storage.py`：`dev_tasks` 新增 `milestones_json` 与 `notes_json`（含自动 `ALTER TABLE` 迁移），提供脱敏的里程碑与结构化笔记（设计决策、接口约定、踩坑记录）读写接口；`runtime/routes_history.py` 新增 `GET/PUT /dev-tasks/{task_id}/notes` 与 `GET/PUT /dev-tasks/{task_id}/milestones`。
+- `agent/middleware/custom.py` 与 `agent/task_delivery.py`：在上下文注入与恢复上下文中优先注入任务级结构化笔记与里程碑状态，避免跨轮压缩与重启续跑丢失推理。
 
 **12.2 分支交付与数据库迁移演练**
-- `agent/task_delivery.py`：在“写回工作树”之外新增可选交付模式“新建功能分支 + `git_commit` + 生成变更说明”（复用 `git_branch`/`git_commit` 逐次强审批，绝不自动 `push`）。
-- 支持在隔离测试库上演练数据库迁移（如 `alembic upgrade/downgrade`），禁止直接对原库或生产库执行迁移。
+- `agent/task_delivery.py` 与 `runtime/routes_history.py`：在“写回工作树”之外新增可选 `delivery_mode="branch"` 分支交付（`deliver_task_on_branch`：新建本地功能分支 + 安全写回 + 仅暂存同步文件并提交 + 生成变更说明，绝不自动 `push`）。
+- `agent/tools/commands.py`：新增 `alembic` 迁移演练白名单（`current`/`history`/`upgrade head|+1`/`downgrade -1|base`），强制 `--sql` 离线演练或 `.axu-repro/` 隔离测试库，禁止直连原库或生产库。
 
 ---
 

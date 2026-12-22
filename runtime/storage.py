@@ -526,6 +526,8 @@ class RuntimeStore:
                         budget_limits_json TEXT NOT NULL DEFAULT '{}',
                         budget_exhausted INTEGER NOT NULL DEFAULT 0,
                         budget_exhausted_reason TEXT NOT NULL DEFAULT '',
+                        milestones_json TEXT NOT NULL DEFAULT '[]',
+                        notes_json TEXT NOT NULL DEFAULT '{}',
                         created_at REAL NOT NULL,
                         updated_at REAL NOT NULL
                     )"""
@@ -543,6 +545,8 @@ class RuntimeStore:
                     ("budget_limits_json", "TEXT NOT NULL DEFAULT '{}'"),
                     ("budget_exhausted", "INTEGER NOT NULL DEFAULT 0"),
                     ("budget_exhausted_reason", "TEXT NOT NULL DEFAULT ''"),
+                    ("milestones_json", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("notes_json", "TEXT NOT NULL DEFAULT '{}'"),
                 ):
                     if name not in dev_task_columns:
                         connection.execute(f"ALTER TABLE dev_tasks ADD COLUMN {name} {definition}")
@@ -2524,6 +2528,8 @@ class RuntimeStore:
             "budget_limits": _load_json(_opt_col("budget_limits_json", "{}"), {}),
             "budget_exhausted": bool(_opt_col("budget_exhausted", 0)),
             "budget_exhausted_reason": _opt_col("budget_exhausted_reason", "") or "",
+            "milestones": _load_json(_opt_col("milestones_json", "[]"), []),
+            "notes": _load_json(_opt_col("notes_json", "{}"), {}),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -2726,6 +2732,105 @@ class RuntimeStore:
                         task_id,
                     ),
                 )
+
+    def get_dev_task_notes(self, task_id: str) -> dict[str, list[str]]:
+        """Phase 12.1：读取开发任务的结构化笔记（设计决策、接口约定、踩坑记录）。"""
+        task = self.get_dev_task(task_id)
+        raw = (task or {}).get("notes") if isinstance((task or {}).get("notes"), dict) else {}
+        return {
+            key: [str(item) for item in (raw.get(key) or []) if isinstance(item, str) and item.strip()]
+            for key in ("decisions", "contracts", "pitfalls")
+        }
+
+    def update_dev_task_notes(
+        self,
+        task_id: str,
+        *,
+        decisions: list[str] | None = None,
+        contracts: list[str] | None = None,
+        pitfalls: list[str] | None = None,
+        replace: bool = False,
+    ) -> dict[str, list[str]]:
+        """Phase 12.1：追加或替换开发任务的结构化笔记，写入前执行脱敏与条数/长度上限裁剪。"""
+        if not task_id:
+            raise ValueError("task_id 不能为空。")
+        current = {"decisions": [], "contracts": [], "pitfalls": []} if replace else self.get_dev_task_notes(task_id)
+        updates = {"decisions": decisions, "contracts": contracts, "pitfalls": pitfalls}
+        for key, items in updates.items():
+            if items is None:
+                continue
+            merged = list(current[key])
+            for raw in items:
+                if not isinstance(raw, str):
+                    continue
+                cleaned = redact_sensitive_text(raw.strip())[:400]
+                if cleaned and cleaned not in merged:
+                    merged.append(cleaned)
+            current[key] = merged[-20:]
+        self.initialize()
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE dev_tasks SET notes_json = ?, updated_at = ? WHERE task_id = ?",
+                (json.dumps(current, ensure_ascii=False), time.time(), task_id),
+            )
+        return current
+
+    def list_dev_task_milestones(self, task_id: str) -> list[dict[str, Any]]:
+        """Phase 12.1：读取开发任务的里程碑列表。"""
+        task = self.get_dev_task(task_id)
+        raw = (task or {}).get("milestones")
+        return list(raw) if isinstance(raw, list) else []
+
+    def upsert_dev_task_milestones(
+        self,
+        task_id: str,
+        milestones: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Phase 12.1：按 id 合并或新增里程碑，保留独立状态与授权/验证边界。"""
+        if not task_id:
+            raise ValueError("task_id 不能为空。")
+        valid_statuses = {"pending", "authorized", "in_progress", "verified", "delivered", "blocked"}
+        now = time.time()
+        existing = {
+            str(item.get("id")): dict(item)
+            for item in self.list_dev_task_milestones(task_id)
+            if isinstance(item, dict) and item.get("id")
+        }
+        order = list(existing.keys())
+        for item in milestones:
+            if not isinstance(item, dict):
+                raise ValueError("里程碑项必须是对象。")
+            mid = str(item.get("id") or "").strip()
+            title = redact_sensitive_text(str(item.get("title") or "").strip())[:160]
+            if not mid or not title:
+                raise ValueError("每个里程碑必须包含非空 id 与 title。")
+            status = str(item.get("status") or "pending").strip().lower()
+            if status not in valid_statuses:
+                raise ValueError(f"不支持的里程碑状态：{status}")
+            summary = redact_sensitive_text(str(item.get("summary") or "").strip())[:400]
+            scope_paths = [
+                str(p).strip() for p in (item.get("scope_paths") or [])
+                if isinstance(p, str) and p.strip()
+            ][:50]
+            entry = {
+                "id": mid,
+                "title": title,
+                "status": status,
+                "summary": summary,
+                "scope_paths": scope_paths,
+                "updated_at": now,
+            }
+            if mid not in existing:
+                order.append(mid)
+            existing[mid] = entry
+        result = [existing[mid] for mid in order[:30]]
+        self.initialize()
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE dev_tasks SET milestones_json = ?, updated_at = ? WHERE task_id = ?",
+                (json.dumps(result, ensure_ascii=False), now, task_id),
+            )
+        return result
 
     def get_dev_task(self, task_id: str, *, workspace: str | None = None) -> dict[str, Any] | None:
         """按 task_id 读取持久化开发任务（支持工作区隔离）。"""

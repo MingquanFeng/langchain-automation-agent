@@ -679,6 +679,27 @@ class ContextInjectionMiddleware(AgentMiddleware):
                 )
             if p5_lines:
                 extra += "\n\n[验证与预算状态]\n" + "\n".join(p5_lines)
+        # Phase 12.1：跨轮压缩与重启续跑时优先注入任务级结构化笔记与里程碑状态。
+        store_for_notes = getattr(ctx, "runtime_store", None)
+        dev_task_id_val = getattr(ctx, "dev_task_id", "")
+        if dev_task_id_val and store_for_notes is not None:
+            p12_lines: list[str] = []
+            if hasattr(store_for_notes, "list_dev_task_milestones"):
+                ms_list = store_for_notes.list_dev_task_milestones(dev_task_id_val)
+                if ms_list:
+                    ms_text = "；".join(
+                        f"{m.get('id')}:{m.get('title')}[{m.get('status')}]"
+                        for m in ms_list[:8]
+                    )
+                    p12_lines.append(f"里程碑进度：{ms_text}")
+            if hasattr(store_for_notes, "get_dev_task_notes"):
+                notes = store_for_notes.get_dev_task_notes(dev_task_id_val)
+                for label, key in (("已确认设计决策", "decisions"), ("接口约定", "contracts"), ("踩坑记录", "pitfalls")):
+                    items = notes.get(key) or []
+                    if items:
+                        p12_lines.append(f"{label}：" + "；".join(items[-6:]))
+            if p12_lines:
+                extra += "\n\n[结构化任务笔记与里程碑]\n" + "\n".join(p12_lines)
         # 工作台批准范围后会在同一轮中切换执行副本。把当前真实状态逐次注入模型，
         # 避免模型沿用批准前的“副本不存在”结论而手工复制或改写原目录。
         isolated_copy = getattr(ctx, "isolated_copy", None)

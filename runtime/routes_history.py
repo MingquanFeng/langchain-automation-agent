@@ -1258,10 +1258,26 @@ def get_dev_task_screenshot_route(
     return Response(content=file_path.read_bytes(), media_type="image/png")
 
 
-@router.post("/dev-tasks/{task_id}/sync")
-def sync_dev_task_route(task_id: str, scope: HistoryScope = "current") -> dict:
-    """P7.3 / P7.4：执行同步前统一核对并安全写回已批准差异到原目录。"""
-    from agent.task_delivery import sync_task_to_source
+class DevTaskNotesRequest(BaseModel):
+    decisions: list[str] | None = None
+    contracts: list[str] | None = None
+    pitfalls: list[str] | None = None
+    replace: bool = False
+
+
+class DevTaskMilestonesRequest(BaseModel):
+    milestones: list[dict] = Field(default_factory=list)
+
+
+class DevTaskSyncRequest(BaseModel):
+    delivery_mode: Literal["worktree", "branch"] = "worktree"
+    branch_name: str = ""
+    commit_message: str = ""
+
+
+@router.get("/dev-tasks/{task_id}/notes")
+def get_dev_task_notes_route(task_id: str, scope: HistoryScope = "current") -> dict:
+    """Phase 12.1：读取开发任务的结构化笔记。"""
     from runtime import server as server_mod
 
     workspace = _history_workspace(scope)
@@ -1269,6 +1285,91 @@ def sync_dev_task_route(task_id: str, scope: HistoryScope = "current") -> dict:
     task = store.get_dev_task(task_id, workspace=workspace)
     if task is None:
         raise HTTPException(status_code=404, detail="当前工作区下没有该开发任务")
+    return {"task_id": task_id, "notes": store.get_dev_task_notes(task_id)}
+
+
+@router.put("/dev-tasks/{task_id}/notes")
+def update_dev_task_notes_route(
+    task_id: str,
+    body: DevTaskNotesRequest,
+    scope: HistoryScope = "current",
+) -> dict:
+    """Phase 12.1：更新开发任务的结构化笔记（设计决策、接口约定、踩坑记录）。"""
+    from runtime import server as server_mod
+
+    workspace = _history_workspace(scope)
+    store = server_mod.app.state.runtime_store
+    task = store.get_dev_task(task_id, workspace=workspace)
+    if task is None:
+        raise HTTPException(status_code=404, detail="当前工作区下没有该开发任务")
+    notes = store.update_dev_task_notes(
+        task_id,
+        decisions=body.decisions,
+        contracts=body.contracts,
+        pitfalls=body.pitfalls,
+        replace=body.replace,
+    )
+    return {"task_id": task_id, "notes": notes}
+
+
+@router.get("/dev-tasks/{task_id}/milestones")
+def list_dev_task_milestones_route(task_id: str, scope: HistoryScope = "current") -> dict:
+    """Phase 12.1：读取开发任务的里程碑列表。"""
+    from runtime import server as server_mod
+
+    workspace = _history_workspace(scope)
+    store = server_mod.app.state.runtime_store
+    task = store.get_dev_task(task_id, workspace=workspace)
+    if task is None:
+        raise HTTPException(status_code=404, detail="当前工作区下没有该开发任务")
+    return {"task_id": task_id, "items": store.list_dev_task_milestones(task_id)}
+
+
+@router.put("/dev-tasks/{task_id}/milestones")
+def upsert_dev_task_milestones_route(
+    task_id: str,
+    body: DevTaskMilestonesRequest,
+    scope: HistoryScope = "current",
+) -> dict:
+    """Phase 12.1：新增或更新开发任务的里程碑状态与范围。"""
+    from runtime import server as server_mod
+
+    workspace = _history_workspace(scope)
+    store = server_mod.app.state.runtime_store
+    task = store.get_dev_task(task_id, workspace=workspace)
+    if task is None:
+        raise HTTPException(status_code=404, detail="当前工作区下没有该开发任务")
+    try:
+        items = store.upsert_dev_task_milestones(task_id, body.milestones)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"task_id": task_id, "items": items}
+
+
+@router.post("/dev-tasks/{task_id}/sync")
+def sync_dev_task_route(
+    task_id: str,
+    body: DevTaskSyncRequest | None = None,
+    scope: HistoryScope = "current",
+) -> dict:
+    """P7.3 / P7.4 / Phase 12.2：执行同步前统一核对，支持写回工作树或新建功能分支本地提交。"""
+    from agent.task_delivery import deliver_task_on_branch, sync_task_to_source
+    from runtime import server as server_mod
+
+    workspace = _history_workspace(scope)
+    store = server_mod.app.state.runtime_store
+    task = store.get_dev_task(task_id, workspace=workspace)
+    if task is None:
+        raise HTTPException(status_code=404, detail="当前工作区下没有该开发任务")
+    if body is not None and body.delivery_mode == "branch":
+        return deliver_task_on_branch(
+            store,
+            task_id=task_id,
+            workspace=task["workspace"],
+            branch_name=body.branch_name,
+            commit_message=body.commit_message,
+            user_confirmed_sync=True,
+        )
     return sync_task_to_source(store, task_id=task_id, workspace=task["workspace"], user_confirmed_sync=True)
 
 

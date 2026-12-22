@@ -20,6 +20,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import subprocess
 import threading
 import time
 from typing import Any, Callable
@@ -277,6 +278,8 @@ def build_task_recovery_context(
         "copy_root_exists": copy_exists,
         "pending_write_verifications": pending_writes,
         "can_reauthorize": can_reauthorize,
+        "milestones": list(dev_task.get("milestones") or []),
+        "task_notes": dict(dev_task.get("notes") or {}),
     }
 
 
@@ -1115,6 +1118,174 @@ def sync_task_to_source(
                 "report": report,
                 "reason": recovery["reason"],
             }
+
+
+_BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,80}$")
+
+
+def _run_git_cmd(cwd: Path, args: list[str], timeout: int = 20) -> tuple[int | None, str]:
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        return proc.returncode, redact_sensitive_text(out)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, str(exc)
+
+
+def _validate_delivery_branch_name(name: str) -> tuple[str | None, str]:
+    cleaned = (name or "").strip()
+    if (
+        not cleaned
+        or not _BRANCH_NAME_RE.match(cleaned)
+        or cleaned.startswith(("-", "/", "."))
+        or cleaned.endswith(("/", "."))
+        or ".." in cleaned
+        or "//" in cleaned
+        or cleaned.upper() == "HEAD"
+        or cleaned.startswith("refs/")
+    ):
+        return None, f"分支名不合法：{name}"
+    return cleaned, ""
+
+
+def deliver_task_on_branch(
+    store: Any,
+    *,
+    task_id: str,
+    workspace: str,
+    branch_name: str,
+    commit_message: str = "",
+    acceptance_cleanup: dict[str, Any] | None = None,
+    user_confirmed_sync: bool = False,
+) -> dict[str, Any]:
+    """Phase 12.2：新建本地功能分支 + 安全写回 + git_commit + 生成变更说明（绝不自动 push）。"""
+    if not user_confirmed_sync:
+        return {
+            "ok": False,
+            "sync_state": "sync_blocked",
+            "delivery_mode": "branch",
+            "reason": "分支交付需要用户显式确认。",
+        }
+    validated_branch, err = _validate_delivery_branch_name(branch_name)
+    if err or not validated_branch:
+        return {
+            "ok": False,
+            "sync_state": "sync_blocked",
+            "delivery_mode": "branch",
+            "reason": err,
+        }
+    source_root = Path(workspace).expanduser().resolve()
+    with get_workspace_sync_lock(source_root):
+        code, inside = _run_git_cmd(source_root, ["rev-parse", "--is-inside-work-tree"])
+        if code != 0 or inside.strip() != "true":
+            return {
+                "ok": False,
+                "sync_state": "sync_blocked",
+                "delivery_mode": "branch",
+                "reason": "原工作目录不是 Git 仓库，无法执行分支交付。",
+            }
+        b_code, orig_branch = _run_git_cmd(source_root, ["rev-parse", "--abbrev-ref", "HEAD"])
+        orig_branch = orig_branch.strip() if b_code == 0 else ""
+        ex_code, _ = _run_git_cmd(source_root, ["show-ref", "--verify", f"refs/heads/{validated_branch}"])
+        if ex_code == 0:
+            return {
+                "ok": False,
+                "sync_state": "sync_blocked",
+                "delivery_mode": "branch",
+                "reason": f"分支已存在：{validated_branch}，请更换新功能分支名。",
+            }
+        st_code, staged_out = _run_git_cmd(source_root, ["diff", "--cached", "--name-only"])
+        if st_code == 0 and staged_out.strip():
+            return {
+                "ok": False,
+                "sync_state": "sync_blocked",
+                "delivery_mode": "branch",
+                "reason": "原仓库存在已暂存（staged）改动，已阻止自动切换分支与提交。",
+            }
+        pre = preflight_sync_to_source(
+            store,
+            task_id=task_id,
+            workspace=workspace,
+            acceptance_cleanup=acceptance_cleanup,
+            user_confirmed_sync=True,
+        )
+        if not pre["ok"]:
+            return {**pre, "delivery_mode": "branch"}
+
+        co_code, co_out = _run_git_cmd(source_root, ["checkout", "-b", validated_branch])
+        if co_code != 0:
+            return {
+                "ok": False,
+                "sync_state": "sync_blocked",
+                "delivery_mode": "branch",
+                "reason": f"创建分支失败：{co_out}",
+            }
+
+        sync_res = sync_task_to_source(
+            store,
+            task_id=task_id,
+            workspace=workspace,
+            acceptance_cleanup=acceptance_cleanup,
+            user_confirmed_sync=True,
+        )
+        if not sync_res.get("ok"):
+            if orig_branch and orig_branch != "HEAD":
+                _run_git_cmd(source_root, ["checkout", orig_branch])
+            return {**sync_res, "delivery_mode": "branch", "branch_name": validated_branch}
+
+        synced_paths = [
+            f["path"] for f in (sync_res.get("files") or [])
+            if isinstance(f, dict) and f.get("path")
+        ]
+        add_code, add_out = _run_git_cmd(source_root, ["add", "--", *synced_paths])
+        if add_code != 0:
+            return {
+                "ok": False,
+                "sync_state": "sync_blocked",
+                "delivery_mode": "branch",
+                "branch_name": validated_branch,
+                "reason": f"暂存交付文件失败：{add_out}",
+            }
+        final_msg = redact_sensitive_text(
+            (commit_message or f"feat(task-{task_id[:8]}): 交付开发任务变更").strip()
+        )[:2000]
+        cm_code, cm_out = _run_git_cmd(source_root, ["commit", "-m", final_msg])
+        if cm_code != 0:
+            return {
+                "ok": False,
+                "sync_state": "sync_blocked",
+                "delivery_mode": "branch",
+                "branch_name": validated_branch,
+                "reason": f"本地提交失败：{cm_out}",
+            }
+        sha_code, commit_sha = _run_git_cmd(source_root, ["rev-parse", "--short", "HEAD"])
+        commit_sha = commit_sha.strip() if sha_code == 0 else ""
+        changelog_lines = [
+            f"# 分支交付变更说明（`{validated_branch}`）",
+            "",
+            f"- 任务 ID：`{task_id}`",
+            f"- 提交：`{commit_sha}` — {final_msg}",
+            "- 已同步并提交文件：",
+            *[f"  - `{p}`" for p in synced_paths],
+            "",
+            "> 未执行 `git push`，请审阅后按需推送。",
+        ]
+        return {
+            **sync_res,
+            "delivery_mode": "branch",
+            "branch_name": validated_branch,
+            "commit_sha": commit_sha,
+            "commit_message": final_msg,
+            "changelog": "\n".join(changelog_lines),
+            "pushed": False,
+        }
 
 
 def _rollback_sync_batch_locked(

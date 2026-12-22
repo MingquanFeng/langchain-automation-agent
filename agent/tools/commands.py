@@ -777,6 +777,45 @@ def _validate_argv(
                 raise CommandValidationError(f"go {subcommand} 目标路径必须位于当前工作目录内。")
         return argv, resolved_cwd, "go_check"
 
+    if command == "alembic" and len(argv) >= 2:
+        if _nearest_project_root(resolved_cwd, root, ("alembic.ini",)) is None:
+            raise CommandValidationError("当前工作目录未找到 alembic.ini，无法演练数据库迁移。")
+        sub = argv[1]
+        rest = argv[2:]
+        if sub in {"current", "history"} and len(rest) <= 2:
+            return argv, resolved_cwd, "migration_rehearsal"
+        allowed_targets = {
+            ("upgrade", "head"),
+            ("upgrade", "+1"),
+            ("downgrade", "-1"),
+            ("downgrade", "base"),
+        }
+        if not rest or (sub, rest[0]) not in allowed_targets:
+            raise CommandValidationError("alembic 仅允许 current、history 或 upgrade head/+1、downgrade -1/base。")
+        extra = rest[1:]
+        lower_joined = " ".join(extra).lower()
+        if any(bad in lower_joined for bad in ("prod", "production")):
+            raise CommandValidationError("禁止对生产库执行 alembic 迁移演练。")
+        has_sql_dry_run = "--sql" in extra
+        has_isolated_db = False
+        for idx, token in enumerate(extra):
+            if token == "-x" and idx + 1 < len(extra) and extra[idx + 1].startswith("db="):
+                db_val = extra[idx + 1][3:].strip()
+                if db_val.startswith("sqlite:///"):
+                    db_val = db_val[len("sqlite:///"):]
+                db_path = (resolved_cwd / db_val).resolve() if db_val else None
+                if (
+                    db_path is not None
+                    and db_path.is_relative_to(root)
+                    and (".axu-repro" in db_path.parts or "tmp" in db_path.name.lower() or "test" in db_path.name.lower())
+                ):
+                    has_isolated_db = True
+        if not (has_sql_dry_run or has_isolated_db):
+            raise CommandValidationError(
+                "禁止直接对原库执行迁移演练：请使用 --sql 离线演练，或通过 -x db=.axu-repro/test.sqlite 指定隔离测试库。"
+            )
+        return argv, resolved_cwd, "migration_rehearsal"
+
     if command == "cargo" and len(argv) >= 2:
         if _nearest_project_root(resolved_cwd, root, ("Cargo.toml",)) is None:
             raise CommandValidationError("当前工作目录未识别为 Rust 项目，不能运行 Cargo。")
@@ -824,6 +863,7 @@ def prepare_command_preview(
         "rust_check": ("cargo",),
         "rust_format_check": ("cargo",),
         "go_check": ("go",),
+        "migration_rehearsal": ("alembic",),
         "repro_script": ("node",) if Path(normalized[0]).name == "node" else (),
         "project_check": (normalized[0],),
     }.get(category, ())
