@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sys
+from collections import Counter
 from typing import Any, Literal
 from urllib.parse import urlparse
 
@@ -345,6 +347,9 @@ def configure_mcp_server(
     )
 
 
+# 工具智能发现：最大返回条数、MCP 缓存提示上限与扩展同义词表
+_MAX_SEARCH_TOOLS_RESULTS = 8
+_MAX_MCP_HINT_RESULTS = 3
 _TOOL_KEYWORD_SYNONYMS: dict[str, tuple[str, ...]] = {
     "图表": ("chart", "generate_chart", "svg"),
     "可视化": ("chart", "generate_chart"),
@@ -354,14 +359,169 @@ _TOOL_KEYWORD_SYNONYMS: dict[str, tuple[str, ...]] = {
     "文档": ("docx", "pdf", "xlsx", "read_docx", "write_docx", "read_pdf", "read_xlsx", "write_xlsx"),
     "扫描": ("ocr", "ocr_document"),
     "图片": ("ocr", "ocr_document"),
+    "文字": ("ocr", "ocr_document"),
+    "识别": ("ocr", "ocr_document"),
+    "提取": ("ocr", "read_pdf", "read_docx", "read_xlsx"),
+    "pdf": ("read_pdf", "ocr_document"),
     "网页": ("web", "fetch_web_page", "web_search"),
+    "抓取": ("fetch_web_page", "web"),
     "联网": ("web", "web_search", "fetch_web_page"),
     "搜索": ("search", "web_search", "search_files", "search_text", "batch_search_text"),
     "备份": ("backup", "list_file_backups", "restore_file_backup"),
+    "恢复": ("restore_file_backup", "backup"),
     "通知": ("notify", "notify_summary"),
+    "推送": ("notify", "notify_summary"),
     "技能": ("skill", "install_skill"),
     "仓库": ("github", "deepwiki", "git"),
+    "提交": ("git_commit", "git_stage", "git_log"),
+    "分支": ("git_branch", "git_status"),
+    "历史": ("git_log", "list_file_backups"),
+    "差异": ("git_diff", "review_changes", "review_copy_changes"),
 }
+
+_TOKEN_SPLIT_RE = re.compile(r"[\s,，、；;：:/\\|()（）\[\]{}\"'`]+")
+_ASCII_WORD_RE = re.compile(r"[a-z0-9_]+")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+
+
+def _tokenize_tool_text(text: str) -> list[str]:
+    """将工具检索文本拆分为小写词项（兼容 snake_case 拆分与中文双字切分）。"""
+    lowered = str(text or "").lower()
+    tokens: list[str] = []
+    for word in _ASCII_WORD_RE.findall(lowered):
+        tokens.append(word)
+        if "_" in word:
+            tokens.extend(part for part in word.split("_") if part)
+    for run in _CJK_RUN_RE.findall(lowered):
+        if len(run) == 1:
+            tokens.append(run)
+        else:
+            tokens.append(run)
+            for idx in range(len(run) - 1):
+                tokens.append(run[idx:idx + 2])
+    return tokens
+
+
+def _extract_tool_args_text(tool_obj: Any) -> str:
+    """提取工具参数名与说明文本，用于扩展多字段检索召回。"""
+    parts: list[str] = []
+    raw_args = getattr(tool_obj, "args", None)
+    if isinstance(raw_args, dict):
+        for arg_name, meta in raw_args.items():
+            if arg_name == "runtime":
+                continue
+            parts.append(str(arg_name))
+            if isinstance(meta, dict):
+                desc = meta.get("description") or meta.get("title")
+                if desc:
+                    parts.append(str(desc))
+    return " ".join(parts)
+
+
+def _expand_query_tokens(query: str) -> tuple[list[str], list[str]]:
+    """拆分用户查询并结合同义词表扩展，返回 (原始词项, 扩展词项)。"""
+    raw_tokens = [tok.strip().lower() for tok in _TOKEN_SPLIT_RE.split(str(query or "")) if tok.strip()]
+    if not raw_tokens:
+        return [], []
+    expanded: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        cleaned = tok.strip().lower()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            expanded.append(cleaned)
+
+    for tok in raw_tokens:
+        _add(tok)
+        for key, syns in _TOOL_KEYWORD_SYNONYMS.items():
+            if key in tok or tok in key:
+                for syn in syns:
+                    _add(syn)
+    return raw_tokens, expanded
+
+
+def _score_tool_document(
+    *,
+    name: str,
+    groups: tuple[str, ...],
+    haystack_lower: str,
+    doc_counter: Counter[str],
+    doc_len: int,
+    avg_doc_len: float,
+    idf_map: dict[str, float],
+    raw_tokens: list[str],
+    query_terms: list[str],
+) -> float:
+    """按 BM25 词项加权 + 字段命中加成计算工具相关性得分。"""
+    score = 0.0
+    k1 = 1.2
+    b = 0.75
+    denom_norm = k1 * (1.0 - b + b * (doc_len / max(avg_doc_len, 1.0)))
+    name_lower = name.lower()
+    group_text = " ".join(groups).lower()
+
+    for term in query_terms:
+        tf = doc_counter.get(term, 0)
+        if tf > 0:
+            idf = idf_map.get(term, 0.5)
+            score += idf * (tf * (k1 + 1.0)) / (tf + denom_norm)
+        # 兼容中文短语或未切中边界的子串匹配，按字段区分权重
+        if term == name_lower:
+            score += 6.0
+        elif term in name_lower:
+            score += 3.0
+        elif term in group_text:
+            score += 2.0
+        elif term in haystack_lower and tf == 0:
+            score += 1.2
+
+    # 原始查询词直接命中名称或文本时额外加分，确保意图直达的工具排在前列
+    for raw in raw_tokens:
+        if raw == name_lower:
+            score += 4.0
+        elif raw in name_lower:
+            score += 1.5
+    return score
+
+
+def _search_enabled_mcp_hints(
+    raw_tokens: list[str],
+    query_terms: list[str],
+) -> list[str]:
+    """在已启用的 MCP Server 缓存工具中检索候选提示（失败静默降级）。"""
+    try:
+        from ..mcp import list_mcp_servers
+        servers = list_mcp_servers()
+    except Exception:
+        return []
+
+    hints: list[tuple[float, str]] = []
+    for cfg in servers:
+        if not getattr(cfg, "enabled", False):
+            continue
+        cached = getattr(cfg, "cached_tools", ()) or ()
+        for item in cached:
+            if isinstance(item, dict):
+                t_name = str(item.get("name") or "").strip()
+                t_desc = str(item.get("description") or "").strip()
+            else:
+                t_name = str(item).strip()
+                t_desc = ""
+            if not t_name:
+                continue
+            first_line = t_desc.splitlines()[0] if t_desc else "MCP 外部工具"
+            hay = f"{cfg.name} {t_name} {t_desc}".lower()
+            hit_score = sum(
+                (2.5 if tok in t_name.lower() else 1.0)
+                for tok in query_terms
+                if tok in hay
+            )
+            hit_score += sum(1.0 for tok in raw_tokens if tok in hay)
+            if hit_score > 0:
+                hints.append((hit_score, f"- MCP `{cfg.name}/{t_name}`: {first_line}（通过 call_mcp_tool 调用，[external_read]）"))
+    hints.sort(key=lambda pair: (-pair[0], pair[1]))
+    return [line for _, line in hints[:_MAX_MCP_HINT_RESULTS]]
 
 
 @tool(parse_docstring=True)
@@ -371,18 +531,16 @@ def search_tools(
 ) -> str:
     """按关键词搜索并按需解锁未预载的专业工具（如 OCR、Word/Excel/PDF、图表、网页、MCP/Skill、备份恢复等）。
 
+    采用多字段 BM25 词项加权打分并按相关性返回 Top-8，自动过滤已禁用工具组与当前只读模式不可用项。
+
     Args:
         query: 逗号或空格分隔的关键词（如 "excel", "ocr", "图表", "web"）。
     """
     from . import ALL_TOOLS
+    from .risk import TOOL_RISK_LEVELS
+    from ..config import TOOL_GROUPS, disabled_tool_names
 
-    raw_tokens = [tok.strip().lower() for tok in re.split(r"[\s,，、]+", str(query or "")) if tok.strip()]
-    expanded: list[str] = []
-    for tok in raw_tokens:
-        expanded.append(tok)
-        for key, syns in _TOOL_KEYWORD_SYNONYMS.items():
-            if key in tok or tok in key:
-                expanded.extend(syns)
+    raw_tokens, expanded = _expand_query_tokens(query)
     if not expanded:
         return "请提供至少一个搜索关键词（如 excel、pdf、ocr、图表、web、mcp、skill）。"
 
@@ -390,26 +548,95 @@ def search_tools(
     if not isinstance(ctx, AgentContext):
         ctx = get_current_context()
 
-    matched: list[str] = []
-    unlocked_now: list[str] = []
+    disabled = disabled_tool_names()
+    is_readonly = isinstance(ctx, AgentContext) and ctx.execution_mode == "readonly"
+    group_map: dict[str, list[str]] = {}
+    for group_name, tool_names in TOOL_GROUPS.items():
+        for name in tool_names:
+            group_map.setdefault(name, []).append(group_name)
+
+    # 先按权限与禁用组前置过滤，再构建多字段检索文档
+    candidates: list[dict[str, Any]] = []
+    df_counts: Counter[str] = Counter()
+    total_len = 0
     for t in ALL_TOOLS:
         if t.name == "search_tools":
             continue
-        desc_first_line = (getattr(t, "description", "") or "").splitlines()[0]
-        haystack = f"{t.name} {desc_first_line}".lower()
-        if any(tok in haystack for tok in expanded):
-            matched.append(f"- {t.name}: {desc_first_line}")
-            if isinstance(ctx, AgentContext):
-                if t.name not in ctx.unlocked_tools:
-                    ctx.unlocked_tools.add(t.name)
-                    unlocked_now.append(t.name)
-            if len(matched) >= 12:
-                break
+        if t.name in disabled:
+            continue
+        risk_level = TOOL_RISK_LEVELS.get(t.name, "unknown")
+        if is_readonly and risk_level != "read_only":
+            continue
+        full_desc = (getattr(t, "description", "") or "").strip()
+        desc_first_line = full_desc.splitlines()[0] if full_desc else ""
+        args_text = _extract_tool_args_text(t)
+        groups = tuple(sorted(group_map.get(t.name, ())))
+        haystack = f"{t.name} {' '.join(groups)} {full_desc} {args_text}"
+        tokens = _tokenize_tool_text(haystack)
+        counter = Counter(tokens)
+        doc_len = max(len(tokens), 1)
+        total_len += doc_len
+        for term in set(tokens):
+            df_counts[term] += 1
+        candidates.append({
+            "name": t.name,
+            "risk_level": risk_level,
+            "desc_first_line": desc_first_line,
+            "groups": groups,
+            "haystack_lower": haystack.lower(),
+            "counter": counter,
+            "doc_len": doc_len,
+        })
 
-    if not matched:
-        return f"未找到与“{query}”匹配的未预载工具。"
+    num_docs = max(len(candidates), 1)
+    avg_doc_len = total_len / num_docs
+    query_terms: list[str] = list(dict.fromkeys([
+        *expanded,
+        *(tok for phrase in expanded for tok in _tokenize_tool_text(phrase)),
+    ]))
+    idf_map = {
+        term: math.log(1.0 + (num_docs - df_counts.get(term, 0) + 0.5) / (df_counts.get(term, 0) + 0.5))
+        for term in query_terms
+    }
+
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for item in candidates:
+        score = _score_tool_document(
+            name=item["name"],
+            groups=item["groups"],
+            haystack_lower=item["haystack_lower"],
+            doc_counter=item["counter"],
+            doc_len=item["doc_len"],
+            avg_doc_len=avg_doc_len,
+            idf_map=idf_map,
+            raw_tokens=raw_tokens,
+            query_terms=query_terms,
+        )
+        if score > 0:
+            scored.append((score, item))
+
+    scored.sort(key=lambda pair: (-pair[0], pair[1]["name"]))
+    top_items = [item for _, item in scored[:_MAX_SEARCH_TOOLS_RESULTS]]
+
+    matched: list[str] = []
+    unlocked_now: list[str] = []
+    for item in top_items:
+        matched.append(f"- {item['name']} [{item['risk_level']}]: {item['desc_first_line']}")
+        if isinstance(ctx, AgentContext) and item["name"] not in ctx.unlocked_tools:
+            ctx.unlocked_tools.add(item["name"])
+            unlocked_now.append(item["name"])
+
+    mcp_hints: list[str] = []
+    if not is_readonly and "call_mcp_tool" not in disabled:
+        mcp_hints = _search_enabled_mcp_hints(raw_tokens, query_terms)
+        if mcp_hints and isinstance(ctx, AgentContext) and "call_mcp_tool" not in ctx.unlocked_tools:
+            ctx.unlocked_tools.add("call_mcp_tool")
+            unlocked_now.append("call_mcp_tool")
+
+    if not matched and not mcp_hints:
+        return f"未找到与“{query}”匹配的可用工具。"
     header = "已匹配并解锁以下工具（下一轮可直接调用）：" if unlocked_now else "已匹配以下工具（当前可用）："
-    return header + "\n" + "\n".join(matched)
+    return header + "\n" + "\n".join([*matched, *mcp_hints])
 
 
 CAPABILITY_TOOLS = [install_skill, configure_mcp_server, search_tools]

@@ -129,3 +129,20 @@ P3-1 首个门槛样本：以公开仓库指定版本的源码核对为固定任
   3. **交付报告命令展示**：`agent/task_delivery.py` 与 `desktop/web/workbench.js` 同步透传并展示计划命令、实际命令、退出码与精简结果摘要。
   4. **长命令日志落盘隔离**：`agent/tools/commands.py` 的 `_persist_command_log()` 优先写入 `APP_HOME/data/command_logs`，不再污染用户仓库；并补充 `tests/test_commands.py` 与 `tests/test_phase12_orchestration.py` 回归测试。
   5. **验收结果**：`cua-driver` 真实 GUI 端到端验收通过（`~/Documents/AXU/p13-cua-retest-20261223`，分支 `feat/p13-e2e-drill`，commit `8166045`，未推送；目录内留有未跟踪 `command_logs/`）；全量回归基线 `.venv/bin/python -m pytest -q`（**781 passed**，退出码 0，耗时 3m1s）、`cd desktop && npm run check && npm run test:markdown`（**5/5 passed**）及 `cargo test --manifest-path desktop/src-tauri/Cargo.toml --quiet`（通过，0 失败）均已通过。
+
+## 6. 工具智能发现需求与实施路线（2026-12-23）
+
+**背景与目标。** 现有工具发现依赖 `agent/middleware/custom.py` 的 Run 级档位分流（`lightweight`、`coding`、`office`、`readonly`）与 `agent/tools/capabilities.py` 的 `search_tools` 关键词追加解锁。此前 `search_tools` 仅按字面子串匹配 `name` + 描述首行并顺序截断前 12 项，存在口语漏召回、无相关性排序、未过滤禁用/只读不可用工具及未覆盖 MCP 缓存工具等缺口。
+
+**安全约束。** 发现层只负责“让模型看到候选工具”，绝不替代权限放行；所有工具执行继续由 `agent/tools/risk.py` 的 `decide_tool_permission()` 与 `TaskGateMiddleware` 统一裁决。
+
+**分阶段要求：**
+
+1. **阶段 1（本次实现，零新依赖）**：
+   - 将 `search_tools` 索引扩展至：`name`、完整 `description`、参数名/参数说明、`TOOL_GROUPS` 分组标签及扩展同义词表；
+   - 使用纯 Python BM25 词项加权打分（精确工具名 > 名称/分组 > 描述与参数匹配），按相关性降序返回 Top-8；
+   - 前置过滤 `DISABLED_TOOL_GROUPS` 禁用的工具，并在 `execution_mode == "readonly"` 时过滤非 `read_only` 工具；
+   - 输出结果标注每个工具的 `risk_level`（如 `read_only`、`workspace_write`、`external_read` 等）；
+   - 联动检索已启用 MCP Server 的 `cached_tools` 名称与描述，命中时提示对应 Server/工具并解锁 `call_mcp_tool`（受禁用组与只读模式约束）。
+2. **阶段 2（按需开启，待漏召回证据）**：当工具总数大幅增长（如大量外部 MCP 接入）且阶段 1 在评测集中出现明显语义漏召回时，再引入可选 Embedding 缓存 + BM25/向量 RRF 混合检索。
+3. **阶段 3（评测驱动迭代）**：在 `evals/` 补充自然语言意图到期望工具名的离线召回样本，度量 Top-3/Top-5 召回率与 `tool_schema_chars` 增量开销；可结合工作区历史调用共现做轻量加权。
