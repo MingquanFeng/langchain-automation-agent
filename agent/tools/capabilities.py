@@ -6,13 +6,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 import re
 import sys
 from collections import Counter
+from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
+
+import httpx
 
 from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
@@ -350,6 +355,10 @@ def configure_mcp_server(
 # 工具智能发现：最大返回条数、MCP 缓存提示上限与扩展同义词表
 _MAX_SEARCH_TOOLS_RESULTS = 8
 _MAX_MCP_HINT_RESULTS = 3
+_RRF_K = 60
+_MIN_VECTOR_SIMILARITY = 0.35
+_EMBEDDING_TIMEOUT_SECONDS = 5.0
+_TOOL_EMBEDDING_CACHE_FILENAME = "tool_embeddings_cache.json"
 _TOOL_KEYWORD_SYNONYMS: dict[str, tuple[str, ...]] = {
     "图表": ("chart", "generate_chart", "svg"),
     "可视化": ("chart", "generate_chart"),
@@ -485,6 +494,184 @@ def _score_tool_document(
     return score
 
 
+def _embedding_config() -> tuple[str, str, str] | None:
+    """读取可选的工具发现 Embedding 配置；未配置模型名时返回 None（保持纯 BM25）。"""
+    model = os.getenv("TOOL_EMBEDDING_MODEL", "").strip()
+    if not model:
+        return None
+    base_url = (
+        os.getenv("TOOL_EMBEDDING_BASE_URL", "").strip()
+        or os.getenv("LLM_BASE_URL", "").strip()
+        or "https://api.openai.com/v1"
+    ).rstrip("/")
+    api_key = (
+        os.getenv("TOOL_EMBEDDING_API_KEY", "").strip()
+        or os.getenv("LLM_API_KEY", "").strip()
+    )
+    return model, base_url, api_key
+
+
+def _tool_embedding_cache_path() -> Path:
+    from .. import config as config_mod
+    return Path(config_mod.DATA_DIR) / _TOOL_EMBEDDING_CACHE_FILENAME
+
+
+def _load_embedding_cache(cache_key: str) -> dict[str, list[float]]:
+    """从 DATA_DIR 加载指定 model/base_url 的工具向量缓存，异常时返回空字典。"""
+    path = _tool_embedding_cache_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict) or raw.get("cache_key") != cache_key:
+        return {}
+    vectors = raw.get("vectors")
+    if not isinstance(vectors, dict):
+        return {}
+    cleaned: dict[str, list[float]] = {}
+    for digest, vec in vectors.items():
+        if isinstance(digest, str) and isinstance(vec, list) and vec and all(isinstance(v, (int, float)) for v in vec):
+            cleaned[digest] = [float(v) for v in vec]
+    return cleaned
+
+
+def _save_embedding_cache(cache_key: str, vectors: dict[str, list[float]]) -> None:
+    """以临时文件原子替换写入工具向量缓存，不保存任何 API Key。"""
+    path = _tool_embedding_cache_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({"cache_key": cache_key, "vectors": vectors}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
+    except OSError:
+        return
+
+
+def _request_embeddings(
+    texts: list[str],
+    *,
+    model: str,
+    base_url: str,
+    api_key: str,
+) -> list[list[float]] | None:
+    """调用 OpenAI 兼容 /embeddings 接口获取向量；失败时返回 None 以静默降级 BM25。"""
+    if not texts:
+        return []
+    url = base_url if base_url.endswith("/embeddings") else f"{base_url}/embeddings"
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    try:
+        with httpx.Client(timeout=_EMBEDDING_TIMEOUT_SECONDS) as client:
+            resp = client.post(url, headers=headers, json={"model": model, "input": texts})
+            resp.raise_for_status()
+            payload = resp.json()
+    except Exception:
+        return None
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list) or len(data) != len(texts):
+        return None
+    ordered = sorted(
+        (item for item in data if isinstance(item, dict)),
+        key=lambda item: item.get("index", 0),
+    )
+    vectors: list[list[float]] = []
+    for item in ordered:
+        emb = item.get("embedding")
+        if not isinstance(emb, list) or not emb or not all(isinstance(v, (int, float)) for v in emb):
+            return None
+        vectors.append([float(v) for v in emb])
+    return vectors if len(vectors) == len(texts) else None
+
+
+def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
+    """纯 Python 余弦相似度计算，避免桌面 sidecar 引入 numpy/scipy。"""
+    if len(vec_a) != len(vec_b) or not vec_a:
+        return 0.0
+    dot = sum(a * b for a, b in zip(vec_a, vec_b))
+    norm_a = math.sqrt(sum(a * a for a in vec_a))
+    norm_b = math.sqrt(sum(b * b for b in vec_b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def _rank_vector_candidates(
+    query: str,
+    candidates: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """可选向量语义召回：优先命中内容哈希缓存，仅对新增/变更工具与查询发起请求。"""
+    cfg = _embedding_config()
+    if cfg is None or not candidates:
+        return []
+    model, base_url, api_key = cfg
+    cache_key = f"{model}@{base_url}"
+    cache = _load_embedding_cache(cache_key)
+
+    missing_items: list[tuple[str, str]] = []
+    seen_missing: set[str] = set()
+    for item in candidates:
+        digest = item["content_hash"]
+        if digest not in cache and digest not in seen_missing:
+            seen_missing.add(digest)
+            missing_items.append((digest, item["embed_text"]))
+
+    if missing_items:
+        new_vecs = _request_embeddings(
+            [text for _, text in missing_items],
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+        )
+        if new_vecs is None:
+            return []
+        for (digest, _), vec in zip(missing_items, new_vecs):
+            cache[digest] = vec
+        _save_embedding_cache(cache_key, cache)
+
+    query_vecs = _request_embeddings([query], model=model, base_url=base_url, api_key=api_key)
+    if not query_vecs:
+        return []
+    query_vec = query_vecs[0]
+
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for item in candidates:
+        vec = cache.get(item["content_hash"])
+        if not vec:
+            continue
+        sim = _cosine_similarity(query_vec, vec)
+        if sim >= _MIN_VECTOR_SIMILARITY:
+            scored.append((sim, item))
+    scored.sort(key=lambda pair: (-pair[0], pair[1]["name"]))
+    return [item for _, item in scored]
+
+
+def _fuse_rankings_rrf(
+    bm25_ranked: list[dict[str, Any]],
+    vector_ranked: list[dict[str, Any]],
+    *,
+    k: int = _RRF_K,
+) -> list[dict[str, Any]]:
+    """使用 RRF（倒数排名融合）合并 BM25 与向量召回排名。"""
+    if not vector_ranked:
+        return bm25_ranked
+    scores: dict[str, float] = {}
+    items_by_name: dict[str, dict[str, Any]] = {}
+    for rank, item in enumerate(bm25_ranked, start=1):
+        name = item["name"]
+        items_by_name[name] = item
+        scores[name] = scores.get(name, 0.0) + 1.0 / (k + rank)
+    for rank, item in enumerate(vector_ranked, start=1):
+        name = item["name"]
+        items_by_name[name] = item
+        scores[name] = scores.get(name, 0.0) + 1.0 / (k + rank)
+    fused = sorted(scores.items(), key=lambda pair: (-pair[1], pair[0]))
+    return [items_by_name[name] for name, _ in fused]
+
+
 def _search_enabled_mcp_hints(
     raw_tokens: list[str],
     query_terms: list[str],
@@ -578,6 +765,8 @@ def search_tools(
         total_len += doc_len
         for term in set(tokens):
             df_counts[term] += 1
+        embed_text = f"{t.name} ({', '.join(groups)}): {full_desc} {args_text}".strip()
+        content_hash = hashlib.sha256(embed_text.encode("utf-8")).hexdigest()[:24]
         candidates.append({
             "name": t.name,
             "risk_level": risk_level,
@@ -586,6 +775,8 @@ def search_tools(
             "haystack_lower": haystack.lower(),
             "counter": counter,
             "doc_len": doc_len,
+            "embed_text": embed_text,
+            "content_hash": content_hash,
         })
 
     num_docs = max(len(candidates), 1)
@@ -616,7 +807,10 @@ def search_tools(
             scored.append((score, item))
 
     scored.sort(key=lambda pair: (-pair[0], pair[1]["name"]))
-    top_items = [item for _, item in scored[:_MAX_SEARCH_TOOLS_RESULTS]]
+    bm25_ranked = [item for _, item in scored]
+    vector_ranked = _rank_vector_candidates(query, candidates)
+    merged = _fuse_rankings_rrf(bm25_ranked, vector_ranked)
+    top_items = merged[:_MAX_SEARCH_TOOLS_RESULTS]
 
     matched: list[str] = []
     unlocked_now: list[str] = []

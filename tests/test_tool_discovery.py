@@ -7,7 +7,8 @@ from types import SimpleNamespace
 from agent import config as config_mod
 from agent import mcp as mcp_mod
 from agent.context import AgentContext
-from agent.tools.capabilities import search_tools
+from agent.tools import capabilities as cap_mod
+from agent.tools.capabilities import _fuse_rankings_rrf, search_tools
 
 
 def _run_search(query: str, ctx: AgentContext) -> str:
@@ -84,3 +85,82 @@ def test_search_tools_hints_enabled_mcp_cached_tools_only(monkeypatch):
     ro_out = _run_search("jira jql", ro_ctx)
     assert "jira_live/search_issues" not in ro_out
     assert "call_mcp_tool" not in ro_ctx.unlocked_tools
+
+
+def test_rrf_fusion_boosts_overlapping_candidates():
+    a = {"name": "tool_a"}
+    b = {"name": "tool_b"}
+    c = {"name": "tool_c"}
+    fused = _fuse_rankings_rrf([a, b], [b, c])
+    assert [item["name"] for item in fused] == ["tool_b", "tool_a", "tool_c"]
+
+
+def test_search_tools_embedding_disabled_makes_no_request(monkeypatch):
+    monkeypatch.delenv("TOOL_EMBEDDING_MODEL", raising=False)
+    called = False
+
+    def _boom(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        return None
+
+    monkeypatch.setattr(cap_mod, "_request_embeddings", _boom)
+    ctx = AgentContext(task_name="disc-no-emb")
+    out = _run_search("ocr", ctx)
+    assert "ocr_document" in out
+    assert not called
+
+
+def test_search_tools_hybrid_vector_cache_and_fallback(monkeypatch, tmp_path):
+    monkeypatch.setattr(config_mod, "DATA_DIR", tmp_path)
+    monkeypatch.setenv("TOOL_EMBEDDING_MODEL", "fake-embed")
+    monkeypatch.setenv("TOOL_EMBEDDING_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.setenv("TOOL_EMBEDDING_API_KEY", "sk-never-cached")
+
+    call_sizes: list[int] = []
+
+    def _fake_embeddings(texts: list[str], **_kwargs):
+        call_sizes.append(len(texts))
+        out = []
+        for txt in texts:
+            if "ocr_document" in txt or "把照片里的汉字抠出来" in txt:
+                out.append([1.0, 0.0])
+            else:
+                out.append([0.0, 1.0])
+        return out
+
+    monkeypatch.setattr(cap_mod, "_request_embeddings", _fake_embeddings)
+
+    ctx1 = AgentContext(task_name="disc-vec-1")
+    out1 = _run_search("把照片里的汉字抠出来", ctx1)
+    assert "ocr_document [read_only]" in out1
+    assert "ocr_document" in ctx1.unlocked_tools
+    assert len(call_sizes) == 2
+    assert call_sizes[0] > 1 and call_sizes[1] == 1
+
+    cache_file = tmp_path / "tool_embeddings_cache.json"
+    assert cache_file.is_file()
+    assert "sk-never-cached" not in cache_file.read_text(encoding="utf-8")
+
+    # 第二次调用应直接命中磁盘缓存，仅对 query 请求一次向量
+    call_sizes.clear()
+    ctx2 = AgentContext(task_name="disc-vec-2")
+    out2 = _run_search("把照片里的汉字抠出来", ctx2)
+    assert "ocr_document [read_only]" in out2
+    assert call_sizes == [1]
+
+    # 接口异常时静默降级为纯 BM25，不抛错
+    monkeypatch.setattr(cap_mod, "_request_embeddings", lambda *_a, **_kw: None)
+    ctx3 = AgentContext(task_name="disc-vec-fallback")
+    out3 = _run_search("excel", ctx3)
+    assert "read_xlsx [read_only]" in out3
+
+
+def test_tool_discovery_offline_eval_baseline():
+    from evals.run_tool_discovery_eval import run_eval
+
+    report = run_eval()
+    assert report["total_cases"] >= 30
+    assert report["hit_at_3"] >= 0.90
+    assert report["hit_at_8"] >= 0.95
+    assert report["avg_unlocked_schema_chars"] < 5000

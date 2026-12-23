@@ -144,5 +144,5 @@ P3-1 首个门槛样本：以公开仓库指定版本的源码核对为固定任
    - 前置过滤 `DISABLED_TOOL_GROUPS` 禁用的工具，并在 `execution_mode == "readonly"` 时过滤非 `read_only` 工具；
    - 输出结果标注每个工具的 `risk_level`（如 `read_only`、`workspace_write`、`external_read` 等）；
    - 联动检索已启用 MCP Server 的 `cached_tools` 名称与描述，命中时提示对应 Server/工具并解锁 `call_mcp_tool`（受禁用组与只读模式约束）。
-2. **阶段 2（按需开启，待漏召回证据）**：当工具总数大幅增长（如大量外部 MCP 接入）且阶段 1 在评测集中出现明显语义漏召回时，再引入可选 Embedding 缓存 + BM25/向量 RRF 混合检索。
-3. **阶段 3（评测驱动迭代）**：在 `evals/` 补充自然语言意图到期望工具名的离线召回样本，度量 Top-3/Top-5 召回率与 `tool_schema_chars` 增量开销；可结合工作区历史调用共现做轻量加权。
+2. **阶段 2（已实现，可选开关）**：支持通过 `TOOL_EMBEDDING_MODEL`（及可选 `TOOL_EMBEDDING_BASE_URL` / `TOOL_EMBEDDING_API_KEY`）启用 OpenAI 兼容 `/embeddings` 向量检索；向量按内容 SHA-256 原子缓存至 `DATA_DIR/tool_embeddings_cache.json`，纯 Python 余弦相似度 + BM25/向量 **RRF（倒数排名融合，K=60）**，未配置或接口异常时自动静默降级为纯 BM25。
+3. **阶段 3（已实现，评测驱动基线）**：新增 [run_tool_discovery_eval.py](../evals/run_tool_discovery_eval.py)（31 条自然语言意图样本，复用 `_tool_schema_chars` 度量增量开销），2026-12-23 纯 BM25 离线基线见 `evals/results/tool-discovery-2026-12-23.json`：**Hit@1 77.4%**、**Hit@3 100.0%**、**Hit@5 100.0%**、**Hit@8 100.0%**、**MRR 0.8710**、平均解锁 **7.32** 个工具、平均 schema 增量 **2932.3 chars**（最大 **4158 chars**）；已接入 `tests/test_tool_discovery.py` 回归门槛。工作区历史调用共现加权待积累真实轨迹后再评估。

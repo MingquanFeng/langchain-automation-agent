@@ -124,9 +124,9 @@ P2-2 已加入 `read_csv`。它沿用当前工作目录沙箱和敏感路径过�
 
 随着工具数量增加，不应始终将全部工具提供给模型。
 
-当前实现（2026-12-19 Phase 1 已落地，2026-12-23 升级多字段排序与过滤）：`agent/middleware/custom.py` 在单次 Run 启动时按指令与执行模式确定性选择工具档位（`lightweight`、`coding`、`office`、`readonly`），并在同一 Run 内保持稳定以命中前缀缓存；遇到跨界需求时通过 `search_tools` 按多字段 BM25 词项加权打分检索（覆盖工具名、完整描述、参数说明、`TOOL_GROUPS`、同义词及已启用 MCP 缓存工具），前置过滤禁用工具组与只读模式不可用项，按相关性返回 Top-8 并标注 `risk_level`，按需追加解锁（只增不减）。
+当前实现（2026-12-19 Phase 1 已落地，2026-12-23 升级多字段排序、过滤与可选混合检索）：`agent/middleware/custom.py` 在单次 Run 启动时按指令与执行模式确定性选择工具档位（`lightweight`、`coding`、`office`、`readonly`），并在同一 Run 内保持稳定以命中前缀缓存；遇到跨界需求时通过 `search_tools` 按多字段 BM25 词项加权打分检索（覆盖工具名、完整描述、参数说明、`TOOL_GROUPS`、同义词及已启用 MCP 缓存工具），配置 `TOOL_EMBEDDING_MODEL` 时自动启用向量缓存与 BM25/向量 RRF 混合检索，前置过滤禁用工具组与只读模式不可用项，按相关性返回 Top-8 并标注 `risk_level`，按需追加解锁（只增不减）。
 - 按权限过滤工具（`execution_mode` 与 `DISABLED_TOOL_GROUPS`）。
 - 按技能加载工具。
-- 动态发现工具（后续视工具规模与召回评测按需评估混合检索）。
+- 动态发现工具（未配置 Embedding 或接口失败时静默降级为纯 BM25）。
 
 ---
