@@ -1307,3 +1307,46 @@ def test_isolated_pytest_imports_project_module_and_blocks_shadowing(command_wor
     assert exit_code == 0, output
     assert "2 passed" in output
     assert not marker.exists()
+
+
+def test_isolated_pytest_imports_src_layout_module(command_workspace):
+    """回归：标准 src/ 布局项目在 python -I -m pytest 下也能正常导入 src 内模块。"""
+    (command_workspace / "pyproject.toml").write_text("[project]\nname='srcdemo'\n", encoding="utf-8")
+    src_pkg = command_workspace / "src" / "demo_pkg"
+    src_pkg.mkdir(parents=True)
+    (src_pkg / "__init__.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    tests_dir = command_workspace / "tests"
+    tests_dir.mkdir(exist_ok=True)
+    (tests_dir / "test_src_pkg.py").write_text(
+        "from demo_pkg import add\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+        encoding="utf-8",
+    )
+    preview, error = commands_mod.prepare_command_preview({
+        "argv": [sys.executable, "-m", "pytest", "-q"],
+        "cwd": ".",
+        "timeout_seconds": 30,
+    })
+    assert error == ""
+    status, exit_code, output = commands_mod._run_process(preview["argv"], command_workspace, 30, None)
+    assert status == "succeeded", output
+    assert exit_code == 0, output
+    assert "1 passed" in output
+
+
+def test_persist_command_log_prefers_app_home_over_workspace_data_dir(tmp_path, monkeypatch):
+    """回归：桌面模式下 APP_HOME 存在时，长命令日志应落盘到 APP_HOME/data/command_logs，不污染用户工作区。"""
+    from agent import config as config_mod
+
+    app_home = tmp_path / "app-home"
+    user_ws = tmp_path / "user-repo"
+    app_home.mkdir()
+    user_ws.mkdir()
+    monkeypatch.setattr(config_mod, "APP_HOME", app_home)
+    monkeypatch.setattr(config_mod, "DATA_DIR", user_ws)
+
+    saved = commands_mod._persist_command_log("call-log-1", "failure trace")
+    assert saved
+    saved_path = Path(saved)
+    assert saved_path.is_file()
+    assert saved_path.is_relative_to(app_home / "data" / "command_logs")
+    assert not (user_ws / "command_logs").exists()

@@ -1037,11 +1037,12 @@ def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
             pass
 
 
-# 在 Python -I 隔离模式下先完成 os/sys/pytest 的安全加载，再把项目根目录和当前工作目录
-# 追加到 sys.path 末尾（使用 append 而非 insert(0)，避免项目同名文件遮蔽标准库或 pytest）。
+# 在 Python -I 隔离模式下先完成 os/sys/pytest 的安全加载，再把项目根目录、src 目录（如存在）
+# 和当前工作目录追加到 sys.path 末尾（使用 append 而非 insert(0)，避免项目同名文件遮蔽标准库或 pytest）。
 _PYTEST_ISOLATED_BOOTSTRAP = (
     "import os, sys, pytest; "
-    "roots = [os.environ.get('AXU_PROJECT_ROOT', ''), os.getcwd()]; "
+    "proj = os.environ.get('AXU_PROJECT_ROOT', ''); "
+    "roots = [proj, os.path.join(proj, 'src') if proj else '', os.getcwd()]; "
     "[sys.path.append(p) for p in roots if p and os.path.isdir(p) and p not in sys.path]; "
     "raise SystemExit(pytest.main(sys.argv[1:]))"
 )
@@ -1307,11 +1308,12 @@ _LOG_SUMMARY_LINE_RE = re.compile(
 
 
 def _persist_command_log(call_id: str, output: str) -> str:
-    """将长命令的完整原始输出落盘至 DATA_DIR/command_logs，避免污染工作区 git 状态。"""
-    from ..config import DATA_DIR
+    """将长命令的完整原始输出落盘至应用数据目录 command_logs，避免在桌面模式下污染用户工作区 git 状态。"""
+    from .. import config as config_mod
 
     try:
-        log_dir = DATA_DIR / "command_logs"
+        base_dir = (config_mod.APP_HOME / "data") if config_mod.APP_HOME is not None else config_mod.DATA_DIR
+        log_dir = base_dir / "command_logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", call_id or f"cmd-{int(time.time())}")[:64]
         log_path = log_dir / f"{safe_id}.log"

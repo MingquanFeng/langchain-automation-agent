@@ -701,11 +701,17 @@ def build_and_archive_task_report(
             "diff": redact_sensitive_text(ch.get("diff") or ""),
         }
 
-    # 匹配计划中的 required_commands，便于交付报告同时展示计划命令、实际命令与退出码。
+    # 合并计划中的 required_commands（同时兼容已授权范围与 latest_plan.todos，避免逐次审批任务 planned_argv 为空）。
+    planned_cmds: list[dict[str, Any]] = []
     auth_scope = dev_task.get("authorized_scope") or {}
-    planned_cmds = auth_scope.get("required_commands") if isinstance(auth_scope, dict) else []
-    if not isinstance(planned_cmds, list):
-        planned_cmds = []
+    if isinstance(auth_scope, dict) and isinstance(auth_scope.get("required_commands"), list):
+        planned_cmds.extend(item for item in auth_scope["required_commands"] if isinstance(item, dict))
+    for todo in (latest_plan or {}).get("todos") or []:
+        if not isinstance(todo, dict):
+            continue
+        for item in todo.get("required_commands") or []:
+            if isinstance(item, dict) and item not in planned_cmds:
+                planned_cmds.append(item)
 
     def _find_planned_argv(actual_argv: list[str], cmd_cwd: str) -> list[str]:
         def _strip_iso(tokens: list[str]) -> list[str]:
@@ -717,8 +723,6 @@ def build_and_archive_task_report(
         norm_actual = _strip_iso(actual_argv)
         norm_cwd = "." if cmd_cwd in {"", "./"} else cmd_cwd
         for item in planned_cmds:
-            if not isinstance(item, dict):
-                continue
             p_argv = [str(a) for a in (item.get("argv") or [])]
             p_cwd = str(item.get("cwd") or ".")
             p_cwd = "." if p_cwd in {"", "./"} else p_cwd
@@ -726,10 +730,25 @@ def build_and_archive_task_report(
                 return [redact_sensitive_text(a) for a in p_argv]
         return []
 
+    def _compact_command_summary(raw_output: str) -> str:
+        """优先提取 pytest/测试末尾汇总行（如 37 passed, 1 warning in 0.08s），过滤 warnings 噪声。"""
+        text = redact_sensitive_text(raw_output or "")
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        picked = [
+            ln for ln in lines
+            if (" passed" in ln or " failed" in ln or " error" in ln or " skipped" in ln)
+            and not ln.startswith("===")
+            and "warnings summary" not in ln.lower()
+        ]
+        if picked:
+            return picked[-1][:300]
+        return lines[-1][:300] if lines else ""
+
     redacted_commands = []
     for cmd in commands:
         actual_argv = [redact_sensitive_text(str(a)) for a in cmd["argv"]]
         planned_argv = _find_planned_argv([str(a) for a in cmd["argv"]], str(cmd["cwd"] or "."))
+        raw_out = cmd.get("output_summary") or ""
         redacted_commands.append({
             "category": cmd["category"],
             "argv": actual_argv,
@@ -738,7 +757,8 @@ def build_and_archive_task_report(
             "cwd": cmd["cwd"],
             "exit_code": cmd["exit_code"],
             "status": cmd["status"],
-            "output_summary": redact_sensitive_text(cmd.get("output_summary") or ""),
+            "result_summary": _compact_command_summary(raw_out),
+            "output_summary": redact_sensitive_text(raw_out),
         })
 
     report_payload: dict[str, Any] = redact_value({

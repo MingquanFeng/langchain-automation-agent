@@ -464,13 +464,25 @@ _LOCAL_ACCEPTANCE_ONLY_KEYWORDS = (
 )
 
 
+_NEGATED_LOCAL_ACCEPTANCE_RE = re.compile(
+    r"(?:不启动|无需|无须|无|不含|不包含|不依赖|不引入|不使用|非|免|不涉及|without\s+|no\s+)(?:浏览器|playwright|端到端|e2e)",
+    re.IGNORECASE,
+)
+
+
 def _criterion_requires_local_acceptance(criterion: dict[str, Any]) -> bool:
-    """判断单条验收项是否语义上要求受控本地服务/浏览器验收（不能被普通 pytest 替代通过）。"""
+    """判断单条验收项是否语义上要求受控本地服务/浏览器验收（不能被普通 pytest 替代通过）。
+
+    若文案明确包含“不启动浏览器 / 无浏览器步骤 / 不含浏览器”等否定声明，直接视为非浏览器验收项，
+    避免括号内顺带举例“（如 playwright/selenium）”被误判。
+    """
     blob = " ".join([
         str(criterion.get("precondition") or ""),
         str(criterion.get("action") or ""),
         str(criterion.get("expected") or ""),
     ]).lower()
+    if _NEGATED_LOCAL_ACCEPTANCE_RE.search(blob):
+        return False
     return any(kw in blob for kw in _LOCAL_ACCEPTANCE_ONLY_KEYWORDS)
 
 

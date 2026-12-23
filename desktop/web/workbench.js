@@ -538,6 +538,7 @@ function sendPlanAdjust(action, extra = {}) {
 
 let currentPlanPermissionPreview = null;
 let pendingAutoApproveScopeVersion = null;
+let pendingApprovalAfterPlanApprove = null;
 
 function sendPlanApprove(scopeVersion) {
   if (activeRunId && socket && socket.readyState === WebSocket.OPEN) {
@@ -2819,17 +2820,58 @@ approvalPanel.addEventListener("click", (click) => {
       return;
     }
   }
+  const payload = {
+    type: "approval.respond", run_id: event.run_id, call_id: event.call_id,
+    approved, scope, ...(modifiedArgs ? { modified_args: modifiedArgs } : {}),
+  };
+  const planGuardedTools = new Set([
+    "write_file", "edit_file", "edit_files", "append_file",
+    "delete_file", "move_file", "copy_file", "run_command",
+  ]);
+  const needsPlanApproveFirst = Boolean(
+    approved
+    && event.run_id
+    && event.run_id === activeRunId
+    && planGuardedTools.has(event.name)
+    && currentPlanPermissionPreview
+    && !currentPlanPermissionPreview.approved
+    && !currentPlanPermissionPreview.delivery_blocked
+    && Number(currentPlanPermissionPreview.scope_version || 0) > 0
+    && (
+      (Array.isArray(currentPlanPermissionPreview.write_paths) && currentPlanPermissionPreview.write_paths.length > 0)
+      || (Array.isArray(currentPlanPermissionPreview.required_commands) && currentPlanPermissionPreview.required_commands.length > 0)
+    )
+  );
   try {
-    socket.send(JSON.stringify({
-      type: "approval.respond", run_id: event.run_id, call_id: event.call_id,
-      approved, scope, ...(modifiedArgs ? { modified_args: modifiedArgs } : {}),
-    }));
+    if (needsPlanApproveFirst) {
+      // 存在未批准的开发计划时，先发送 plan.approve 建立隔离工作副本与计划授权，
+      // 收到服务端 plan.updated(approved=true) 后再自动发出本次工具 approval.respond，避免直接改写原目录。
+      const targetScope = Number(currentPlanPermissionPreview.scope_version);
+      pendingApprovalAfterPlanApprove = {
+        runId: event.run_id,
+        scopeVersion: targetScope,
+        payload,
+        event,
+        modifiedArgs,
+        scope,
+      };
+      socket.send(JSON.stringify({
+        type: "plan.approve",
+        run_id: event.run_id,
+        scope_version: targetScope,
+      }));
+      addNotice(`正在批准计划范围 v${targetScope} 并创建隔离工作副本，完成后将自动继续执行 ${event.name}。`);
+      dismissApproval(event);
+      return;
+    }
+    socket.send(JSON.stringify(payload));
     if (approved && modifiedArgs) {
       addNotice(`已按修改后的参数批准 ${event.name}。`);
     } else if (approved && scope === "session") {
       addNotice(`已在本会话允许同类工具 ${event.name}（切换工作区或断线后失效）。`);
     }
   } catch {
+    pendingApprovalAfterPlanApprove = null;
     addNotice("审批决定未能送达，请检查连接状态。", true);
   }
   dismissApproval(event);
@@ -2837,6 +2879,7 @@ approvalPanel.addEventListener("click", (click) => {
 
 function closePendingApprovals() {
   pendingApprovals.clear();
+  pendingApprovalAfterPlanApprove = null;
   renderNextApproval();
 }
 
@@ -3035,6 +3078,22 @@ function showEvent(event) {
   } else if (event.type === "plan.updated") {
     renderExecutionTodos(event.todos, event.plan_version, event.run_id);
     renderPlanPermissionPreview(event.permission_preview, event.run_id);
+    if (
+      pendingApprovalAfterPlanApprove
+      && event.permission_preview?.approved
+      && event.run_id === pendingApprovalAfterPlanApprove.runId
+      && Number(event.permission_preview.scope_version || 0) === pendingApprovalAfterPlanApprove.scopeVersion
+    ) {
+      const queued = pendingApprovalAfterPlanApprove;
+      pendingApprovalAfterPlanApprove = null;
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        try {
+          socket.send(JSON.stringify(queued.payload));
+        } catch {
+          addNotice("计划已批准，但后续工具审批发送失败，请重试。", true);
+        }
+      }
+    }
     if (event.actor === "user" && event.summary) {
       addNotice(`计划 v${event.plan_version}：${event.summary}`);
     }
@@ -4897,7 +4956,7 @@ const syncStateLabels = {
 };
 
 async function loadTaskReport(taskId) {
-  if (!taskId || !taskReportBody || !taskReportStatus) return;
+  if (!taskId || !taskReportBody || !taskReportStatus) return "";
   taskReportBody.replaceChildren();
   taskReportStatus.textContent = "正在加载归档报告…";
   if (syncTaskReportButton) syncTaskReportButton.disabled = true;
@@ -4909,6 +4968,13 @@ async function loadTaskReport(taskId) {
     const stateText = syncStateLabels[data.sync_state] || data.sync_state || "未知";
     taskReportStatus.textContent = `状态：${stateText} · 计划 v${data.plan_version ?? 0} · 范围 v${data.scope_version ?? 0}` + (data.sync_block_reason ? ` · 阻塞：${data.sync_block_reason}` : "");
     if (syncTaskReportButton) syncTaskReportButton.disabled = data.sync_state === "delivered";
+    // 同步刷新任务下拉框对应选项的状态标签，避免交付或刷新后残留旧状态文案。
+    if (taskReportSelect) {
+      const targetOpt = Array.from(taskReportSelect.options).find((opt) => opt.value === taskId);
+      if (targetOpt) {
+        targetOpt.textContent = targetOpt.textContent.replace(/\([^)]*\)\s*$/, `(${stateText})`);
+      }
+    }
 
     const accItems = Array.isArray(rep.acceptance_items) ? rep.acceptance_items : [];
     const accSec = document.createElement("div");
@@ -4977,7 +5043,7 @@ async function loadTaskReport(taskId) {
     diffSec.append(diffList);
     taskReportBody.append(diffSec);
 
-    // 计划命令、实际执行命令与退出码（如 python3 -I -m pytest -q），确保交付报告透明展示真实执行参数。
+    // 计划命令、实际执行命令、退出码与精简结果摘要（如 37 passed, 1 warning in 0.08s）。
     const cmds = Array.isArray(rep.commands) ? rep.commands : [];
     const cmdSec = document.createElement("div");
     cmdSec.innerHTML = "<strong>命令执行记录</strong>";
@@ -4987,8 +5053,12 @@ async function loadTaskReport(taskId) {
       const actualList = Array.isArray(c.actual_argv) && c.actual_argv.length ? c.actual_argv : c.argv;
       const actualText = Array.isArray(actualList) ? actualList.join(" ") : String(actualList || "");
       const plannedList = Array.isArray(c.planned_argv) ? c.planned_argv : [];
-      const plannedPrefix = plannedList.length ? `计划: ${plannedList.join(" ")} | ` : "";
-      li.textContent = `${plannedPrefix}实际: ${actualText} (cwd: ${c.cwd || "."}) · 退出码: ${c.exit_code ?? "-"} · 状态: ${c.status || "-"}`;
+      const plannedText = plannedList.length ? plannedList.join(" ") : "未声明";
+      const summaryText = typeof c.result_summary === "string" && c.result_summary.trim()
+        ? c.result_summary.trim()
+        : "";
+      const summarySuffix = summaryText ? ` · 结果: ${summaryText}` : "";
+      li.textContent = `计划: ${plannedText} | 实际: ${actualText} (cwd: ${c.cwd || "."}) · 退出码: ${c.exit_code ?? "-"} · 状态: ${c.status || "-"}${summarySuffix}`;
       cmdList.append(li);
     }
     if (!cmds.length) {
@@ -5077,8 +5147,10 @@ async function loadTaskReport(taskId) {
     });
     notesSec.append(dec.wrap, con.wrap, pit.wrap, saveNotesBtn);
     taskReportBody.append(notesSec);
+    return String(data.sync_state || "");
   } catch (error) {
     taskReportStatus.textContent = error.message;
+    return "";
   }
 }
 
@@ -5225,6 +5297,7 @@ if (syncTaskReportButton) syncTaskReportButton.addEventListener("click", async (
     return;
   }
   let delivered = false;
+  let latestSyncState = "";
   syncTaskReportButton.disabled = true;
   try {
     // 传递原始对象给 serviceFetch，避免二次 stringify 引发 FastAPI 422。
@@ -5252,11 +5325,7 @@ if (syncTaskReportButton) syncTaskReportButton.addEventListener("click", async (
       if (taskReportStatus) taskReportStatus.textContent = errMsg;
       addNotice(errMsg, true);
     }
-    if (data.ok && taskReportSelect?.selectedOptions?.[0]) {
-      const opt = taskReportSelect.selectedOptions[0];
-      opt.textContent = opt.textContent.replace(/\([^)]*\)\s*$/, `(${syncStateLabels.delivered || "已交付"})`);
-    }
-    await loadTaskReport(taskId);
+    latestSyncState = await loadTaskReport(taskId);
     if (data.ok && deliveryMode === "branch" && taskReportStatus) {
       taskReportStatus.textContent = `已交付到分支 ${data.branch_name || branchName}（commit ${data.commit_sha || "-"}，未 push）`;
     }
@@ -5277,7 +5346,7 @@ if (syncTaskReportButton) syncTaskReportButton.addEventListener("click", async (
     if (taskReportStatus) taskReportStatus.textContent = `交付失败：${errMsg}`;
     addNotice(errMsg, true);
   } finally {
-    // 交付成功后保持按钮禁用避免重复提交；仅失败/异常时恢复可点击。
-    syncTaskReportButton.disabled = delivered;
+    // 交付成功后保持按钮禁用避免重复提交；仅未交付且失败/异常时恢复可点击。
+    syncTaskReportButton.disabled = delivered || latestSyncState === "delivered";
   }
 });

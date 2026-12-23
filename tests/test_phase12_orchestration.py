@@ -250,6 +250,36 @@ def test_match_command_backtracks_depends_on_without_overriding_unlinked_or_e2e(
     assert "a5" not in ids
     assert "a6" not in ids
 
+    # 明确声明“不启动浏览器 / 无浏览器步骤”的前端文本契约项，应允许由 pytest 绑定证据；
+    # 真正要求浏览器端到端验收的项仍保持拦截。
+    contract_todos = [
+        {
+            "id": "s4",
+            "depends_on": [],
+            "required_commands": [{"argv": ["python3", "-m", "pytest", "-q"], "cwd": "."}],
+            "acceptance_ids": ["ac3", "ac_e2e"],
+            "acceptance_items": [
+                {
+                    "id": "ac3",
+                    "precondition": "web/app.js 存在，测试不启动浏览器",
+                    "action": "运行 python3 -m pytest -q 覆盖前端契约用例",
+                    "expected": "文件文本断言全部通过，无浏览器步骤",
+                    "required": True,
+                },
+                {
+                    "id": "ac_e2e",
+                    "precondition": "本地服务已启动",
+                    "action": "启动浏览器访问页面完成端到端交互验收",
+                    "expected": "浏览器渲染正确",
+                    "required": True,
+                },
+            ],
+        }
+    ]
+    c_matches, c_matched = match_command_to_acceptance_ids(contract_todos, ["python3", "-I", "-m", "pytest", "-q"], ".")
+    assert c_matched is True
+    assert {m[0] for m in c_matches} == {"ac3"}
+
 
 def test_sync_gates_on_required_checks_stale_digest_and_allows_branch_commit(tmp_path):
     """回归：失败/旧版本必验项阻止交付；全部必验项在当前版本通过后允许创建功能分支并提交。"""
@@ -506,3 +536,58 @@ def test_file_digests_baseline_ignores_unchanged_readme_and_mtime_but_blocks_rea
     assert delivered.get("commit_message") == "feat: add empty name guard"
     cur_branch = subprocess.run(["git", "branch", "--show-current"], cwd=ws, check=True, capture_output=True, text=True).stdout.strip()
     assert cur_branch == "feat/p12-codex-drill"
+
+
+def test_task_report_commands_fallback_to_latest_plan_and_compact_summary(tmp_path):
+    """回归：无 authorized_scope 时仍从 latest_plan.todos 回退匹配 planned_argv，并提取 pytest 末尾汇总行。"""
+    from agent.task_delivery import build_and_archive_task_report
+    from runtime.storage import RuntimeStore
+
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    store.initialize()
+    ws = str((tmp_path / "ws").resolve())
+    Path(ws).mkdir()
+    task_id = "task-p13-cmd-fallback"
+    todos = [
+        {
+            "id": "s1",
+            "content": "运行 pytest",
+            "status": "completed",
+            "depends_on": [],
+            "candidate_files": [],
+            "required_commands": [{"argv": ["python3", "-m", "pytest", "-q"], "cwd": "."}],
+            "acceptance_ids": ["AC1"],
+            "acceptance_items": [{"id": "AC1", "expected": "通过", "required": True}],
+        }
+    ]
+    store.start_run(
+        run_id="run-1", thread_id="th-1", task_name="fallback test",
+        trigger="api", instruction="run pytest", workspace=ws, dev_task_id=task_id,
+    )
+    store.record_plan_version(
+        task_id=task_id, run_id="run-1", thread_id="th-1", workspace=ws,
+        title="fallback test", plan_version=1, scope_version=1,
+        actor="agent", action="create", todos=todos, status="succeeded",
+    )
+    exec_id = store.start_command_execution(
+        run_id="run-1", call_id="c1", category="python_test",
+        argv='["python3", "-I", "-m", "pytest", "-q"]', cwd=".", timeout_seconds=60, workspace=ws,
+    )
+    store.finish_command_execution(
+        exec_id,
+        status="succeeded",
+        exit_code=0,
+        output_summary=(
+            ".....................................                                    [100%]\n"
+            "=============================== warnings summary ===============================\n"
+            "anyio/pytest_plugin.py:14: PytestRemovedIn10Warning\n"
+            "37 passed, 1 warning in 0.08s\n"
+        ),
+    )
+    built = build_and_archive_task_report(store, task_id=task_id, workspace=ws)
+    cmds = built["report"]["commands"]
+    assert len(cmds) == 1
+    assert cmds[0]["planned_argv"] == ["python3", "-m", "pytest", "-q"]
+    assert cmds[0]["actual_argv"] == ["python3", "-I", "-m", "pytest", "-q"]
+    assert cmds[0]["exit_code"] == 0
+    assert cmds[0]["result_summary"] == "37 passed, 1 warning in 0.08s"
