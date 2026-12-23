@@ -453,6 +453,9 @@ main.chat-app {
 .saved-directories { display: grid; gap: 3px; }
 .saved-directories:not(:empty) { margin: 6px 0; }
 .saved-directory-item { min-width: 0; display: flex; align-items: center; gap: 3px; }
+.saved-directory-item.is-missing .saved-directory { opacity: 0.52; }
+.saved-directory-item.is-missing .thread-project-path { color: #a94442; }
+.saved-directory-item.is-missing .thread-project-row > svg { stroke: #8a9490; }
 .saved-directory { width: auto; min-width: 0; flex: 1; border: 0; border-radius: 10px; padding: 8px 10px; background: transparent; text-align: left; }
 .saved-directory:hover, .saved-directory[aria-current="true"] { background: #eff7f1; }
 .saved-directory .thread-project-copy, .saved-directory .thread-project-name, .saved-directory .thread-project-path { display: block; }
@@ -755,6 +758,7 @@ html[data-theme="dark"] .history-item-meta, html[data-theme="dark"] .bubble { co
 html[data-theme="dark"] .nav-item:hover, html[data-theme="dark"] .nav-item.active,
 html[data-theme="dark"] .thread-item:hover, html[data-theme="dark"] .thread-item.active,
 html[data-theme="dark"] .saved-directory:hover { color: #9ce0b8; background: #29443c; }
+html[data-theme="dark"] .saved-directory-item.is-missing .thread-project-path { color: #e28b88; }
 html[data-theme="dark"] .side-nav .new-chat, html[data-theme="dark"] .working-directory-button, html[data-theme="dark"] .composer-icon-btn,
 html[data-theme="dark"] .settings-close, html[data-theme="dark"] .memory-close,
 html[data-theme="dark"] .history-close { color: var(--blue); background: #263752; border-color: var(--line); }

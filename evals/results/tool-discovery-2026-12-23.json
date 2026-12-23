@@ -1,14 +1,14 @@
 {
   "mode": "bm25_offline",
   "total_cases": 31,
-  "hit_at_1": 0.7742,
+  "hit_at_1": 0.8387,
   "hit_at_3": 1.0,
   "hit_at_5": 1.0,
   "hit_at_8": 1.0,
-  "mrr": 0.871,
-  "avg_unlocked_count": 7.32,
-  "avg_unlocked_schema_chars": 2932.3,
-  "max_unlocked_schema_chars": 4158,
+  "mrr": 0.9032,
+  "avg_unlocked_count": 4.77,
+  "avg_unlocked_schema_chars": 1888.9,
+  "max_unlocked_schema_chars": 3031,
   "missed_or_low_rank": [],
   "details": [
     {
@@ -20,11 +20,8 @@
         "read_xlsx",
         "read_csv",
         "write_xlsx",
-        "write_docx",
         "read_json",
-        "read_docx",
-        "read_mcp_resource",
-        "read_file"
+        "read_docx"
       ],
       "first_rank": 1,
       "hit_1": true,
@@ -32,8 +29,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 1.0,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 3271
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 2055
     },
     {
       "query": "生成 xlsx 汇总表",
@@ -45,10 +42,7 @@
         "read_xlsx",
         "notify_summary",
         "write_docx",
-        "repo_map",
-        "list_files",
-        "analyze_feature_impact",
-        "generate_chart"
+        "repo_map"
       ],
       "first_rank": 1,
       "hit_1": true,
@@ -56,8 +50,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 1.0,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 3577
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 2023
     },
     {
       "query": "查看 Word 文档内容",
@@ -65,23 +59,20 @@
         "read_docx"
       ],
       "ranked": [
-        "write_docx",
         "read_docx",
-        "write_xlsx",
         "read_pdf",
         "read_xlsx",
-        "write_file",
-        "read_csv",
-        "ocr_document"
+        "write_docx",
+        "write_xlsx"
       ],
-      "first_rank": 2,
-      "hit_1": false,
+      "first_rank": 1,
+      "hit_1": true,
       "hit_3": true,
       "hit_5": true,
       "hit_8": true,
-      "reciprocal_rank": 0.5,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 3473
+      "reciprocal_rank": 1.0,
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 2192
     },
     {
       "query": "创建 docx 报告",
@@ -93,10 +84,7 @@
         "read_docx",
         "create_directory",
         "write_file",
-        "append_file",
-        "copy_file",
-        "run_command",
-        "move_file"
+        "append_file"
       ],
       "first_rank": 1,
       "hit_1": true,
@@ -104,8 +92,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 1.0,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 3217
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 1618
     },
     {
       "query": "解析 PDF 文本",
@@ -117,10 +105,7 @@
         "read_pdf",
         "read_json",
         "read_docx",
-        "read_mcp_resource",
-        "read_csv",
-        "read_xlsx",
-        "read_file"
+        "read_mcp_resource"
       ],
       "first_rank": 2,
       "hit_1": false,
@@ -128,8 +113,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 0.5,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 3400
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 1906
     },
     {
       "query": "读取 CSV 销售数据",
@@ -139,12 +124,9 @@
       "ranked": [
         "read_csv",
         "read_xlsx",
-        "delete_file",
         "read_docx",
         "read_json",
-        "read_file",
-        "file_info",
-        "deepwiki_structure"
+        "read_file"
       ],
       "first_rank": 1,
       "hit_1": true,
@@ -152,8 +134,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 1.0,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 2858
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 2129
     },
     {
       "query": "提取扫描图片文字",
@@ -165,10 +147,7 @@
         "read_pdf",
         "read_docx",
         "read_xlsx",
-        "write_docx",
-        "write_xlsx",
-        "code_outline",
-        "read_json"
+        "code_outline"
       ],
       "first_rank": 1,
       "hit_1": true,
@@ -176,8 +155,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 1.0,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 3224
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 2157
     },
     {
       "query": "识别截图中的汉字",
@@ -208,8 +187,7 @@
         "write_docx",
         "repo_map",
         "list_files",
-        "write_xlsx",
-        "analyze_feature_impact"
+        "write_xlsx"
       ],
       "first_rank": 1,
       "hit_1": true,
@@ -217,8 +195,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 1.0,
-      "unlocked_count": 6,
-      "unlocked_schema_chars": 2751
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 2296
     },
     {
       "query": "画一张 SVG 图表",
@@ -247,10 +225,7 @@
         "fetch_web_page",
         "web_search",
         "search_files",
-        "search_text",
-        "edit_files",
-        "deepwiki_structure",
-        "deepwiki_question"
+        "search_text"
       ],
       "first_rank": 3,
       "hit_1": false,
@@ -258,8 +233,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 0.3333,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 3456
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 2552
     },
     {
       "query": "抓取网页正文内容",
@@ -271,10 +246,7 @@
         "web_search",
         "search_text",
         "search_knowledge",
-        "search_files",
-        "deepwiki_structure",
-        "batch_search_text",
-        "deepwiki_question"
+        "search_files"
       ],
       "first_rank": 1,
       "hit_1": true,
@@ -282,8 +254,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 1.0,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 3445
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 2126
     },
     {
       "query": "查看 GitHub 源码文件",
@@ -295,10 +267,7 @@
         "deepwiki_question",
         "git_diff",
         "git_log",
-        "git_status",
-        "directory_tree",
-        "deepwiki_structure",
-        "list_memories"
+        "git_status"
       ],
       "first_rank": 1,
       "hit_1": true,
@@ -306,8 +275,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 1.0,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 2764
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 1815
     },
     {
       "query": "向 DeepWiki 提问仓库结构",
@@ -320,10 +289,7 @@
         "deepwiki_structure",
         "github_source",
         "repo_map",
-        "git_status",
-        "git_log",
-        "git_diff",
-        "git_stage"
+        "git_status"
       ],
       "first_rank": 1,
       "hit_1": true,
@@ -331,8 +297,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 1.0,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 2811
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 1687
     },
     {
       "query": "读取文件内容",
@@ -344,10 +310,7 @@
         "read_file",
         "read_csv",
         "fetch_web_page",
-        "write_docx",
-        "read_json",
-        "read_xlsx",
-        "read_docx"
+        "read_json"
       ],
       "first_rank": 2,
       "hit_1": false,
@@ -355,8 +318,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 0.5,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 3097
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 1820
     },
     {
       "query": "查看文件历史备份",
@@ -364,23 +327,20 @@
         "list_file_backups"
       ],
       "ranked": [
-        "restore_file_backup",
         "list_file_backups",
         "git_log",
+        "restore_file_backup",
         "git_status",
-        "git_diff",
-        "git_branch",
-        "list_files",
-        "list_memories"
+        "git_diff"
       ],
-      "first_rank": 2,
-      "hit_1": false,
+      "first_rank": 1,
+      "hit_1": true,
       "hit_3": true,
       "hit_5": true,
       "hit_8": true,
-      "reciprocal_rank": 0.5,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 2561
+      "reciprocal_rank": 1.0,
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 1481
     },
     {
       "query": "从备份恢复被改坏的文件",
@@ -392,10 +352,7 @@
         "list_file_backups",
         "list_files",
         "edit_file",
-        "delete_file",
-        "append_file",
-        "search_files",
-        "copy_file"
+        "delete_file"
       ],
       "first_rank": 1,
       "hit_1": true,
@@ -403,8 +360,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 1.0,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 2882
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 1722
     },
     {
       "query": "复制单个文件",
@@ -416,10 +373,7 @@
         "delete_file",
         "move_file",
         "copy_directory",
-        "read_json",
-        "search_text",
-        "edit_files",
-        "file_info"
+        "read_json"
       ],
       "first_rank": 1,
       "hit_1": true,
@@ -427,8 +381,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 1.0,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 2905
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 1706
     },
     {
       "query": "移动或重命名文件",
@@ -440,10 +394,7 @@
         "move_directory",
         "copy_file",
         "read_json",
-        "delete_file",
-        "search_text",
-        "edit_files",
-        "file_info"
+        "delete_file"
       ],
       "first_rank": 1,
       "hit_1": true,
@@ -451,8 +402,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 1.0,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 2907
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 1708
     },
     {
       "query": "删除不需要的文件",
@@ -464,10 +415,7 @@
         "delete_directory",
         "search_files",
         "delete_memory",
-        "append_file",
-        "code_outline",
-        "list_files",
-        "git_branch"
+        "append_file"
       ],
       "first_rank": 1,
       "hit_1": true,
@@ -475,8 +423,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 1.0,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 2906
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 1823
     },
     {
       "query": "查看代码文件结构大纲",
@@ -488,10 +436,7 @@
         "git_diff",
         "git_log",
         "git_status",
-        "directory_tree",
-        "github_source",
-        "write_docx",
-        "explore_codebase"
+        "directory_tree"
       ],
       "first_rank": 1,
       "hit_1": true,
@@ -499,8 +444,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 1.0,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 2933
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 1586
     },
     {
       "query": "查找函数或类符号定义",
@@ -512,10 +457,7 @@
         "read_file",
         "trace_call_path",
         "search_files",
-        "analyze_feature_impact",
-        "code_outline",
-        "install_python_dependency",
-        "search_text"
+        "analyze_feature_impact"
       ],
       "first_rank": 1,
       "hit_1": true,
@@ -523,8 +465,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 1.0,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 3908
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 2400
     },
     {
       "query": "查看当前 git 改动差异",
@@ -536,10 +478,7 @@
         "review_copy_changes",
         "review_changes",
         "git_status",
-        "git_log",
-        "git_stage",
-        "git_branch",
-        "git_commit"
+        "git_log"
       ],
       "first_rank": 1,
       "hit_1": true,
@@ -547,8 +486,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 1.0,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 2417
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 1304
     },
     {
       "query": "查看 git 提交历史记录",
@@ -560,10 +499,7 @@
         "git_commit",
         "list_file_backups",
         "git_stage",
-        "restore_file_backup",
-        "git_diff",
-        "git_status",
-        "git_branch"
+        "restore_file_backup"
       ],
       "first_rank": 1,
       "hit_1": true,
@@ -571,8 +507,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 1.0,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 2594
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 1574
     },
     {
       "query": "创建一次 git 提交",
@@ -584,10 +520,7 @@
         "git_log",
         "git_stage",
         "git_diff",
-        "github_source",
-        "git_status",
-        "git_branch",
-        "create_directory"
+        "github_source"
       ],
       "first_rank": 1,
       "hit_1": true,
@@ -595,8 +528,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 1.0,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 2860
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 2024
     },
     {
       "query": "新建或切换 git 分支",
@@ -608,10 +541,7 @@
         "git_status",
         "git_commit",
         "git_log",
-        "git_diff",
-        "git_stage",
-        "github_source",
-        "save_memory"
+        "git_diff"
       ],
       "first_rank": 1,
       "hit_1": true,
@@ -619,8 +549,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 1.0,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 3456
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 1603
     },
     {
       "query": "保存一条长期记忆偏好",
@@ -632,9 +562,7 @@
         "list_memories",
         "save_memory",
         "notify",
-        "save_json",
-        "edit_file",
-        "generate_chart"
+        "save_json"
       ],
       "first_rank": 3,
       "hit_1": false,
@@ -642,8 +570,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 0.3333,
-      "unlocked_count": 7,
-      "unlocked_schema_chars": 3510
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 2282
     },
     {
       "query": "查看已保存的记忆",
@@ -655,10 +583,7 @@
         "delete_memory",
         "git_diff",
         "git_log",
-        "git_status",
-        "git_stage",
-        "directory_tree",
-        "save_json"
+        "git_status"
       ],
       "first_rank": 1,
       "hit_1": true,
@@ -666,8 +591,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 1.0,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 2843
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 1619
     },
     {
       "query": "发送外部通知推送",
@@ -680,8 +605,7 @@
         "notify",
         "deepwiki_question",
         "read_mcp_resource",
-        "call_mcp_tool",
-        "get_mcp_prompt"
+        "call_mcp_tool"
       ],
       "first_rank": 1,
       "hit_1": true,
@@ -689,8 +613,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 1.0,
-      "unlocked_count": 6,
-      "unlocked_schema_chars": 2037
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 1637
     },
     {
       "query": "安装自定义 Skill 技能",
@@ -722,10 +646,7 @@
         "call_mcp_tool",
         "configure_mcp_server",
         "get_mcp_prompt",
-        "install_skill",
-        "notify",
-        "notify_summary",
-        "start_local_preview"
+        "install_skill"
       ],
       "first_rank": 3,
       "hit_1": false,
@@ -733,8 +654,8 @@
       "hit_5": true,
       "hit_8": true,
       "reciprocal_rank": 0.3333,
-      "unlocked_count": 8,
-      "unlocked_schema_chars": 4158
+      "unlocked_count": 5,
+      "unlocked_schema_chars": 3031
     }
   ]
 }

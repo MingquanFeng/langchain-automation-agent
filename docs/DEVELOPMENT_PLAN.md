@@ -146,3 +146,19 @@ P3-1 首个门槛样本：以公开仓库指定版本的源码核对为固定任
    - 联动检索已启用 MCP Server 的 `cached_tools` 名称与描述，命中时提示对应 Server/工具并解锁 `call_mcp_tool`（受禁用组与只读模式约束）。
 2. **阶段 2（已实现，可选开关）**：支持通过 `TOOL_EMBEDDING_MODEL`（及可选 `TOOL_EMBEDDING_BASE_URL` / `TOOL_EMBEDDING_API_KEY`）启用 OpenAI 兼容 `/embeddings` 向量检索；向量按内容 SHA-256 原子缓存至 `DATA_DIR/tool_embeddings_cache.json`，纯 Python 余弦相似度 + BM25/向量 **RRF（倒数排名融合，K=60）**，未配置或接口异常时自动静默降级为纯 BM25。
 3. **阶段 3（已实现，评测驱动基线）**：新增 [run_tool_discovery_eval.py](../evals/run_tool_discovery_eval.py)（31 条自然语言意图样本，复用 `_tool_schema_chars` 度量增量开销），2026-12-23 纯 BM25 离线基线见 `evals/results/tool-discovery-2026-12-23.json`：**Hit@1 77.4%**、**Hit@3 100.0%**、**Hit@5 100.0%**、**Hit@8 100.0%**、**MRR 0.8710**、平均解锁 **7.32** 个工具、平均 schema 增量 **2932.3 chars**（最大 **4158 chars**）；已接入 `tests/test_tool_discovery.py` 回归门槛。工作区历史调用共现加权待积累真实轨迹后再评估。
+
+## 7. 下一阶段优化计划（2026-12-23）
+
+基线：`main@6f121b9`，全量 pytest **790 passed**，工具智能发现阶段 1～3 已完成并通过桌面实测。
+
+- **第一批（已实施，2026-12-23，桌面实测直接暴露）**：
+  - **A1 侧栏失效工作目录**：新增只读接口 `POST /workspaces/check`，前端标灰已删除目录并提示`目录不存在`，保留右侧菜单一键移除且不删历史记录。
+  - **A2 会话标题精简**：前端 `compactThreadTitle()` 精简过长原始 prompt 并去除前缀/长参数括号（保留 hover 完整标题与短自定义标题原样）。
+  - **A3 读意图降权写工具**：无写入意图词时对 `workspace_write` 等变更类工具乘 `0.35` 降权（仅排序，不过滤）。
+  - **A4 Top-8 → Top-5 收紧**：`_MAX_SEARCH_TOOLS_RESULTS` 调整为 `5`；重跑离线评测 `evals/results/tool-discovery-2026-12-23.json`：**Hit@1 77.4% → 83.9%**、**Hit@3/5/8 100.0%**、**MRR 0.8710 → 0.9032**、平均解锁 **7.32 → 4.77**、平均 schema 增量 **2932.3 → 1888.9 chars**（**-35.6%**）。
+- **第二批（先量再改，P9 遗留）**：
+  - **B1/B2 token 与 600s 超时度量**：基于 `/runs/{id}/context` 与 `context_debug` 做只读度量报告，定位最大占比后再决定压缩点。
+  - **B3 工具发现真实轨迹埋点**：记录 `search_tools` 的 `query` → 解锁 → 后续是否实际调用。
+- **第三批（按需可选）**：
+  - **C1/C2** 设置页接入 `TOOL_EMBEDDING_*` 配置与真实 `/embeddings` 端点联调对比；
+  - **C3** Windows / Linux 实机打包、`bwrap` 沙箱与 `tesseract` OCR 验收。

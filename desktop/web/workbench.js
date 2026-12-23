@@ -307,13 +307,46 @@ function openDirectoryMenu(path, trigger) {
   directoryContextMenu.style.top = `${top}px`;
 }
 
+let missingDirectories = new Set();
+
+function renderSavedDirectoryLists() {
+  sidebarSavedDirectories.replaceChildren(...savedDirectories.filter((item) => item !== currentWorkingDirectory).map(directoryChoice));
+  directoryChoices.replaceChildren(...savedDirectories.map(directoryChoice));
+}
+
+async function checkSavedDirectories(directories) {
+  if (!serviceAccessToken || !Array.isArray(directories) || directories.length === 0) return;
+  const snapshot = [...directories];
+  try {
+    const response = await serviceFetch("/workspaces/check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paths: snapshot }),
+    });
+    if (!response.ok) return;
+    const data = await response.json();
+    const map = data && typeof data.exists === "object" && data.exists ? data.exists : {};
+    const nextMissing = new Set();
+    for (const dir of snapshot) {
+      if (Object.prototype.hasOwnProperty.call(map, dir) && map[dir] === false) {
+        nextMissing.add(dir);
+      }
+    }
+    missingDirectories = nextMissing;
+    renderSavedDirectoryLists();
+  } catch {
+    // 目录存在性检测失败不影响正常切换与历史查看
+  }
+}
+
 function directoryChoice(path) {
+  const isMissing = missingDirectories.has(path);
   const row = document.createElement("div");
-  row.className = "saved-directory-item";
+  row.className = `saved-directory-item${isMissing ? " is-missing" : ""}`;
   const button = document.createElement("button");
   button.type = "button";
   button.className = "thread-project-row saved-directory";
-  button.title = path;
+  button.title = isMissing ? `${path}（目录不存在，可点击右侧菜单移除）` : path;
   button.disabled = sendButton.disabled;
   if (path === currentWorkingDirectory) button.setAttribute("aria-current", "true");
   const copy = document.createElement("span");
@@ -323,7 +356,8 @@ function directoryChoice(path) {
   name.textContent = directoryLabel(path);
   const detail = document.createElement("span");
   detail.className = "thread-project-path";
-  detail.textContent = path.replace(/^\/Users\/[^/]+/, "~");
+  const shortPath = path.replace(/^\/Users\/[^/]+/, "~");
+  detail.textContent = isMissing ? `${shortPath} · 目录不存在` : shortPath;
   copy.append(name, detail);
   button.append(sidebarProject.querySelector("svg").cloneNode(true), copy);
   button.addEventListener("click", () => {
@@ -403,8 +437,8 @@ function setWorkingDirectory(path, directories) {
   sidebarProjectPath.textContent = currentWorkingDirectory
     ? currentWorkingDirectory.replace(/^\/Users\/[^/]+/, "~")
     : "选择一个工作目录开始";
-  sidebarSavedDirectories.replaceChildren(...savedDirectories.filter((item) => item !== path).map(directoryChoice));
-  directoryChoices.replaceChildren(...savedDirectories.map(directoryChoice));
+  renderSavedDirectoryLists();
+  void checkSavedDirectories(savedDirectories);
   historyScope.hidden = !currentWorkingDirectory;
   if (changed) void loadSidebarThreads();
   void loadArtifacts();
@@ -1236,6 +1270,22 @@ function openThreadContextMenu(event, session) {
   activeThreadContextMenu = menu;
 }
 
+function compactThreadTitle(raw, maxLen = 22) {
+  const original = String(raw || "").trim();
+  if (!original) return "未命名会话";
+  // 短标题（含用户手动重命名）保持原样
+  if (original.length <= maxLen && !/[(\（]/.test(original)) return original;
+  let cleaned = original
+    .replace(/\s+/g, " ")
+    .replace(/\([^)]{8,}\)/g, "")
+    .replace(/^(先?不要修改任何文件[，,、\s]*|请(先|帮我)?(用\s*write_todos\s*制定|调用\s*[a-z_]+\s*)?)/i, "")
+    .trim();
+  const firstClause = cleaned.split(/[；;。\n]/)[0].trim();
+  if (firstClause.length >= 4) cleaned = firstClause;
+  if (!cleaned) cleaned = original;
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}…` : cleaned;
+}
+
 function renderSidebarThread(session) {
   const item = document.createElement("button");
   item.type = "button";
@@ -1250,7 +1300,7 @@ function renderSidebarThread(session) {
     pin.textContent = "📌";
     title.append(pin);
   }
-  title.append(document.createTextNode(session.title || "未命名会话"));
+  title.append(document.createTextNode(compactThreadTitle(session.title)));
   if (runningThreadIds.has(session.thread_id)) {
     const running = document.createElement("span");
     running.className = "thread-running-badge";

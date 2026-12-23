@@ -8,6 +8,7 @@ import os
 import webbrowser
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from secrets import compare_digest
 from urllib.parse import unquote
 
@@ -234,6 +235,25 @@ class WorkspaceRulesRequest(BaseModel):
     blocked_paths: list[str] = Field(default_factory=list)
     read_only_paths: list[str] = Field(default_factory=list)
     instructions: str = ""
+
+
+class WorkspaceCheckRequest(BaseModel):
+    paths: list[str] = Field(default_factory=list)
+
+
+@app.post("/workspaces/check")
+def check_workspaces_exist(payload: WorkspaceCheckRequest) -> dict[str, dict[str, bool]]:
+    """只读检测已保存工作目录在磁盘上是否仍存在（最多 100 条），供侧栏标灰失效项。"""
+    exists: dict[str, bool] = {}
+    for raw in payload.paths[:100]:
+        cleaned = str(raw or "").strip()
+        if not cleaned or cleaned in exists:
+            continue
+        try:
+            exists[cleaned] = Path(cleaned).expanduser().is_dir()
+        except OSError:
+            exists[cleaned] = False
+    return {"exists": exists}
 
 
 def _serialize_workspace_rules(rules) -> dict:

@@ -80,8 +80,12 @@ def _extract_ranked_tool_names(output: str) -> list[str]:
 
 def run_eval() -> dict[str, Any]:
     """运行全部离线召回样本并返回聚合指标与逐条明细。"""
+    from agent import config as config_mod
+
     tools_by_name = {t.name: t for t in ALL_TOOLS}
     prev_emb = os.environ.pop("TOOL_EMBEDDING_MODEL", None)
+    prev_disabled = config_mod.RUNTIME.disabled_tool_groups
+    object.__setattr__(config_mod.RUNTIME, "disabled_tool_groups", ())
     details: list[dict[str, Any]] = []
     try:
         for query, expected in EVAL_CASES:
@@ -109,6 +113,7 @@ def run_eval() -> dict[str, Any]:
                 "unlocked_schema_chars": schema_chars,
             })
     finally:
+        object.__setattr__(config_mod.RUNTIME, "disabled_tool_groups", prev_disabled)
         if prev_emb is not None:
             os.environ["TOOL_EMBEDDING_MODEL"] = prev_emb
 

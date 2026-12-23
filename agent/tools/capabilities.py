@@ -353,12 +353,27 @@ def configure_mcp_server(
 
 
 # 工具智能发现：最大返回条数、MCP 缓存提示上限与扩展同义词表
-_MAX_SEARCH_TOOLS_RESULTS = 8
+_MAX_SEARCH_TOOLS_RESULTS = 5
 _MAX_MCP_HINT_RESULTS = 3
 _RRF_K = 60
 _MIN_VECTOR_SIMILARITY = 0.35
 _EMBEDDING_TIMEOUT_SECONDS = 5.0
 _TOOL_EMBEDDING_CACHE_FILENAME = "tool_embeddings_cache.json"
+_WRITE_INTENT_KEYWORDS: frozenset[str] = frozenset({
+    "生成", "创建", "新建", "写入", "写", "保存", "导出", "修改", "编辑", "删除",
+    "移除", "移动", "重命名", "复制", "提交", "推送", "分支", "安装", "配置", "发送",
+    "恢复", "write", "create", "save", "export", "edit", "delete", "move", "rename",
+    "copy", "commit", "push", "branch", "install", "configure", "notify", "restore",
+})
+_MUTATING_RISK_LEVELS: frozenset[str] = frozenset({
+    "workspace_write",
+    "workspace_command",
+    "external_effect",
+    "capability_config",
+    "git_write",
+    "persistent_state_write",
+})
+_READ_INTENT_WRITE_PENALTY = 0.35
 _TOOL_KEYWORD_SYNONYMS: dict[str, tuple[str, ...]] = {
     "图表": ("chart", "generate_chart", "svg"),
     "可视化": ("chart", "generate_chart"),
@@ -791,6 +806,8 @@ def search_tools(
     }
 
     scored: list[tuple[float, dict[str, Any]]] = []
+    query_lower = str(query or "").lower()
+    has_write_intent = any(kw in query_lower for kw in _WRITE_INTENT_KEYWORDS)
     for item in candidates:
         score = _score_tool_document(
             name=item["name"],
@@ -804,6 +821,9 @@ def search_tools(
             query_terms=query_terms,
         )
         if score > 0:
+            # 读意图查询不主动过滤写工具，仅降权使只读工具排在前列
+            if not has_write_intent and item["risk_level"] in _MUTATING_RISK_LEVELS:
+                score *= _READ_INTENT_WRITE_PENALTY
             scored.append((score, item))
 
     scored.sort(key=lambda pair: (-pair[0], pair[1]["name"]))

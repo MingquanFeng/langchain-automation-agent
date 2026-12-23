@@ -161,6 +161,34 @@ def test_tool_discovery_offline_eval_baseline():
 
     report = run_eval()
     assert report["total_cases"] >= 30
-    assert report["hit_at_3"] >= 0.90
+    assert report["hit_at_3"] >= 0.90, f"missed={report['missed_or_low_rank']}"
     assert report["hit_at_8"] >= 0.95
     assert report["avg_unlocked_schema_chars"] < 5000
+
+
+def test_search_tools_top_5_and_read_intent_demotes_write_tools():
+    ctx = AgentContext(task_name="disc-read-intent")
+    out = _run_search("提取扫描图片文字", ctx)
+    lines = [ln for ln in out.splitlines() if ln.startswith("- ")]
+    assert 1 <= len(lines) <= 5
+    assert lines[0].startswith("- ocr_document [read_only]:")
+    assert all("[workspace_write]" not in ln for ln in lines)
+
+    write_ctx = AgentContext(task_name="disc-write-intent")
+    write_out = _run_search("生成 Excel 汇总表", write_ctx)
+    assert "write_xlsx [workspace_write]" in write_out
+
+
+def test_workspaces_check_endpoint(tmp_path):
+    from fastapi.testclient import TestClient
+    from runtime import server as server_mod
+
+    existing = tmp_path / "alive"
+    existing.mkdir()
+    missing = tmp_path / "gone"
+
+    client = TestClient(server_mod.app)
+    resp = client.post("/workspaces/check", json={"paths": [str(existing), str(missing), str(existing)]})
+    assert resp.status_code == 200
+    data = resp.json()["exists"]
+    assert data == {str(existing): True, str(missing): False}

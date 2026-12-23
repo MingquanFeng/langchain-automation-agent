@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from types import SimpleNamespace
 
@@ -25,6 +26,7 @@ def test_runtime_settings_put_and_hot_reload(tmp_path, monkeypatch):
     orig_calls = cfg_mod.RUNTIME.max_model_calls
     orig_groups = cfg_mod.RUNTIME.disabled_tool_groups
     orig_budget = cfg_mod.RUNTIME.context_input_budget
+    orig_env = {k: os.environ.get(k) for k in ("KEEP_ME", "MAX_MODEL_CALLS", "CONTEXT_INPUT_BUDGET", "DISABLED_TOOL_GROUPS")}
     try:
         with TestClient(server_mod.app) as client:
             monkeypatch.setattr(server_mod.app.state, "desktop_access", None, raising=False)
@@ -50,6 +52,11 @@ def test_runtime_settings_put_and_hot_reload(tmp_path, monkeypatch):
         object.__setattr__(cfg_mod.RUNTIME, "max_model_calls", orig_calls)
         object.__setattr__(cfg_mod.RUNTIME, "disabled_tool_groups", orig_groups)
         object.__setattr__(cfg_mod.RUNTIME, "context_input_budget", orig_budget)
+        for k, v in orig_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 def test_disabled_tool_group_hidden_and_blocked(monkeypatch):
