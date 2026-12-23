@@ -78,12 +78,15 @@ def _extract_ranked_tool_names(output: str) -> list[str]:
     return names
 
 
-def run_eval() -> dict[str, Any]:
-    """运行全部离线召回样本并返回聚合指标与逐条明细。"""
+def run_eval(*, mode: str = "bm25") -> dict[str, Any]:
+    """运行全部离线召回样本并返回聚合指标与逐条明细。
+
+    mode: "bm25"（默认，强制关闭 Embedding）或 "hybrid"（保留当前 TOOL_EMBEDDING_MODEL）。
+    """
     from agent import config as config_mod
 
     tools_by_name = {t.name: t for t in ALL_TOOLS}
-    prev_emb = os.environ.pop("TOOL_EMBEDDING_MODEL", None)
+    prev_emb = os.environ.pop("TOOL_EMBEDDING_MODEL", None) if mode == "bm25" else os.environ.get("TOOL_EMBEDDING_MODEL")
     prev_disabled = config_mod.RUNTIME.disabled_tool_groups
     object.__setattr__(config_mod.RUNTIME, "disabled_tool_groups", ())
     details: list[dict[str, Any]] = []
@@ -114,13 +117,13 @@ def run_eval() -> dict[str, Any]:
             })
     finally:
         object.__setattr__(config_mod.RUNTIME, "disabled_tool_groups", prev_disabled)
-        if prev_emb is not None:
+        if mode == "bm25" and prev_emb is not None:
             os.environ["TOOL_EMBEDDING_MODEL"] = prev_emb
 
     total = len(details)
     schema_list = [d["unlocked_schema_chars"] for d in details]
     return {
-        "mode": "bm25_offline",
+        "mode": "bm25_offline" if mode == "bm25" else "hybrid_embedding",
         "total_cases": total,
         "hit_at_1": round(sum(1 for d in details if d["hit_1"]) / total, 4),
         "hit_at_3": round(sum(1 for d in details if d["hit_3"]) / total, 4),
@@ -139,10 +142,11 @@ def run_eval() -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="运行工具智能发现离线召回评测")
+    parser.add_argument("--mode", choices=("bm25", "hybrid"), default="bm25", help="bm25 或 hybrid（使用当前 TOOL_EMBEDDING_*）")
     parser.add_argument("--json-out", type=Path, default=None, help="可选：保存 JSON 报告路径")
     args = parser.parse_args()
 
-    report = run_eval()
+    report = run_eval(mode=args.mode)
     print(
         f"样本数: {report['total_cases']} | "
         f"Hit@1: {report['hit_at_1']:.1%} | "

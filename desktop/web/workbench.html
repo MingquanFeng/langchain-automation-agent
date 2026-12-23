@@ -334,6 +334,16 @@
           <legend style="font-size:12px;color:var(--muted);">启用工具组（取消勾选即禁用，只收窄不越权）</legend>
           <div id="cfgToolGroups" style="display:flex;flex-wrap:wrap;gap:10px;font-size:12px;"></div>
         </fieldset>
+        <fieldset style="border:1px solid var(--line);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:8px;">
+          <legend style="font-size:12px;color:var(--muted);">工具向量混合检索（可选，兼容 Ollama / OpenAI /embeddings）</legend>
+          <label style="flex-direction:column;align-items:stretch;gap:4px;">Embedding 模型（TOOL_EMBEDDING_MODEL，留空即纯 BM25）<input id="cfgToolEmbedModel" type="text" placeholder="如 bge-m3"></label>
+          <label style="flex-direction:column;align-items:stretch;gap:4px;">接口地址（TOOL_EMBEDDING_BASE_URL）<input id="cfgToolEmbedBaseUrl" type="text" placeholder="如 http://127.0.0.1:11434/v1"></label>
+          <label style="flex-direction:column;align-items:stretch;gap:4px;">API Key（TOOL_EMBEDDING_API_KEY，本地 Ollama 可留空）<input id="cfgToolEmbedApiKey" type="password" placeholder="未设置（留空不覆盖已保存 Key）"></label>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <span id="cfgToolEmbedStatus" style="font-size:12px;color:var(--muted);"></span>
+            <button type="button" id="btnTestToolEmbed" class="history-action">测试 Embedding 连通</button>
+          </div>
+        </fieldset>
         <div style="display:flex;justify-content:flex-end;gap:8px;">
           <button type="submit" class="history-action">保存并热生效</button>
         </div>

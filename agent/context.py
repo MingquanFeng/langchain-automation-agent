@@ -1323,6 +1323,8 @@ class AgentContext:
     tool_profile: str = field(default="", repr=False, compare=False)
     base_tool_names: frozenset[str] | None = field(default=None, repr=False, compare=False)
     unlocked_tools: set[str] = field(default_factory=set, repr=False, compare=False)
+    # B3：工具发现轨迹埋点（记录 query、候选与本次解锁项，最多保留 20 条）。
+    tool_discovery_log: list[dict[str, Any]] = field(default_factory=list, repr=False, compare=False)
     # Phase 4：独立只读审查子 Agent 最近一次审查摘要（仅作提示，不替代运行时闸门）。
     last_code_review: str = field(default="", repr=False, compare=False)
     # Phase 8：本轮图片附件相对路径列表（仅存工作区路径引用，不存 base64、不写入长期记忆）。

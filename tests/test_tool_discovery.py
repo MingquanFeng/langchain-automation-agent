@@ -192,3 +192,55 @@ def test_workspaces_check_endpoint(tmp_path):
     assert resp.status_code == 200
     data = resp.json()["exists"]
     assert data == {str(existing): True, str(missing): False}
+
+
+def test_search_tools_records_discovery_log():
+    ctx = AgentContext(task_name="disc-log")
+    _run_search("ocr", ctx)
+    assert len(ctx.tool_discovery_log) == 1
+    entry = ctx.tool_discovery_log[0]
+    assert entry["query"] == "ocr"
+    assert "ocr_document" in entry["matched"]
+    assert "ocr_document" in entry["unlocked"]
+
+    for i in range(25):
+        _run_search(f"not_found_{i}", ctx)
+    assert len(ctx.tool_discovery_log) == 20
+
+
+def test_runtime_embedding_settings_and_check_endpoint(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import agent.config as cfg_mod
+    import runtime.server as server_mod
+    from agent.tools import capabilities as cap_mod
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+    monkeypatch.setattr(cfg_mod, "APP_HOME", tmp_path)
+    monkeypatch.setattr(server_mod, "start_scheduler", lambda *a, **k: None)
+    monkeypatch.setattr(server_mod, "stop_scheduler", lambda *a, **k: None)
+    for k in ("TOOL_EMBEDDING_MODEL", "TOOL_EMBEDDING_BASE_URL", "TOOL_EMBEDDING_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+
+    monkeypatch.setattr(cap_mod, "_request_embeddings", lambda texts, **_kw: [[0.1, 0.2, 0.3] for _ in texts])
+
+    with TestClient(server_mod.app) as client:
+        monkeypatch.setattr(server_mod.app.state, "desktop_access", None, raising=False)
+        r = client.put("/settings/runtime", json={
+            "tool_embedding_model": "bge-m3",
+            "tool_embedding_base_url": "http://127.0.0.1:11434/v1",
+            "tool_embedding_api_key": "sk-secret-embed",
+        })
+        assert r.status_code == 200
+        data = r.json()
+        assert data["tool_embedding_model"] == "bge-m3"
+        assert data["tool_embedding_base_url"] == "http://127.0.0.1:11434/v1"
+        assert data["tool_embedding_api_key_set"] is True
+        assert "sk-secret-embed" not in str(data)
+
+        bad_url = client.put("/settings/runtime", json={"tool_embedding_base_url": "ftp://invalid"})
+        assert bad_url.status_code == 422
+
+        chk = client.post("/settings/embedding/check", json={"tool_embedding_model": "bge-m3"})
+        assert chk.status_code == 200
+        assert chk.json() == {"ok": True, "dim": 3, "model": "bge-m3", "error": ""}

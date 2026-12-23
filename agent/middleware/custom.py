@@ -553,6 +553,7 @@ class ContextInjectionMiddleware(AgentMiddleware):
         ))
         ctx.command_attempted = False
         ctx.unlocked_tools.clear()
+        ctx.tool_discovery_log.clear()
         ctx.tool_profile, ctx.base_tool_names = _select_run_tool_profile(instruction, ctx)
 
     def wrap_model_call(self, request, handler):
@@ -870,6 +871,7 @@ class ContextInjectionMiddleware(AgentMiddleware):
             "tool_schema_chars": schema_chars,
             "tool_profile": active_profile,
             "unlocked_tools": sorted(ctx.unlocked_tools),
+            "tool_discovery_log": list(ctx.tool_discovery_log),
             "cached_tokens": metrics_snap.get("cached_tokens"),
         }
         if vision_attachment_blocks:

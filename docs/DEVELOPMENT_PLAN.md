@@ -156,9 +156,10 @@ P3-1 首个门槛样本：以公开仓库指定版本的源码核对为固定任
   - **A2 会话标题精简**：前端 `compactThreadTitle()` 精简过长原始 prompt 并去除前缀/长参数括号（保留 hover 完整标题与短自定义标题原样）。
   - **A3 读意图降权写工具**：无写入意图词时对 `workspace_write` 等变更类工具乘 `0.35` 降权（仅排序，不过滤）。
   - **A4 Top-8 → Top-5 收紧**：`_MAX_SEARCH_TOOLS_RESULTS` 调整为 `5`；重跑离线评测 `evals/results/tool-discovery-2026-12-23.json`：**Hit@1 77.4% → 83.9%**、**Hit@3/5/8 100.0%**、**MRR 0.8710 → 0.9032**、平均解锁 **7.32 → 4.77**、平均 schema 增量 **2932.3 → 1888.9 chars**（**-35.6%**）。
-- **第二批（先量再改，P9 遗留）**：
-  - **B1/B2 token 与 600s 超时度量**：基于 `/runs/{id}/context` 与 `context_debug` 做只读度量报告，定位最大占比后再决定压缩点。
-  - **B3 工具发现真实轨迹埋点**：记录 `search_tools` 的 `query` → 解锁 → 后续是否实际调用。
-- **第三批（按需可选）**：
-  - **C1/C2** 设置页接入 `TOOL_EMBEDDING_*` 配置与真实 `/embeddings` 端点联调对比；
-  - **C3** Windows / Linux 实机打包、`bwrap` 沙箱与 `tesseract` OCR 验收。
+- **第二批（已实施，2026-12-23，P9 遗留度量与埋点）**：
+  - **B1/B2 token 与 600s 超时度量**：新增只读脚本 [analyze_p9_efficiency.py](../evals/analyze_p9_efficiency.py) 并输出 [p9-efficiency-report-2026-12-23.md](../evals/results/p9-efficiency-report-2026-12-23.md)（实测模型等待与 `input_tokens` 为绝对主瓶颈）。
+  - **B3 工具发现真实轨迹埋点**：`AgentContext.tool_discovery_log` 记录 `search_tools` 的 `query` → `matched` → `unlocked`（上限 20 条），并在 `context_debug` 暴露供 `/runs/{id}/context` 查看。
+- **第三批（按需可选 / 外部依赖）**：
+  - **C1（已实施，2026-12-23）**：设置页与 `GET/PUT /settings/runtime` 新增 `TOOL_EMBEDDING_MODEL`、`TOOL_EMBEDDING_BASE_URL`、`TOOL_EMBEDDING_API_KEY`（不回显明文），新增 `POST /settings/embedding/check` 连通性探测按钮；`evals/run_tool_discovery_eval.py` 支持 `--mode hybrid` 对比评测。
+  - **C2（已完成，2026-12-23）**：对接本机 Ollama `bge-m3`（`http://127.0.0.1:11434/v1`）完成 31 条样本真机对比（报告 `evals/results/tool-discovery-hybrid-bge-m3-2026-12-23.json`）：**Hit@1 `83.9% → 90.3%`（+6.4%）**、**MRR `0.9032 → 0.9462`（+0.0430）**、**Hit@3/5/8 均 `100.0%`**，平均 schema 增量 `1888.9 → 2134.4 chars`（`+245.5`）。
+  - **C3（暂缓，2026-12-23 用户确认忽略）**：Windows / Linux 实机打包、`bwrap` 沙箱与 `tesseract` OCR 验收暂不列入当前排期，聚焦 macOS 桌面端体验。

@@ -1278,7 +1278,8 @@ function compactThreadTitle(raw, maxLen = 22) {
   let cleaned = original
     .replace(/\s+/g, " ")
     .replace(/\([^)]{8,}\)/g, "")
-    .replace(/^(先?不要修改任何文件[，,、\s]*|请(先|帮我)?(用\s*write_todos\s*制定|调用\s*[a-z_]+\s*)?)/i, "")
+    .replace(/^(先?不要修改任何文件[，,、\s]*)/i, "")
+    .replace(/^请先用\s*write_todos\s*/i, "")
     .trim();
   const firstClause = cleaned.split(/[；;。\n]/)[0].trim();
   if (firstClause.length >= 4) cleaned = firstClause;
@@ -4759,6 +4760,19 @@ async function loadAgentSettings() {
     $("#cfgContextBudget").value = data.context_input_budget ?? 18000;
     $("#cfgRecentBudget").value = data.recent_history_budget ?? 8000;
     $("#cfgSummaryChars").value = data.summary_max_chars ?? 1800;
+    const embedModelEl = $("#cfgToolEmbedModel");
+    const embedUrlEl = $("#cfgToolEmbedBaseUrl");
+    const embedKeyEl = $("#cfgToolEmbedApiKey");
+    if (embedModelEl) embedModelEl.value = data.tool_embedding_model ?? "";
+    if (embedUrlEl) embedUrlEl.value = data.tool_embedding_base_url ?? "";
+    if (embedKeyEl) {
+      embedKeyEl.value = "";
+      embedKeyEl.placeholder = data.tool_embedding_api_key_set
+        ? "已保存（留空保留原 Key）"
+        : "本地 Ollama 可留空";
+    }
+    const embedStatusEl = $("#cfgToolEmbedStatus");
+    if (embedStatusEl) embedStatusEl.textContent = "";
     const disabled = new Set(data.disabled_tool_groups || []);
     cfgToolGroups.replaceChildren(...(data.available_tool_groups || []).map((group) => {
       const label = document.createElement("label");
@@ -4802,12 +4816,39 @@ agentSettingsForm?.addEventListener("submit", async (event) => {
         recent_history_budget: Number($("#cfgRecentBudget").value),
         summary_max_chars: Number($("#cfgSummaryChars").value),
         disabled_tool_groups: disabledGroups,
+        tool_embedding_model: $("#cfgToolEmbedModel")?.value ?? "",
+        tool_embedding_base_url: $("#cfgToolEmbedBaseUrl")?.value ?? "",
+        tool_embedding_api_key: $("#cfgToolEmbedApiKey")?.value ?? "",
       },
     });
     if (!resp.ok) throw await apiError(resp, "保存配置失败");
     agentSettingsStatus.textContent = "已保存并立即热生效。";
   } catch (error) {
     agentSettingsStatus.textContent = error.message;
+  }
+});
+
+$("#btnTestToolEmbed")?.addEventListener("click", async () => {
+  const statusEl = $("#cfgToolEmbedStatus");
+  if (!statusEl) return;
+  statusEl.textContent = "正在探测 Embedding 接口…";
+  try {
+    const resp = await serviceFetch("/settings/embedding/check", {
+      method: "POST",
+      body: {
+        tool_embedding_model: $("#cfgToolEmbedModel")?.value ?? "",
+        tool_embedding_base_url: $("#cfgToolEmbedBaseUrl")?.value ?? "",
+        tool_embedding_api_key: $("#cfgToolEmbedApiKey")?.value ?? "",
+      },
+    });
+    const data = await resp.json();
+    if (data.ok) {
+      statusEl.textContent = `连通成功 · 模型 ${data.model} · 维度 ${data.dim}`;
+    } else {
+      statusEl.textContent = `失败：${data.error || "未知错误"}`;
+    }
+  } catch (error) {
+    statusEl.textContent = `失败：${error.message}`;
   }
 });
 
@@ -4983,6 +5024,7 @@ if (window.parent !== window) {
       }
       serviceOrigin = nextOrigin;
       serviceAccessToken = nextToken;
+      if (savedDirectories.length) void checkSavedDirectories(savedDirectories);
       connectionHost.textContent = new URL(serviceOrigin).host;
     }
     connect().then(() => {

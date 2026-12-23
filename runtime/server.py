@@ -381,6 +381,9 @@ def get_runtime_settings_route() -> dict[str, Any]:
         "summary_max_chars": RUNTIME.summary_max_chars,
         "disabled_tool_groups": list(RUNTIME.disabled_tool_groups),
         "available_tool_groups": sorted(TOOL_GROUPS.keys()),
+        "tool_embedding_model": os.getenv("TOOL_EMBEDDING_MODEL", "").strip(),
+        "tool_embedding_base_url": os.getenv("TOOL_EMBEDDING_BASE_URL", "").strip(),
+        "tool_embedding_api_key_set": bool(os.getenv("TOOL_EMBEDDING_API_KEY", "").strip()),
     }
 
 
@@ -415,10 +418,54 @@ async def update_runtime_settings_route(payload: dict[str, Any] = Body(...)) -> 
             raise HTTPException(status_code=422, detail="disabled_tool_groups 必须是字符串列表")
         normalized = sorted({g.strip().lower() for g in groups if g.strip().lower() in TOOL_GROUPS})
         updates["DISABLED_TOOL_GROUPS"] = ",".join(normalized)
+    if "tool_embedding_model" in payload and payload["tool_embedding_model"] is not None:
+        if not isinstance(payload["tool_embedding_model"], str):
+            raise HTTPException(status_code=422, detail="tool_embedding_model 必须是字符串")
+        updates["TOOL_EMBEDDING_MODEL"] = payload["tool_embedding_model"].strip()
+    if "tool_embedding_base_url" in payload and payload["tool_embedding_base_url"] is not None:
+        if not isinstance(payload["tool_embedding_base_url"], str):
+            raise HTTPException(status_code=422, detail="tool_embedding_base_url 必须是字符串")
+        cleaned_url = payload["tool_embedding_base_url"].strip()
+        if cleaned_url and not cleaned_url.startswith(("http://", "https://")):
+            raise HTTPException(status_code=422, detail="tool_embedding_base_url 必须以 http:// 或 https:// 开头")
+        updates["TOOL_EMBEDDING_BASE_URL"] = cleaned_url
+    if "tool_embedding_api_key" in payload and isinstance(payload["tool_embedding_api_key"], str):
+        cleaned_key = payload["tool_embedding_api_key"].strip()
+        if cleaned_key:
+            updates["TOOL_EMBEDDING_API_KEY"] = cleaned_key
     if updates:
         await asyncio.to_thread(_update_env_file, updates)
         await asyncio.to_thread(reload_runtime_config)
     return get_runtime_settings_route()
+
+
+@app.post("/settings/embedding/check")
+async def check_tool_embedding_route(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+    """探测工具智能发现 Embedding 端点（支持传入临时值或使用当前配置）。"""
+    from agent.tools.capabilities import _request_embeddings
+
+    model = str(payload.get("tool_embedding_model") or os.getenv("TOOL_EMBEDDING_MODEL", "")).strip()
+    if not model:
+        return {"ok": False, "dim": 0, "model": "", "error": "未配置 TOOL_EMBEDDING_MODEL"}
+    base_url = (
+        str(payload.get("tool_embedding_base_url") or os.getenv("TOOL_EMBEDDING_BASE_URL", "")).strip()
+        or os.getenv("LLM_BASE_URL", "").strip()
+        or "https://api.openai.com/v1"
+    ).rstrip("/")
+    api_key = (
+        str(payload.get("tool_embedding_api_key") or os.getenv("TOOL_EMBEDDING_API_KEY", "")).strip()
+        or os.getenv("LLM_API_KEY", "").strip()
+    )
+    vecs = await asyncio.to_thread(
+        _request_embeddings,
+        ["工具发现连通性测试"],
+        model=model,
+        base_url=base_url,
+        api_key=api_key,
+    )
+    if not vecs:
+        return {"ok": False, "dim": 0, "model": model, "error": "Embedding 端点请求失败或返回格式不兼容"}
+    return {"ok": True, "dim": len(vecs[0]), "model": model, "error": ""}
 
 
 @app.get("/data/usage")

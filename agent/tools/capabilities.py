@@ -848,7 +848,23 @@ def search_tools(
             unlocked_now.append("call_mcp_tool")
 
     if not matched and not mcp_hints:
+        if isinstance(ctx, AgentContext):
+            ctx.tool_discovery_log.append({
+                "query": str(query or "")[:120],
+                "matched": [],
+                "unlocked": [],
+            })
+            if len(ctx.tool_discovery_log) > 20:
+                del ctx.tool_discovery_log[:-20]
         return f"未找到与“{query}”匹配的可用工具。"
+    if isinstance(ctx, AgentContext):
+        ctx.tool_discovery_log.append({
+            "query": str(query or "")[:120],
+            "matched": [item["name"] for item in top_items],
+            "unlocked": list(unlocked_now),
+        })
+        if len(ctx.tool_discovery_log) > 20:
+            del ctx.tool_discovery_log[:-20]
     header = "已匹配并解锁以下工具（下一轮可直接调用）：" if unlocked_now else "已匹配以下工具（当前可用）："
     return header + "\n" + "\n".join([*matched, *mcp_hints])
 
