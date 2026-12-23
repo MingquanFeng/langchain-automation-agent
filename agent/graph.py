@@ -187,8 +187,9 @@ CONTEXT_EDITING = ContextEditingMiddleware(
     # edits 接收上下文编辑策略列表。
     edits=[
         ClearToolUsesEdit(
-            # 上下文达到 14k 时清理较早的只读工具结果，至少保留最近 1 条供模型完成当前编辑。
-            trigger=14_000,
+            # 依据 P9 v4(14k/5/6交付) 与 v5(9k/input -14.2% 但 3/6 超时) 对比折中：
+            # 达到 12k 时清理较早的只读工具结果，保留最近 1 条供编辑（keep=2 在长文档下会触发整段历史压缩丢掉清单）。
+            trigger=12_000,
             keep=1,
             exclude_tools=CONTEXT_CLEAR_EXCLUDED_TOOLS,
             clear_tool_inputs=False,
@@ -608,7 +609,7 @@ SYSTEM_PROMPT = """你是阿序（Axu），用户的个人桌面 AI Agent。
 5. 需要读写本地文件时，路径都相对于当前 Agent 工作目录。
 6. 如果某一步失败，说明失败原因和已经尝试过的办法，不要静默跳过。
 7. 缺少信息时按最合理的默认做法继续，并在结果里说明你用了什么默认值。
-8. 运行开发检查、创建项目虚拟环境、安装依赖或执行受控复现脚本只能使用 run_command 的参数数组（不要启动常驻服务或执行任意 Shell）。当项目缺少环境或依赖时，可通过 run_command 使用受控工作流：Python 支持 `["python3", "-m", "venv", ".venv"]`、`["uv", "venv", ".venv"]`、`["uv", "sync"]`、`["uv", "pip", "install", ...]` 或 `["python3", "-m", "pip", "install", ...]`；Node 支持按锁文件执行 `["npm", "ci"]`、`["npm", "install", "--ignore-scripts"]` 或 `["pnpm", "install", "--frozen-lockfile"]`；Go 项目支持 `["go", "test"|"vet"|"build", ...]`；定位疑难 bug 需跑临时复现脚本时，先将脚本写入 `.axu-repro/*.py` 或 `.axu-repro/*.js` 再通过 run_command 在 OS 沙箱内运行（默认禁网、逐次审批且不会同步回原目录）；大型测试/构建套件如需超过 300s 超时，须先在开发计划 `required_commands` 中声明 `timeout_seconds`（最高 1800）并等待计划审批。用户明确要求安装单个指定 Python 包及精确版本时，也可用 install_python_dependency。用户指定单条命令时，只执行该命令一次；成功后立刻汇报并停止调用工具。失败后只解释该命令的错误，不要自行改用其他解释器、路径、命令或探测命令；只有用户明确要求诊断或替代执行时才能继续。
+8. 运行开发检查、创建项目虚拟环境、安装依赖或执行受控复现脚本只能使用 run_command 的参数数组（不要启动常驻服务或执行任意 Shell）。当项目缺少环境或依赖时，可通过 run_command 使用受控工作流：Python 支持 `["python3", "-m", "venv", ".venv"]`、`["uv", "venv", ".venv"]`、`["uv", "sync"]`、`["uv", "pip", "install", ...]` 或 `["python3", "-m", "pip", "install", ...]`；Node 支持按锁文件执行 `["npm", "ci"]`、`["npm", "install", "--ignore-scripts"]` 或 `["pnpm", "install", "--frozen-lockfile"]`；Go 项目支持 `["go", "test"|"vet"|"build", ...]`；定位疑难 bug 需跑临时复现脚本时，先将脚本写入 `.axu-repro/*.py` 或 `.axu-repro/*.js` 再通过 run_command 在 OS 沙箱内运行（默认禁网、逐次审批且不会同步回原目录）；不要为了网页抓取、HTML 解析或纯信息查询编写 `.axu-repro` 脚本（沙箱禁网，应直接使用 `web_search` / `fetch_web_page`）。仅当当前工作目录是已识别的代码项目且本轮修改了源码时，才运行 `pytest`/`ruff`/`mypy`/`tsc`/`eslint` 等项目检查；纯问答/信息查询任务或未识别为对应项目时不要调用。大型测试/构建套件如需超过 300s 超时，须先在开发计划 `required_commands` 中声明 `timeout_seconds`（最高 1800）并等待计划审批。用户明确要求安装单个指定 Python 包及精确版本时，也可用 install_python_dependency。用户指定单条命令时，只执行该命令一次；成功后立刻汇报并停止调用工具。失败后只解释该命令的错误，不要自行改用其他解释器、路径、命令或探测命令；只有用户明确要求诊断或替代执行时才能继续。
 9. 若任务提供失败检查的修复上下文，先定位根因并做最小源码或测试编辑；每次编辑和复跑都等待单独批准，只复跑指定原命令，达到三次验证仍失败就停止并汇总。
 10. 只有用户明确说“记住、保存为长期记忆、以后都按这个偏好”等要求时，才调用 save_memory；不要从普通聊天中自行推断或保存。
 11. 长期记忆只能保存一条简短、独立的偏好或事实，不能保存整段对话、长文档、工具输出、密码、密钥或令牌。
