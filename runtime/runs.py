@@ -254,6 +254,30 @@ class RunManager:
         deadline_timer: threading.Timer | None = None
         if timeout_sec and timeout_sec > 0:
             def _on_deadline() -> None:
+                is_dev_task = bool(getattr(ctx, "dev_task_id", "")) or (
+                    getattr(ctx, "plan_authorization", None) is not None
+                )
+                if is_dev_task:
+                    # 开发任务超时改为保存现场并落 paused，避免长耗时进度直接作废。
+                    reason = (
+                        f"任务执行超过总时限（{timeout_sec} 秒），已中止当前调用并保存进度，"
+                        "可接管或重新授权后继续执行。"
+                    )
+                    ctx.pause_reason = reason
+                    auth = getattr(ctx, "plan_authorization", None)
+                    if auth is not None and not getattr(auth, "revoked", False):
+                        auth.revoke(reason)
+                        ctx.write_blocked_reason = reason
+                        store = getattr(ctx, "runtime_store", None)
+                        if store is not None and hasattr(store, "revoke_plan_authorization"):
+                            store.revoke_plan_authorization(
+                                auth.authorization_id, status="revoked", reason=reason,
+                            )
+                    handle.pause_event.set()
+                    ctx.abort_active(set_cancel=False)
+                    if handle.approval_broker is not None:
+                        handle.approval_broker.pause_pending()
+                    return
                 ctx.abort_reason = f"任务执行超过总时限（{timeout_sec} 秒），已强制中止。"
                 ctx.abort_active()
                 if handle.approval_broker is not None:

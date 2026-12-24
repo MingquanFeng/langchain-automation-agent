@@ -16,7 +16,9 @@ import httpx
 from agent.context import (
     AgentContext,
     TaskCancelledError,
+    TaskPausedError,
     check_cancelled,
+    check_paused,
     get_current_context,
 )
 
@@ -32,8 +34,13 @@ class _RunHttpState:
 
     def run_coro(self, ctx: AgentContext, coro):
         check_cancelled(ctx)
+        check_paused(ctx)
         with self._lock:
             if self._closed or self.loop.is_closed():
+                if ctx.pause_event is not None and ctx.pause_event.is_set() and not (
+                    ctx.cancel_event is not None and ctx.cancel_event.is_set()
+                ):
+                    raise TaskPausedError(getattr(ctx, "pause_reason", "") or "任务已暂停")
                 raise TaskCancelledError("任务已请求取消")
             task = self.loop.create_task(coro)
 
@@ -48,6 +55,10 @@ class _RunHttpState:
         try:
             return self.loop.run_until_complete(task)
         except asyncio.CancelledError as exc:
+            if ctx.pause_event is not None and ctx.pause_event.is_set() and not (
+                ctx.cancel_event is not None and ctx.cancel_event.is_set()
+            ):
+                raise TaskPausedError(getattr(ctx, "pause_reason", "") or "任务已暂停") from exc
             raise TaskCancelledError("任务已请求取消") from exc
         finally:
             unregister()

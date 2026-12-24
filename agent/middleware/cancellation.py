@@ -8,7 +8,7 @@
 from langchain.agents.middleware import AgentMiddleware
 
 # 取消异常单独传播，避免重试中间件把它当作普通失败或模型回答。
-from agent.context import TaskCancelledError, check_cancelled, get_current_context, run_context_scope
+from agent.context import TaskCancelledError, TaskPausedError, check_cancelled, get_current_context, run_context_scope
 
 
 # ============================================================
@@ -17,12 +17,12 @@ from agent.context import TaskCancelledError, check_cancelled, get_current_conte
 
 def retry_unless_cancelled(exc: Exception) -> bool:
     """只允许普通失败进入现有重试策略。"""
-    return not isinstance(exc, TaskCancelledError)
+    return not isinstance(exc, (TaskCancelledError, TaskPausedError))
 
 
 def tool_failure_message(exc: Exception) -> str:
-    """普通工具失败交给模型处理；取消直接终止整轮任务。"""
-    if isinstance(exc, TaskCancelledError):
+    """普通工具失败交给模型处理；取消或暂停直接终止整轮任务。"""
+    if isinstance(exc, (TaskCancelledError, TaskPausedError)):
         raise exc
     return f"工具执行失败：{type(exc).__name__}: {exc}"
 

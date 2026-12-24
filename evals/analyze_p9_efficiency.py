@@ -22,12 +22,14 @@ def build_report(data: dict[str, Any]) -> str:
         "",
         f"- 模型：`{model_name}` | commit：`{data.get('commit', '-')}` | 样本数：{len(live)}",
         "",
-        "| 样本 | 状态 | 交付 | 总耗时(s) | 模型等待(s) | 工具耗时(ms) | 模型调用 | 工具调用 | Input Tokens | Output Tokens | 单次平均 Input |",
-        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| 样本 | 状态 | 交付 | 总耗时(s) | 模型等待(s) | 工具耗时(ms) | 模型调用 | 工具调用 | Input Tokens | Cached Tokens | 命中率 | Output Tokens | 单次平均 Input |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     total_model_ms = 0
     total_tool_ms = 0
     total_in = 0
+    total_cached = 0
+    cached_in_denom = 0
     total_out = 0
     total_calls = 0
     missing_usage = 0
@@ -40,7 +42,7 @@ def build_report(data: dict[str, Any]) -> str:
                 f"| {item.get('case', '?')}-{item.get('sample', idx)} "
                 f"| {item.get('status', '?')} "
                 f"| {'是' if item.get('delivered') else '否'} "
-                f"| {dur_s:.1f} | — | — | — | — | — | — | — |"
+                f"| {dur_s:.1f} | — | — | — | — | — | — | — | — | — |"
             )
             continue
         usage = raw_usage
@@ -49,8 +51,17 @@ def build_report(data: dict[str, Any]) -> str:
         m_calls = int(usage.get("model_calls") or 0)
         t_calls = int(usage.get("tool_calls") or 0)
         in_tok = int(usage.get("input_tokens") or 0)
+        raw_cached = usage.get("cached_tokens")
         out_tok = int(usage.get("output_tokens") or 0)
         avg_in = round(in_tok / m_calls) if m_calls else 0
+        if isinstance(raw_cached, int) and raw_cached >= 0 and in_tok > 0:
+            cached_str = f"{raw_cached:,}"
+            hit_str = f"{raw_cached / in_tok:.1%}"
+            total_cached += raw_cached
+            cached_in_denom += in_tok
+        else:
+            cached_str = "—"
+            hit_str = "—"
         total_model_ms += m_ms
         total_tool_ms += t_ms
         total_in += in_tok
@@ -61,19 +72,24 @@ def build_report(data: dict[str, Any]) -> str:
             f"| {item.get('status', '?')} "
             f"| {'是' if item.get('delivered') else '否'} "
             f"| {dur_s:.1f} | {m_ms / 1000.0:.1f} | {t_ms} "
-            f"| {m_calls} | {t_calls} | {in_tok:,} | {out_tok:,} | {avg_in:,} |"
+            f"| {m_calls} | {t_calls} | {in_tok:,} | {cached_str} | {hit_str} | {out_tok:,} | {avg_in:,} |"
         )
 
     total_ms = max(total_model_ms + total_tool_ms, 1)
     total_tok = max(total_in + total_out, 1)
     avg_call_in = round(total_in / total_calls) if total_calls else 0
     missing_note = f"（另有 {missing_usage} 个样本因超时/异常未回传 `usage`，表中以 `—` 标记）" if missing_usage else ""
+    cache_note = (
+        f"，前缀缓存总命中 **{total_cached / cached_in_denom:.1%}**（{total_cached:,} / {cached_in_denom:,}）"
+        if cached_in_denom > 0
+        else "（未回传 `cached_tokens`）"
+    )
     lines.extend([
         "",
         "## 核心瓶颈结论",
         "",
         f"- **耗时分布**：模型等待占 **{total_model_ms / total_ms:.1%}**（工具执行仅 {total_tool_ms} ms），长任务 600s 超时主要源于模型轮次多与单轮响应慢。{missing_note}",
-        f"- **Token 分布**：`input_tokens` 占 **{total_in / total_tok:.1%}**（{total_in:,} / {total_tok:,}），平均每次模型调用输入 **{avg_call_in:,}** tokens。",
+        f"- **Token 分布**：`input_tokens` 占 **{total_in / total_tok:.1%}**（{total_in:,} / {total_tok:,}），平均每次模型调用输入 **{avg_call_in:,}** tokens{cache_note}。",
         "",
         "## 可落地优化优先级",
         "",

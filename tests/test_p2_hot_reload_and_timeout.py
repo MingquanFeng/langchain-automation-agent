@@ -182,3 +182,72 @@ def test_run_manager_enforces_max_run_duration_seconds() -> None:
         asyncio.run(scenario())
     finally:
         srv.close()
+
+
+def test_dev_task_deadline_pauses_instead_of_error() -> None:
+    """关联开发任务的长任务超时应落为可续跑的 run.paused，而非不可恢复的 run.error。"""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(2)
+    port = srv.getsockname()[1]
+
+    def serve() -> None:
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                break
+            try:
+                conn.recv(4096)
+                time.sleep(10)
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    threading.Thread(target=serve, daemon=True).start()
+
+    async def scenario() -> None:
+        mgr = RunManager()
+        queue = asyncio.Queue(maxsize=32)
+        loop = asyncio.get_running_loop()
+        agent = build_agent(
+            model=_StallingModel(url=f"http://127.0.0.1:{port}/chat"),
+            checkpointer=InMemorySaver(),
+        )
+        ctx = AgentContext(
+            task_name="dev-timeout-test",
+            trigger="api",
+            allow_write=False,
+            dev_task_id="task-timeout-1",
+            max_run_duration_seconds=1,
+        )
+        started = time.perf_counter()
+        handle = mgr.start(
+            owner="conn-1",
+            instruction="hello",
+            task_name="dev-timeout-test",
+            thread_id="dev-timeout-thread",
+            agent=agent,
+            queue=queue,
+            loop=loop,
+            ctx=ctx,
+        )
+        events = []
+        while True:
+            event = await asyncio.wait_for(queue.get(), timeout=4.0)
+            events.append(event)
+            if event.type in ("run.end", "run.cancelled", "run.error", "run.paused"):
+                break
+        assert events[-1].type == "run.paused"
+        assert "总时限" in events[-1].reason
+        assert time.perf_counter() - started < 4.5
+        await asyncio.wait_for(handle.task, timeout=2.0)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        srv.close()
