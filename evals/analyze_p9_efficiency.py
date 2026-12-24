@@ -30,9 +30,20 @@ def build_report(data: dict[str, Any]) -> str:
     total_in = 0
     total_out = 0
     total_calls = 0
+    missing_usage = 0
     for idx, item in enumerate(live, start=1):
-        usage = item.get("usage") or {}
+        raw_usage = item.get("usage")
         dur_s = (item.get("duration_ms") or 0) / 1000.0
+        if raw_usage is None:
+            missing_usage += 1
+            lines.append(
+                f"| {item.get('case', '?')}-{item.get('sample', idx)} "
+                f"| {item.get('status', '?')} "
+                f"| {'是' if item.get('delivered') else '否'} "
+                f"| {dur_s:.1f} | — | — | — | — | — | — | — |"
+            )
+            continue
+        usage = raw_usage
         m_ms = int(usage.get("model_duration_ms") or 0)
         t_ms = int(usage.get("tool_duration_ms") or 0)
         m_calls = int(usage.get("model_calls") or 0)
@@ -56,11 +67,12 @@ def build_report(data: dict[str, Any]) -> str:
     total_ms = max(total_model_ms + total_tool_ms, 1)
     total_tok = max(total_in + total_out, 1)
     avg_call_in = round(total_in / total_calls) if total_calls else 0
+    missing_note = f"（另有 {missing_usage} 个样本因超时/异常未回传 `usage`，表中以 `—` 标记）" if missing_usage else ""
     lines.extend([
         "",
         "## 核心瓶颈结论",
         "",
-        f"- **耗时分布**：模型等待占 **{total_model_ms / total_ms:.1%}**（工具执行仅 {total_tool_ms} ms），长任务 600s 超时主要源于模型轮次多与单轮响应慢。",
+        f"- **耗时分布**：模型等待占 **{total_model_ms / total_ms:.1%}**（工具执行仅 {total_tool_ms} ms），长任务 600s 超时主要源于模型轮次多与单轮响应慢。{missing_note}",
         f"- **Token 分布**：`input_tokens` 占 **{total_in / total_tok:.1%}**（{total_in:,} / {total_tok:,}），平均每次模型调用输入 **{avg_call_in:,}** tokens。",
         "",
         "## 可落地优化优先级",
