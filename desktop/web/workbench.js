@@ -2923,7 +2923,17 @@ approvalPanel.addEventListener("click", (click) => {
     if (approved && modifiedArgs) {
       addNotice(`已按修改后的参数批准 ${event.name}。`);
     } else if (approved && scope === "session") {
-      addNotice(`已在本会话允许同类工具 ${event.name}（切换工作区或断线后失效）。`);
+      if (event.name === "fetch_web_page") {
+        let origin = "该域名";
+        try {
+          origin = new URL(String(event.args?.url || "")).origin;
+        } catch (_err) {
+          origin = "该域名";
+        }
+        addNotice(`已在本会话允许同域名抓取 ${origin}（切换工作区或断线后失效）。`);
+      } else {
+        addNotice(`已在本会话允许同类工具 ${event.name}（切换工作区或断线后失效）。`);
+      }
     }
   } catch {
     pendingApprovalAfterPlanApprove = null;
