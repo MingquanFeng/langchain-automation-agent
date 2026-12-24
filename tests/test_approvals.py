@@ -789,3 +789,59 @@ def test_p34_revoke_timeout_diff_and_anti_inheritance(tmp_path, monkeypatch) -> 
     assert (ws / "a.py").read_text(encoding="utf-8") == "a = 1\n"
     saved2 = store.get_plan_authorization(auth2.authorization_id)
     assert saved2 is not None and saved2["status"] == "expired"
+
+
+def test_fetch_web_page_session_approval_is_scoped_to_public_origin():
+    """M3：fetch_web_page 仅按公开 http(s) origin 授予会话级放行，跨域/回环/其他外读工具不放行。"""
+    from agent.tools.risk import session_approval_key
+
+    assert session_approval_key("fetch_web_page", {"url": "https://docs.python.org/3/library/pathlib.html"}) == "fetch_web_page:https://docs.python.org"
+    assert session_approval_key("fetch_web_page", {"url": "https://docs.python.org:443/3/index.html"}) == "fetch_web_page:https://docs.python.org"
+    assert session_approval_key("fetch_web_page", {"url": "http://127.0.0.1:8000/secret"}) is None
+    assert session_approval_key("fetch_web_page", {"url": "http://localhost/admin"}) is None
+    assert session_approval_key("fetch_web_page", {"url": "file:///etc/passwd"}) is None
+    assert session_approval_key("web_search", {"query": "test"}) is None
+
+    granted: set[str] = set()
+    emitted: queue.Queue = queue.Queue()
+    broker = ApprovalBroker(
+        run_id="run-web-scope",
+        emit=emitted.put,
+        cancel_event=threading.Event(),
+        is_session_allowed=lambda key: key in granted,
+        on_session_grant=granted.add,
+    )
+
+    # 1. 首次访问 docs.python.org：开放同域名授权，用户选 session
+    res1 = {}
+    t1 = threading.Thread(
+        target=lambda: res1.__setitem__(
+            "ok", broker.request("fetch_web_page", "w1", {"url": "https://docs.python.org/3/a.html"}),
+        ),
+        daemon=True,
+    )
+    t1.start()
+    req1 = emitted.get(timeout=1)
+    assert req1.allow_session is True
+    assert broker.respond("w1", True, scope="session") is True
+    t1.join(timeout=1)
+    assert res1["ok"] is True
+
+    # 2. 同域名第二次访问 -> 自动放行，不再弹 ApprovalRequest
+    assert broker.request("fetch_web_page", "w2", {"url": "https://docs.python.org/3/b.html"}) is True
+    assert emitted.empty()
+
+    # 3. 跨域名访问 example.org -> 必须重新弹窗审批
+    res3 = {}
+    t3 = threading.Thread(
+        target=lambda: res3.__setitem__(
+            "ok", broker.request("fetch_web_page", "w3", {"url": "https://example.org/page"}),
+        ),
+        daemon=True,
+    )
+    t3.start()
+    req3 = emitted.get(timeout=1)
+    assert req3.call_id == "w3" and req3.allow_session is True
+    assert broker.respond("w3", False) is True
+    t3.join(timeout=1)
+    assert res3["ok"] is False

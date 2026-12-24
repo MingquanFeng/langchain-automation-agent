@@ -175,8 +175,7 @@ P3-1 首个门槛样本：以公开仓库指定版本的源码核对为固定任
   - **M2 改后必验运行时硬闸门（Verify-after-Edit，P0，已实施最小闭环）**：
     - 在 [agent/verification.py](../agent/verification.py) 新增 `EditVerificationTracker`（复用 `is_tracked_code_or_config` 与 `is_test_command_argv`），并在 [runtime/consumer.py](../runtime/consumer.py) 接入 `(ToolStart, ToolEnd)` 观测与收尾标注：本轮成功写入源码/关键配置但改后未跑通任何测试/检查命令或 `run_local_acceptance` 时，强制追加 `[未验证提醒]`（拒绝审批时明示“未获批准”；`git status` 等非检查命令不会误清除；正文已含 `未运行测试验证` 或开发任务已 `[交付受阻]` 时不重复叠加；纯文档任务不触发且零额外模型轮次）。
     - 补充 `test_edit_verification_tracker_warns_unverified_and_clears_on_test_pass` 覆盖 7 类边界场景。
-  - **M3 日常高频审批减摩与前端防回归（P1，待实施）**：
-    - 在不削弱沙箱与 SSRF 边界的前提下，降低连续低风险操作弹窗打断（如评估 `fetch_web_page` 支持“本会话允许同一公开域名只读抓取”，跨域或重定向至新域名仍重新审批；评估隔离副本内常规检查减摩）；
-    - 为 4,500+ 行的 `desktop/web/workbench.js` 补充关键路径冒烟/E2E 回归护栏，后续仅在修改触及区块时做局部模块拆分，不单独立项重写。
-    - **涉及参考**：`agent/tools/risk.py`、`runtime/approvals.py`、`desktop/scripts/smoke.mjs`、`desktop/web/workbench.js`。
+  - **M3 日常高频审批减摩与前端防回归（P1，已实施最小闭环）**：
+    - 在 [agent/tools/risk.py](../agent/tools/risk.py) 新增 `session_approval_key(tool_name, args)`，在 [runtime/approvals.py](../runtime/approvals.py) 与 [desktop/web/workbench.js](../desktop/web/workbench.js) 接入 `fetch_web_page` 公开 `http(s)` **同域名（origin）**会话级只读放行（按钮文案明确标注“本会话允许同域名”）；跨域、回环/内网 IP、`file://` 及 `web_search` 等其他 `external_read` 工具仍强制逐次审批，`strict` 模式与活跃开发计划授权期间仍禁用会话放行；
+    - 扩展 [desktop/scripts/smoke.mjs](../desktop/scripts/smoke.mjs) 冒烟护栏覆盖 M2 `[未验证提醒]` 渲染与 `fetch_web_page` 同域名授权文案；新增 `test_fetch_web_page_session_approval_is_scoped_to_public_origin` 单测。
   - **启动前置待确认**：① 用户日常 Top 1～2 高频场景（代码修复 / 本地办公文档 / 联网研究 / 目录监听）；② 调研阶段是否允许调用真实模型跑 3～6 次隔离对照评测（约 150 万～250 万 input tokens）。

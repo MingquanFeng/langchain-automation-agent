@@ -39,6 +39,7 @@ from runtime.redaction import redact_sensitive_text, redact_value
 from agent.tools.risk import (
     TOOL_RISK_LEVELS,
     sanitize_modified_approval_args,
+    session_approval_key,
     supports_approval_arg_edit,
     supports_session_approval,
 )
@@ -138,17 +139,18 @@ class ApprovalBroker:
                 self.outcomes[call_id] = "cancelled"
             return False
 
-        # 同连接、同会话、同工作区内已显式授予同类放行且风险等级允许时，
+        # 同连接、同会话、同工作区内已显式授予同类/同域名放行且风险等级允许时，
         # 不再弹出审批卡片，但仍写入批准审计记录。
+        session_key = session_approval_key(name, args)
         if (
-            supports_session_approval(name)
+            session_key is not None
             and self.is_session_allowed is not None
-            and self.is_session_allowed(name)
+            and self.is_session_allowed(session_key)
         ):
             self.outcomes[call_id] = "approved"
             logger.info(
-                "审批审计：run_id=%s call_id=%s tool=%s outcome=approved(session)",
-                self.run_id, call_id, redact_sensitive_text(name),
+                "审批审计：run_id=%s call_id=%s tool=%s scope_key=%s outcome=approved(session)",
+                self.run_id, call_id, redact_sensitive_text(name), redact_sensitive_text(session_key),
             )
             if self.on_outcome is not None:
                 self.on_outcome(self.run_id, call_id, name, "approved", time.time())
@@ -183,7 +185,7 @@ class ApprovalBroker:
                 name=name,
                 args=safe_args,
                 risk_level=TOOL_RISK_LEVELS[name],
-                allow_session=supports_session_approval(name) and pending.scope_version == 0,
+                allow_session=session_key is not None and pending.scope_version == 0,
                 editable_args=supports_approval_arg_edit(name),
                 scope_version=pending.scope_version,
             ))
@@ -210,10 +212,10 @@ class ApprovalBroker:
                     elif (
                         pending.approved is True
                         and pending.scope == "session"
-                        and supports_session_approval(name)
+                        and session_key is not None
                     ):
                         if self.on_session_grant is not None:
-                            self.on_session_grant(name)
+                            self.on_session_grant(session_key)
                     logger.info(
                         "审批审计：run_id=%s call_id=%s tool=%s outcome=%s",
                         self.run_id, call_id, redact_sensitive_text(name), outcome,

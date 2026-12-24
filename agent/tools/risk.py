@@ -249,6 +249,48 @@ def supports_session_approval(tool_name: str | None) -> bool:
     return TOOL_RISK_LEVELS.get(tool_name) in SESSION_APPROVABLE_RISK_LEVELS
 
 
+def session_approval_key(
+    tool_name: str | None,
+    args: dict[str, Any] | None = None,
+) -> str | None:
+    """计算会话级审批放行键。
+
+    - `workspace_write` / `persistent_state_write` 等允许同类放行的工具沿用工具名；
+    - `fetch_web_page` 仅在合法公开 http(s) URL 时按规范化 origin（`scheme://host[:port]`）
+      授予同域名只读放行，绝不放开整类 `external_read` 或跨域名/回环内网地址。
+    """
+    if not tool_name or tool_name in ALWAYS_PER_CALL_APPROVAL_TOOLS:
+        return None
+    if tool_name == "fetch_web_page":
+        import ipaddress
+        from urllib.parse import urlparse
+
+        raw_url = args.get("url") if isinstance(args, dict) else None
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            return None
+        parsed = urlparse(raw_url.strip())
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if scheme not in {"http", "https"} or not host or parsed.username or parsed.password:
+            return None
+        if host == "localhost" or host.endswith(".localhost"):
+            return None
+        try:
+            ip = ipaddress.ip_address(host)
+            if not ip.is_global:
+                return None
+        except ValueError:
+            pass
+        port = parsed.port
+        origin = f"{scheme}://{host}:{port}" if port and not (
+            (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+        ) else f"{scheme}://{host}"
+        return f"fetch_web_page:{origin}"
+    if supports_session_approval(tool_name):
+        return tool_name
+    return None
+
+
 # 仅对标量路径/文本/通知/记忆工具开放审批时修改参数；
 # 差异编辑快照工具、命令工具与联网工具保持不可改，避免预览与实际执行脱节。
 EDITABLE_APPROVAL_FIELDS: dict[str, frozenset[str]] = {

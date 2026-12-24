@@ -44,30 +44,47 @@ class MockWS {
   constructor(url) {
     this.url = url;
     this.readyState = 1;
+    this._listeners = {};
     window.__mockWS = this;
-    setTimeout(() => { if (this.onopen) this.onopen({}); }, 10);
+    setTimeout(() => { this._emit("open", {}); }, 10);
+  }
+  addEventListener(type, fn, opts) {
+    if (!this._listeners[type]) this._listeners[type] = [];
+    const entry = { fn, once: Boolean(opts && opts.once) };
+    this._listeners[type].push(entry);
+  }
+  removeEventListener(type, fn) {
+    if (!this._listeners[type]) return;
+    this._listeners[type] = this._listeners[type].filter((e) => e.fn !== fn);
+  }
+  _emit(type, ev) {
+    const handler = this["on" + type];
+    if (typeof handler === "function") handler(ev);
+    const list = (this._listeners[type] || []).slice();
+    this._listeners[type] = (this._listeners[type] || []).filter((e) => !e.once);
+    for (const entry of list) entry.fn(ev);
   }
   send(raw) {
     const msg = JSON.parse(raw);
     if (msg.type === "run.start") {
       const emit = (ev, delay) => setTimeout(() => {
-        if (this.onmessage) this.onmessage({ data: JSON.stringify(ev) });
+        this._emit("message", { data: JSON.stringify(ev) });
       }, delay);
       const rid = "run-smoke-1";
-      emit({ version: 1, type: "run.start", run_id: rid, thread_id: "thread-smoke", sequence: 1 }, 20);
+      emit({ version: 1, type: "run.start", run_id: rid, thread_id: msg.thread_id || "thread-smoke", sequence: 1 }, 20);
       emit({ version: 1, type: "tool.start", run_id: rid, call_id: "call-1", name: "write_file", args: { path: "smoke.txt" }, sequence: 2 }, 40);
-      emit({ version: 1, type: "approval.request", run_id: rid, approval_id: "app-1", call_id: "call-1", tool_name: "write_file", risk_level: "workspace_write", args: { path: "smoke.txt", content: "ok" }, sequence: 3 }, 60);
+      emit({ version: 1, type: "approval.request", run_id: rid, call_id: "call-1", name: "write_file", risk_level: "workspace_write", allow_session: true, args: { path: "smoke.txt", content: "ok" }, sequence: 3 }, 60);
     } else if (msg.type === "approval.respond") {
       const emit = (ev, delay) => setTimeout(() => {
-        if (this.onmessage) this.onmessage({ data: JSON.stringify(ev) });
+        this._emit("message", { data: JSON.stringify(ev) });
       }, delay);
       const rid = "run-smoke-1";
-      emit({ version: 1, type: "tool.end", run_id: rid, call_id: "call-1", name: "write_file", ok: true, summary: "ok", sequence: 4 }, 20);
-      emit({ version: 1, type: "model.text", run_id: rid, text: "冒烟任务已完成。", sequence: 5 }, 40);
-      emit({ version: 1, type: "run.end", run_id: rid, output: "冒烟任务已完成。", duration_ms: 120, messages: 2, sequence: 6 }, 60);
+      emit({ version: 1, type: "tool.end", run_id: rid, call_id: "call-1", name: "write_file", ok: true, result_preview: "ok", sequence: 4 }, 20);
+      emit({ version: 1, type: "model.text", run_id: rid, text: "冒烟任务已完成。\\n\\n[未验证提醒] 测试提醒渲染。", sequence: 5 }, 40);
+      emit({ version: 1, type: "run.end", run_id: rid, output: "冒烟任务已完成。\\n\\n[未验证提醒] 测试提醒渲染。", duration_ms: 120, messages: 2, sequence: 6 }, 60);
     }
   }
-  close() { this.readyState = 3; }
+  close() { this.readyState = 3; this._emit("close", {}); }
 }
 MockWS.OPEN = 1;
 MockWS.CONNECTING = 0;
@@ -129,11 +146,28 @@ try:
         composer = page.locator("#messageInput")
         composer.fill("执行前端冒烟测试")
         composer.press("Enter")
-        page.wait_for_timeout(180)
-        approve_btn = page.locator("button:has-text('允许')").first
-        if approve_btn.is_visible():
-            approve_btn.click()
-        page.wait_for_timeout(200)
+        page.wait_for_selector("#approvalPanel:not([hidden])", timeout=3000)
+        page.locator("#approvalApproveButton, button:has-text('仅允许本次'), button:has-text('允许')").first.click()
+        page.wait_for_function("() => document.body.innerText.includes('[未验证提醒]')", timeout=3000)
+
+        # 额外冒烟：fetch_web_page 域名级会话放行文案
+        page.evaluate("""() => {
+          const ws = window.__mockWS;
+          if (ws && ws._emit) {
+            ws._emit("message", { data: JSON.stringify({ version: 1, type: 'run.start', run_id: 'run-smoke-2', thread_id: 'thread-smoke', sequence: 1 }) });
+            ws._emit("message", { data: JSON.stringify({ version: 1, type: 'approval.request', run_id: 'run-smoke-2', call_id: 'call-web-1', name: 'fetch_web_page', risk_level: 'external_read', allow_session: true, args: { url: 'https://docs.python.org/3/' }, sequence: 2 }) });
+          }
+        }""")
+        page.wait_for_selector("#approvalPanel:not([hidden])", timeout=3000)
+        btn_text = page.locator("#approvalSessionButton").inner_text().strip()
+        assert btn_text == "本会话允许同域名", f"unexpected session button text: {btn_text}"
+        page.evaluate("""() => {
+          const ws = window.__mockWS;
+          if (ws && ws._emit) {
+            ws._emit("message", { data: JSON.stringify({ version: 1, type: 'run.cancelled', run_id: 'run-smoke-2', reason: 'smoke cleanup', sequence: 3 }) });
+          }
+        }""")
+        page.wait_for_timeout(80)
 
         # 打开 Phase 12 交付报告面板并验证模式选择 + 里程碑/笔记
         open_btn = page.locator("#openTaskReportButton")

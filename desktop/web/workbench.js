@@ -2813,7 +2813,10 @@ function renderNextApproval() {
   $("#approvalArgs").textContent = detailsBody;
   $("#approvalArgs").classList.toggle("approval-diff", Boolean(diff));
   const sessionButton = $("#approvalSessionButton");
-  if (sessionButton) sessionButton.hidden = !event.allow_session;
+  if (sessionButton) {
+    sessionButton.hidden = !event.allow_session;
+    sessionButton.textContent = event.name === "fetch_web_page" ? "本会话允许同域名" : "本会话允许同类";
+  }
   const editToggle = $("#approvalEditToggle");
   const editWrap = $("#approvalEditWrap");
   const editInput = $("#approvalEditArgs");
