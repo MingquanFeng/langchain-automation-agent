@@ -344,6 +344,10 @@
             <button type="button" id="btnTestToolEmbed" class="history-action">测试 Embedding 连通</button>
           </div>
         </fieldset>
+        <fieldset style="border:1px solid var(--line);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:6px;">
+          <legend style="font-size:12px;color:var(--muted);">模型单价表（MODEL_PRICING_JSON，单位：美元 / 百万 token，留空则显示未配价格）</legend>
+          <textarea id="cfgModelPricingJson" rows="3" placeholder='{"provider/model": {"input_per_1m": 0.1, "output_per_1m": 0.4}}' style="width:100%;font-family:ui-monospace,monospace;font-size:11px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;resize:vertical;"></textarea>
+        </fieldset>
         <div style="display:flex;justify-content:flex-end;gap:8px;">
           <button type="submit" class="history-action">保存并热生效</button>
         </div>

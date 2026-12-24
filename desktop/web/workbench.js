@@ -2979,6 +2979,36 @@ function isReproScriptPath(filePath) {
   return normalized.startsWith(".axu-repro/") || normalized.includes("/.axu-repro/");
 }
 
+const NON_VERIFICATION_CMD_CATEGORIES = new Set([
+  "python_env_local",
+  "python_env_setup",
+  "python_dependency",
+  "node_dependency",
+  "repro_script",
+]);
+
+function isProjectCheckCommand(argv, cmdResult, eventType) {
+  const category = String(cmdResult?.category || "");
+  if (NON_VERIFICATION_CMD_CATEGORIES.has(category)) return false;
+  const parts = Array.isArray(argv) ? argv.map((x) => String(x).replace(/\\/g, "/")) : [];
+  if (parts.some((p) => p.replace(/^\.\//, "").startsWith(".axu-repro/") || p.includes("/.axu-repro/"))) {
+    return false;
+  }
+  const head = (parts[0] || "").split("/").pop().toLowerCase();
+  if ((head === "npm" || head === "pnpm") && ["ci", "install"].includes(parts[1])) return false;
+  if (head === "uv" && (["venv", "sync"].includes(parts[1]) || (parts[1] === "pip" && parts[2] === "install"))) return false;
+  if (head.startsWith("python") && (
+    parts.slice(1, 4).includes("venv")
+    || parts.slice(1, 4).join(" ") === "-m pip install"
+    || parts.slice(1, 5).join(" ") === "-I -m pip install"
+  )) {
+    return false;
+  }
+  // 被白名单校验直接拒绝、未真正启动子进程的 tool.error 不污染右侧「工程验收」
+  if (eventType === "tool.error" && !category && cmdResult?.exit_code == null) return false;
+  return true;
+}
+
 function renderEngineeringVerify() {
   if (!engineeringCheckBadge || !engineeringFileList || !engineeringEmpty) return;
   const check = engineeringState.lastCheck;
@@ -3241,18 +3271,20 @@ function showEvent(event) {
       renderEngineeringVerify();
     } else if (event.name === "run_command") {
       const cmdResult = event.command_result || {};
-      const status = cmdResult.status || (event.type === "tool.error" ? "failed" : "succeeded");
       const argv = Array.isArray(card?.args?.argv) ? card.args.argv : [];
-      engineeringState.lastCheck = {
-        callId: event.call_id,
-        runId: event.run_id,
-        argv,
-        status,
-        exitCode: cmdResult.exit_code ?? null,
-        durationMs: event.duration_ms ?? null,
-        category: "",
-      };
-      renderEngineeringVerify();
+      if (isProjectCheckCommand(argv, cmdResult, event.type)) {
+        const status = cmdResult.status || (event.type === "tool.error" ? "failed" : "succeeded");
+        engineeringState.lastCheck = {
+          callId: event.call_id,
+          runId: event.run_id,
+          argv,
+          status,
+          exitCode: cmdResult.exit_code ?? null,
+          durationMs: event.duration_ms ?? null,
+          category: cmdResult.category || "",
+        };
+        renderEngineeringVerify();
+      }
     }
     if (event.repair_status) {
       addNotice(event.repair_message || "受控修复已结束。", event.repair_status === "succeeded" ? "success" : "warning");
@@ -4779,6 +4811,8 @@ async function loadAgentSettings() {
     }
     const embedStatusEl = $("#cfgToolEmbedStatus");
     if (embedStatusEl) embedStatusEl.textContent = "";
+    const pricingEl = $("#cfgModelPricingJson");
+    if (pricingEl) pricingEl.value = data.model_pricing_json ?? "";
     const disabled = new Set(data.disabled_tool_groups || []);
     cfgToolGroups.replaceChildren(...(data.available_tool_groups || []).map((group) => {
       const label = document.createElement("label");
@@ -4825,6 +4859,7 @@ agentSettingsForm?.addEventListener("submit", async (event) => {
         tool_embedding_model: $("#cfgToolEmbedModel")?.value ?? "",
         tool_embedding_base_url: $("#cfgToolEmbedBaseUrl")?.value ?? "",
         tool_embedding_api_key: $("#cfgToolEmbedApiKey")?.value ?? "",
+        model_pricing_json: $("#cfgModelPricingJson")?.value ?? "",
       },
     });
     if (!resp.ok) throw await apiError(resp, "保存配置失败");

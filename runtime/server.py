@@ -384,6 +384,7 @@ def get_runtime_settings_route() -> dict[str, Any]:
         "tool_embedding_model": os.getenv("TOOL_EMBEDDING_MODEL", "").strip(),
         "tool_embedding_base_url": os.getenv("TOOL_EMBEDDING_BASE_URL", "").strip(),
         "tool_embedding_api_key_set": bool(os.getenv("TOOL_EMBEDDING_API_KEY", "").strip()),
+        "model_pricing_json": os.getenv("MODEL_PRICING_JSON", "").strip(),
     }
 
 
@@ -433,6 +434,29 @@ async def update_runtime_settings_route(payload: dict[str, Any] = Body(...)) -> 
         cleaned_key = payload["tool_embedding_api_key"].strip()
         if cleaned_key:
             updates["TOOL_EMBEDDING_API_KEY"] = cleaned_key
+    if "model_pricing_json" in payload and payload["model_pricing_json"] is not None:
+        raw_pricing = payload["model_pricing_json"]
+        if not isinstance(raw_pricing, str):
+            raise HTTPException(status_code=422, detail="model_pricing_json 必须是 JSON 字符串")
+        cleaned_pricing = raw_pricing.strip()
+        if cleaned_pricing:
+            import math
+            try:
+                parsed = json.loads(cleaned_pricing)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=f"model_pricing_json JSON 解析失败：{exc}") from exc
+            if not isinstance(parsed, dict):
+                raise HTTPException(status_code=422, detail="model_pricing_json 必须是对象")
+            for k, v in parsed.items():
+                if not isinstance(k, str) or not isinstance(v, dict):
+                    raise HTTPException(status_code=422, detail="model_pricing_json 每项必须是 {input_per_1m, output_per_1m}")
+                for field in ("input_per_1m", "output_per_1m"):
+                    num = v.get(field)
+                    if isinstance(num, bool) or not isinstance(num, (int, float)) or not math.isfinite(num) or num < 0:
+                        raise HTTPException(status_code=422, detail=f"model_pricing_json[{k}].{field} 必须是非负有限数字")
+            updates["MODEL_PRICING_JSON"] = json.dumps(parsed, ensure_ascii=False)
+        else:
+            updates["MODEL_PRICING_JSON"] = ""
     if updates:
         await asyncio.to_thread(_update_env_file, updates)
         await asyncio.to_thread(reload_runtime_config)
