@@ -438,6 +438,7 @@ _CHART_TOOLS = frozenset({"generate_chart"})
 _WEB_TOOLS = frozenset({"web_search", "fetch_web_page", "github_source", "deepwiki_structure", "deepwiki_question"})
 _MCP_CAP_TOOLS = frozenset({"install_skill", "configure_mcp_server", "call_mcp_tool", "read_mcp_resource", "get_mcp_prompt"})
 _NOTIFY_TOOLS = frozenset({"notify", "notify_summary"})
+_SCHEDULE_TOOLS = frozenset({"list_scheduled_tasks", "save_scheduled_task", "delete_scheduled_task", "run_scheduled_task"})
 _MEMORY_ADMIN_TOOLS = frozenset({"delete_memory"})
 
 _CODING_HINT_RE = re.compile(
@@ -451,6 +452,7 @@ _CHART_HINT_RE = re.compile(r"(?:图表|chart|svg|柱状图|折线图|饼图|可
 _WEB_HINT_RE = re.compile(r"(?:网页|联网|搜索|检索|url|https?://|github|deepwiki|官网|文档查证)", re.IGNORECASE)
 _CAP_HINT_RE = re.compile(r"(?:skill|技能|mcp)", re.IGNORECASE)
 _NOTIFY_HINT_RE = re.compile(r"(?:通知|提醒|webhook|推送)", re.IGNORECASE)
+_SCHEDULE_HINT_RE = re.compile(r"(?:定时|cron|调度|计划任务|每天|每周|每月|每隔|周期任务|自动执行)", re.IGNORECASE)
 _MEMORY_DEL_HINT_RE = re.compile(r"(?:删除记忆|清理记忆|忘记|移除记忆)", re.IGNORECASE)
 _BACKUP_HINT_RE = re.compile(r"(?:备份|恢复|回滚|backup|restore)", re.IGNORECASE)
 
@@ -519,6 +521,8 @@ def _select_run_tool_profile(instruction: str, ctx: AgentContext) -> tuple[str, 
         selected.update({"call_mcp_tool", "read_mcp_resource", "get_mcp_prompt"})
     if _NOTIFY_HINT_RE.search(instruction):
         selected.update(_NOTIFY_TOOLS)
+    if _SCHEDULE_HINT_RE.search(instruction):
+        selected.update(_SCHEDULE_TOOLS)
     if _MEMORY_DEL_HINT_RE.search(instruction):
         selected.update(_MEMORY_ADMIN_TOOLS)
     if _BACKUP_HINT_RE.search(instruction):

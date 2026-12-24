@@ -82,6 +82,7 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     "explore_codebase": "read_only",
     "review_changes": "read_only",
     "search_tools": "read_only",
+    "list_scheduled_tasks": "read_only",
 
     # 长期记忆写入：不修改项目文件，但会改变跨会话持久状态。
     "save_memory": "persistent_state_write",
@@ -127,6 +128,9 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     # 自主扩展能力（安装 Skill、配置 MCP Server）：高风险配置变更，必须逐次审批。
     "install_skill": "capability_config",
     "configure_mcp_server": "capability_config",
+    "save_scheduled_task": "capability_config",
+    "delete_scheduled_task": "capability_config",
+    "run_scheduled_task": "capability_config",
 
     # 受控 Git 变更工具：高风险逐次审批，不得加入会话级放行。
     "git_stage": "git_write",
@@ -159,6 +163,9 @@ ALWAYS_PER_CALL_APPROVAL_TOOLS: frozenset[str] = frozenset({
     "stop_local_preview",
     "install_skill",
     "configure_mcp_server",
+    "save_scheduled_task",
+    "delete_scheduled_task",
+    "run_scheduled_task",
     "git_stage",
     "git_commit",
     "git_branch",
