@@ -360,7 +360,7 @@ def fetch_web_page(url: str, max_chars: int = 8000) -> str:
 
     Args:
         url: 要读取的公开 http:// 或 https:// 网页地址。
-        max_chars: 返回正文的最大字符数，范围 500-20000，默认 8000。
+        max_chars: 返回正文的最大字符数，范围 500-20000，默认 8000；榜单、列表或长文档页建议直接传 20000，避免内容截断后重复请求审批。
     """
     if not _MIN_CHARS <= max_chars <= _MAX_CHARS_LIMIT:
         return f"max_chars 必须在 {_MIN_CHARS} 到 {_MAX_CHARS_LIMIT} 之间。"
