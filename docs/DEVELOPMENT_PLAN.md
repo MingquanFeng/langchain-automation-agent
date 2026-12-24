@@ -163,3 +163,5 @@ P3-1 首个门槛样本：以公开仓库指定版本的源码核对为固定任
   - **C1（已实施，2026-12-23）**：设置页与 `GET/PUT /settings/runtime` 新增 `TOOL_EMBEDDING_MODEL`、`TOOL_EMBEDDING_BASE_URL`、`TOOL_EMBEDDING_API_KEY`（不回显明文），新增 `POST /settings/embedding/check` 连通性探测按钮；`evals/run_tool_discovery_eval.py` 支持 `--mode hybrid` 对比评测。
   - **C2（已完成，2026-12-23）**：对接本机 Ollama `bge-m3`（`http://127.0.0.1:11434/v1`）完成 31 条样本真机对比（报告 `evals/results/tool-discovery-hybrid-bge-m3-2026-12-23.json`）：**Hit@1 `83.9% → 90.3%`（+6.4%）**、**MRR `0.9032 → 0.9462`（+0.0430）**、**Hit@3/5/8 均 `100.0%`**，平均 schema 增量 `1888.9 → 2134.4 chars`（`+245.5`）。
   - **C3（暂缓，2026-12-23 用户确认忽略）**：Windows / Linux 实机打包、`bwrap` 沙箱与 `tesseract` OCR 验收暂不列入当前排期，聚焦 macOS 桌面端体验。
+- **第四批（2026-12-24，日常体验短板补强）**：
+  - **fetch_web_page 方案 A（受控重定向 + 按需 JS 渲染）**：静态模式补齐最多 3 跳逐跳 SSRF 校验的重定向；新增 `render_js: bool = False` 参数，按需复用内置 Playwright 与 `find_browser_executable()` 启动无痕无头 Chromium，配合 `page.route` 全请求 SSRF 拦截（禁止内网/回环、禁用下载与 `service_workers`、屏蔽图片/字体/媒体）、人机验证挑战页识别及 `register_abort` 取消硬中断，不新增工具槽位、打包零增量。

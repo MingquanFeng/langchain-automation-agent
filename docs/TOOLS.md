@@ -62,9 +62,8 @@
 
 | 工具 | 功能 |
 |---|---|
-| web_search | 搜索网络信息 |
-| fetch_url | 获取网页内容 |
-| download_file | 下载文件 |
+| web_search | 搜索网络信息（逐次审批） |
+| fetch_web_page | 读取公开网页正文（支持最多 3 跳安全重定向与按需 `render_js=True` 无头浏览器渲染，逐次审批） |
 | github_source | 按公开仓库的精确版本读取源码行（已实现） |
 
 `github_source(repo_name, ref, path, start_line, max_lines)` 只访问固定的 GitHub

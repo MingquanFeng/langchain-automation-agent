@@ -11,20 +11,29 @@ import ipaddress
 import os
 import re
 import socket
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import httpx
 from langchain_core.tools import tool
 
-from ..context import check_current_cancelled
+from ..context import check_current_cancelled, get_current_context
 from ..http_abort import build_cancellable_http_client
 
 
 _MAX_QUERY_LEN = 300
 _MAX_RESULTS_LIMIT = 10
 _MAX_FETCH_BYTES = 512_000
+_MAX_REDIRECTS = 3
 _MIN_CHARS = 500
 _MAX_CHARS_LIMIT = 20_000
+_CHALLENGE_MARKERS = (
+    "verify you are human",
+    "checking your browser before accessing",
+    "attention required! | cloudflare",
+    "cf-turnstile",
+    "g-recaptcha",
+    "h-captcha",
+)
 _DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -354,44 +363,83 @@ def web_search(query: str, max_results: int = 5) -> str:
     return "\n".join(lines)
 
 
-@tool(parse_docstring=True)
-def fetch_web_page(url: str, max_chars: int = 8000) -> str:
-    """抓取指定公开 HTTP/HTTPS 网页的正文文本，用于核对网页内容。每次调用均需用户逐次审批。
+def _format_web_output(
+    source_url: str,
+    title: str,
+    body: str,
+    max_chars: int,
+    *,
+    truncated_bytes: bool = False,
+    rendered: bool = False,
+) -> str:
+    """统一格式化网页正文输出，附带来源、标题与截断提示。"""
+    cleaned_body = body.strip()
+    if not cleaned_body:
+        return f"网页未提取到可读文本内容（{source_url}）。"
+    clipped = len(cleaned_body) > max_chars
+    body_out = cleaned_body[:max_chars]
+    header = f"来源：{source_url}"
+    if rendered:
+        header += "（JS 渲染）"
+    if title:
+        header += f"\n标题：{title}"
+    suffix = "\n[内容已截断]" if (clipped or truncated_bytes) else ""
+    return f"{header}\n\n{body_out}{suffix}"
 
-    Args:
-        url: 要读取的公开 http:// 或 https:// 网页地址。
-        max_chars: 返回正文的最大字符数，范围 500-20000，默认 8000；榜单、列表或长文档页建议直接传 20000，避免内容截断后重复请求审批。
-    """
-    if not _MIN_CHARS <= max_chars <= _MAX_CHARS_LIMIT:
-        return f"max_chars 必须在 {_MIN_CHARS} 到 {_MAX_CHARS_LIMIT} 之间。"
-    validated_url, err = _validate_public_url(url)
-    if validated_url is None:
-        return err
 
+def _fetch_static_web_page(validated_url: str, max_chars: int) -> str:
+    """使用可控 httpx 客户端抓取静态网页，支持最多 3 跳逐跳 SSRF 校验的重定向。"""
     headers = {"User-Agent": _DEFAULT_USER_AGENT}
+    current_url = validated_url
     try:
         with build_cancellable_http_client(
             timeout=15.0,
             client_cls=httpx.Client,
             follow_redirects=False,
         ) as client:
-            with client.stream("GET", validated_url, headers=headers) as response:
-                if 300 <= response.status_code < 400:
-                    location = response.headers.get("location", "")
-                    return f"目标网页返回重定向（HTTP {response.status_code} -> {location}），出于安全策略未自动跟随。"
-                if response.status_code != 200:
-                    return f"网页读取失败（HTTP {response.status_code}）。"
-                content_type = response.headers.get("content-type", "text/html").split(";", 1)[0].strip().lower()
-                if content_type and not any(content_type.startswith(prefix) for prefix in _TEXT_CONTENT_TYPES):
-                    return f"不支持的内容类型（{content_type}），仅支持网页或纯文本内容。"
-                data = bytearray()
-                truncated_bytes = False
-                for chunk in response.iter_bytes():
-                    check_current_cancelled()
-                    data.extend(chunk)
-                    if len(data) > _MAX_FETCH_BYTES:
-                        truncated_bytes = True
-                        break
+            for hop in range(_MAX_REDIRECTS + 1):
+                check_current_cancelled()
+                checked_url, err = _validate_public_url(current_url)
+                if checked_url is None:
+                    return err
+                with client.stream("GET", checked_url, headers=headers) as response:
+                    if 300 <= response.status_code < 400:
+                        location = (response.headers.get("location") or "").strip()
+                        if not location:
+                            return f"目标网页返回空重定向（HTTP {response.status_code}）。"
+                        if hop >= _MAX_REDIRECTS:
+                            return f"目标网页重定向次数超过上限（{_MAX_REDIRECTS} 次），已停止跟随。"
+                        current_url = urljoin(checked_url, location)
+                        continue
+                    if response.status_code != 200:
+                        return f"网页读取失败（HTTP {response.status_code}）。"
+                    content_type = response.headers.get("content-type", "text/html").split(";", 1)[0].strip().lower()
+                    if content_type and not any(content_type.startswith(prefix) for prefix in _TEXT_CONTENT_TYPES):
+                        return f"不支持的内容类型（{content_type}），仅支持网页或纯文本内容。"
+                    data = bytearray()
+                    truncated_bytes = False
+                    for chunk in response.iter_bytes():
+                        check_current_cancelled()
+                        data.extend(chunk)
+                        if len(data) > _MAX_FETCH_BYTES:
+                            truncated_bytes = True
+                            break
+                    decoded = data.decode("utf-8", errors="replace")
+                    if "html" in content_type or content_type == "":
+                        extractor = _HtmlTextExtractor()
+                        extractor.feed(decoded)
+                        extractor.close()
+                        title, body = extractor.render()
+                    else:
+                        title = ""
+                        body = decoded.strip()
+                    return _format_web_output(
+                        checked_url,
+                        title,
+                        body,
+                        max_chars,
+                        truncated_bytes=truncated_bytes,
+                    )
     except httpx.TimeoutException:
         check_current_cancelled()
         return "网页请求超时（15 秒）；目标站点响应过慢或不可达，请改用其他来源或稍后重试。"
@@ -401,27 +449,141 @@ def fetch_web_page(url: str, max_chars: int = 8000) -> str:
     except httpx.HTTPError:
         check_current_cancelled()
         return "网页请求失败；请检查网络、目标地址或改用其他来源。"
+    return f"目标网页重定向次数超过上限（{_MAX_REDIRECTS} 次），已停止跟随。"
 
-    decoded = data.decode("utf-8", errors="replace")
-    if "html" in content_type or content_type == "":
-        extractor = _HtmlTextExtractor()
-        extractor.feed(decoded)
-        extractor.close()
-        title, body = extractor.render()
-    else:
-        title = ""
-        body = decoded.strip()
 
-    if not body:
-        return f"网页未提取到可读文本内容（{validated_url}）。"
+def _is_challenge_page(title: str, body: str, html: str) -> bool:
+    """检测常见人机验证或反爬挑战页面，避免盲目等待或返回无效内容。"""
+    combined = f"{title}\n{html[:4000]}".lower()
+    if any(marker in combined for marker in _CHALLENGE_MARKERS):
+        return len(body.strip()) < 600
+    return False
 
-    clipped = len(body) > max_chars
-    body_out = body[:max_chars]
-    header = f"来源：{validated_url}"
-    if title:
-        header += f"\n标题：{title}"
-    suffix = "\n[内容已截断]" if (clipped or truncated_bytes) else ""
-    return f"{header}\n\n{body_out}{suffix}"
+
+def _fetch_rendered_web_page(validated_url: str, max_chars: int) -> str:
+    """使用无痕无头 Chromium 渲染 JS 页面，对所有子请求逐一执行 SSRF 校验并支持硬中断。"""
+    try:
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+        from playwright.sync_api import sync_playwright
+    except Exception as exc:
+        return f"当前环境缺少 Playwright 运行时（{type(exc).__name__}），无法启用 JS 渲染。"
+
+    from ..acceptance_runner import find_browser_executable
+
+    browser_exe = find_browser_executable()
+    ctx = get_current_context()
+    browser_ref: dict[str, object] = {"browser": None, "closed": False}
+
+    def _abort_browser() -> None:
+        browser = browser_ref.get("browser")
+        if browser is not None and not browser_ref["closed"]:
+            browser_ref["closed"] = True
+            try:
+                browser.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+
+    unregister_abort = ctx.register_abort(_abort_browser) if ctx is not None else (lambda: None)
+    try:
+        with sync_playwright() as pw:
+            launch_kwargs: dict[str, object] = {
+                "headless": True,
+                "args": ["--disable-dev-shm-usage", "--no-first-run"],
+            }
+            if browser_exe:
+                launch_kwargs["executable_path"] = browser_exe
+            browser = pw.chromium.launch(**launch_kwargs)
+            browser_ref["browser"] = browser
+            context = None
+            try:
+                context = browser.new_context(
+                    service_workers="block",
+                    accept_downloads=False,
+                    user_agent=_DEFAULT_USER_AGENT,
+                )
+                page = context.new_page()
+                page.set_default_timeout(15_000)
+
+                def _route_guard(route) -> None:
+                    check_current_cancelled()
+                    req = route.request
+                    if getattr(req, "resource_type", "") in {"image", "media", "font"}:
+                        route.abort()
+                        return
+                    req_url = str(getattr(req, "url", "") or "")
+                    if req_url == "about:blank":
+                        route.continue_()
+                        return
+                    ok_url, _ = _validate_public_url(req_url)
+                    if ok_url is None:
+                        route.abort()
+                        return
+                    route.continue_()
+
+                page.route("**/*", _route_guard)
+                response = page.goto(validated_url, wait_until="domcontentloaded", timeout=15_000)
+                try:
+                    page.wait_for_load_state("networkidle", timeout=4_000)
+                except PlaywrightTimeoutError:
+                    pass
+                check_current_cancelled()
+
+                if response is not None and response.status >= 400:
+                    return f"网页读取失败（HTTP {response.status}）。"
+                final_url = str(getattr(page, "url", "") or validated_url)
+                checked_final, err = _validate_public_url(final_url)
+                if checked_final is None:
+                    return err
+
+                title = str(page.title() or "").strip()
+                try:
+                    body = str(page.inner_text("body") or "").strip()
+                except Exception:
+                    body = ""
+                html = str(page.content() or "")
+                if _is_challenge_page(title, body, html):
+                    return "目标网页受人机验证或反爬挑战拦截，无法自动抓取正文。"
+                if not body and html:
+                    extractor = _HtmlTextExtractor()
+                    extractor.feed(html)
+                    extractor.close()
+                    extracted_title, body = extractor.render()
+                    title = title or extracted_title
+                return _format_web_output(checked_final, title, body, max_chars, rendered=True)
+            finally:
+                if context is not None:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+                _abort_browser()
+    except PlaywrightTimeoutError:
+        check_current_cancelled()
+        return "网页渲染超时（15 秒）；目标站点响应过慢或持续加载，请改用其他来源或稍后重试。"
+    except Exception as exc:
+        check_current_cancelled()
+        return f"JS 渲染抓取失败（{type(exc).__name__}）；可改用静态模式（render_js=False）或其他来源。"
+    finally:
+        unregister_abort()
+
+
+@tool(parse_docstring=True)
+def fetch_web_page(url: str, max_chars: int = 8000, render_js: bool = False) -> str:
+    """抓取指定公开 HTTP/HTTPS 网页的正文文本，用于核对网页内容。每次调用均需用户逐次审批。
+
+    Args:
+        url: 要读取的公开 http:// 或 https:// 网页地址。
+        max_chars: 返回正文的最大字符数，范围 500-20000，默认 8000；榜单、列表或长文档页建议直接传 20000，避免内容截断后重复请求审批。
+        render_js: 是否启用无头浏览器执行 JS 渲染，默认 False（速度快）。仅当静态抓取返回空壳页面或明确需要客户端渲染时设为 True。
+    """
+    if not _MIN_CHARS <= max_chars <= _MAX_CHARS_LIMIT:
+        return f"max_chars 必须在 {_MIN_CHARS} 到 {_MAX_CHARS_LIMIT} 之间。"
+    validated_url, err = _validate_public_url(url)
+    if validated_url is None:
+        return err
+    if render_js:
+        return _fetch_rendered_web_page(validated_url, max_chars)
+    return _fetch_static_web_page(validated_url, max_chars)
 
 
 WEB_TOOLS = [web_search, fetch_web_page]

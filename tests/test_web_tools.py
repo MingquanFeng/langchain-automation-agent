@@ -191,3 +191,133 @@ def test_fetch_web_page_distinguishes_timeout_and_connect_errors(monkeypatch) ->
     )
     out = web_mod.fetch_web_page.invoke({"url": "https://example.com/down"})
     assert "无法建立连接" in out and "请勿反复重试" in out
+
+
+def test_fetch_web_page_safe_redirects_and_blocks_ssrf_redirect(monkeypatch) -> None:
+    monkeypatch.setattr(
+        web_mod.socket,
+        "getaddrinfo",
+        lambda host, *_args, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
+    real_client = httpx.Client
+
+    def ok_redirect(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/old":
+            return httpx.Response(302, headers={"location": "/new"})
+        return httpx.Response(200, text="<html><title>New</title><body><p>Final body</p></body></html>", headers={"content-type": "text/html"})
+
+    monkeypatch.setattr(
+        web_mod.httpx,
+        "Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(ok_redirect), **kwargs),
+    )
+    out = web_mod.fetch_web_page.invoke({"url": "https://example.com/old"})
+    assert "来源：https://example.com/new" in out and "Final body" in out
+
+    def ssrf_redirect(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"location": "http://127.0.0.1:8080/secret"})
+
+    monkeypatch.setattr(
+        web_mod.httpx,
+        "Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(ssrf_redirect), **kwargs),
+    )
+    assert "禁止访问" in web_mod.fetch_web_page.invoke({"url": "https://example.com/bounce"})
+
+    def loop_redirect(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"location": "https://example.com/loop"})
+
+    monkeypatch.setattr(
+        web_mod.httpx,
+        "Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(loop_redirect), **kwargs),
+    )
+    assert "超过上限" in web_mod.fetch_web_page.invoke({"url": "https://example.com/loop"})
+
+
+def test_fetch_web_page_render_js_route_ssrf_and_challenge(monkeypatch) -> None:
+    import types
+
+    monkeypatch.setattr(
+        web_mod.socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
+
+    route_actions: list[tuple[str, str]] = []
+    state = {"title": "SPA App", "body": "Rendered dynamic content", "html": "<div>Rendered dynamic content</div>"}
+
+    class FakeRoute:
+        def __init__(self, url: str, resource_type: str = "xhr") -> None:
+            self.request = types.SimpleNamespace(url=url, resource_type=resource_type)
+
+        def abort(self) -> None:
+            route_actions.append(("abort", self.request.url))
+
+        def continue_(self) -> None:
+            route_actions.append(("continue", self.request.url))
+
+    class FakePage:
+        url = "https://example.com/spa"
+
+        def set_default_timeout(self, _ms: int) -> None:
+            return None
+
+        def route(self, _pattern: str, handler) -> None:
+            handler(FakeRoute("https://example.com/api/data", "xhr"))
+            handler(FakeRoute("https://example.com/logo.png", "image"))
+            handler(FakeRoute("http://127.0.0.1:8080/internal", "xhr"))
+
+        def goto(self, _url: str, **_kwargs):
+            return types.SimpleNamespace(status=200)
+
+        def wait_for_load_state(self, _state: str, **_kwargs) -> None:
+            return None
+
+        def title(self) -> str:
+            return state["title"]
+
+        def inner_text(self, _sel: str) -> str:
+            return state["body"]
+
+        def content(self) -> str:
+            return state["html"]
+
+    class FakeContext:
+        def new_page(self) -> FakePage:
+            return FakePage()
+
+        def close(self) -> None:
+            return None
+
+    class FakeBrowser:
+        def new_context(self, **_kwargs) -> FakeContext:
+            return FakeContext()
+
+        def close(self) -> None:
+            return None
+
+    class FakePlaywrightCM:
+        def __enter__(self):
+            return types.SimpleNamespace(chromium=types.SimpleNamespace(launch=lambda **_kw: FakeBrowser()))
+
+        def __exit__(self, *_args):
+            return False
+
+    import playwright.sync_api as pw_sync
+
+    monkeypatch.setattr(pw_sync, "sync_playwright", lambda: FakePlaywrightCM())
+
+    out = web_mod.fetch_web_page.invoke({"url": "https://example.com/spa", "render_js": True})
+    assert "来源：https://example.com/spa（JS 渲染）" in out
+    assert "标题：SPA App" in out
+    assert "Rendered dynamic content" in out
+    assert ("continue", "https://example.com/api/data") in route_actions
+    assert ("abort", "https://example.com/logo.png") in route_actions
+    assert ("abort", "http://127.0.0.1:8080/internal") in route_actions
+
+    state["title"] = "Just a moment..."
+    state["body"] = "Verify you are human"
+    state["html"] = '<div class="cf-turnstile">Verify you are human</div>'
+    blocked = web_mod.fetch_web_page.invoke({"url": "https://example.com/spa", "render_js": True})
+    assert "人机验证或反爬挑战拦截" in blocked
