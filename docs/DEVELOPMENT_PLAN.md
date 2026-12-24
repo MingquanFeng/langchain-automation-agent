@@ -165,3 +165,19 @@ P3-1 首个门槛样本：以公开仓库指定版本的源码核对为固定任
   - **C3（暂缓，2026-12-23 用户确认忽略）**：Windows / Linux 实机打包、`bwrap` 沙箱与 `tesseract` OCR 验收暂不列入当前排期，聚焦 macOS 桌面端体验。
 - **第四批（2026-12-24，日常体验短板补强）**：
   - **fetch_web_page 方案 A（受控重定向 + 按需 JS 渲染）**：静态模式补齐最多 3 跳逐跳 SSRF 校验的重定向；新增 `render_js: bool = False` 参数，按需复用内置 Playwright 与 `find_browser_executable()` 启动无痕无头 Chromium，配合 `page.route` 全请求 SSRF 拦截（禁止内网/回环、禁用下载与 `service_workers`、屏蔽图片/字体/媒体）、人机验证挑战页识别及 `register_abort` 取消硬中断，不新增工具槽位、打包零增量。
+- **第五批（2026-12-24，收敛期 · 3 项必做补强与功能冻结）**：
+  - **策略边界**：冻结当前 **65 个业务工具 + `write_todos`** 总量上限，暂不横向新增内置工具；Phase 13 剩余项（目录事件监听、多步点击只读浏览 `browse_page`）在出现高频真实场景前保持暂缓。如确需扩展专项能力，优先走 `SKILL.md` 或外部 MCP 接入。
+  - **M1 长任务防超时与缓存命中实效化（P0，待实施）**：针对 [p9-efficiency-report-v6-2026-12-24.md](../evals/results/p9-efficiency-report-v6-2026-12-24.md) 中 `2/6` 撞上 600s 超时、模型等待占 `100.0%`、单次平均输入 `25,112 tokens` 的实测瓶颈：
+    - 核查供应商侧真实 `cached_tokens / input_tokens` 命中率与 `search_tools` 动态追加打断前缀缓存的频次；
+    - 拆解“定位 → 计划 → 修改 → 验证 → 修复”各阶段轮次耗时，消除重复读取与无效往返；
+    - 评估接近墙钟超时前自动保存检查点并落 `paused`，支持工作台一键续跑，避免跑满 600s 直接 `blocked` 作废。
+    - **涉及参考**：`agent/middleware/custom.py`、`runtime/runs.py`、`runtime/consumer.py`、`evals/analyze_p9_efficiency.py`。
+  - **M2 改后必验运行时硬闸门（Verify-after-Edit，P0，待实施）**：针对 `dates-2` 改后未有效验证导致判分 `ReadError` 的假完成问题，将 [graph.py](../agent/graph.py) `SYSTEM_PROMPT` 第 24 条的软约束下沉为运行时确定性校验：
+    - 本轮存在源码写入（命中代码后缀且非纯文档/配置）但缺少对应 `passed` 状态检查命令回执时，在结束前触发 1 次确定性自检提醒或强制在交付卡片标红“未验证”；
+    - 用户显式拒绝执行命令或纯文档/问答任务不得陷入死循环，不替代现有 `run_command` 逐次审批。
+    - **涉及参考**：`agent/verification.py`、`agent/middleware/events.py`、`runtime/consumer.py`、`agent/task_delivery.py`。
+  - **M3 日常高频审批减摩与前端防回归（P1，待实施）**：
+    - 在不削弱沙箱与 SSRF 边界的前提下，降低连续低风险操作弹窗打断（如评估 `fetch_web_page` 支持“本会话允许同一公开域名只读抓取”，跨域或重定向至新域名仍重新审批；评估隔离副本内常规检查减摩）；
+    - 为 4,500+ 行的 `desktop/web/workbench.js` 补充关键路径冒烟/E2E 回归护栏，后续仅在修改触及区块时做局部模块拆分，不单独立项重写。
+    - **涉及参考**：`agent/tools/risk.py`、`runtime/approvals.py`、`desktop/scripts/smoke.mjs`、`desktop/web/workbench.js`。
+  - **启动前置待确认**：① 用户日常 Top 1～2 高频场景（代码修复 / 本地办公文档 / 联网研究 / 目录监听）；② 调研阶段是否允许调用真实模型跑 3～6 次隔离对照评测（约 150 万～250 万 input tokens）。
