@@ -392,9 +392,15 @@ def fetch_web_page(url: str, max_chars: int = 8000) -> str:
                     if len(data) > _MAX_FETCH_BYTES:
                         truncated_bytes = True
                         break
+    except httpx.TimeoutException:
+        check_current_cancelled()
+        return "网页请求超时（15 秒）；目标站点响应过慢或不可达，请改用其他来源或稍后重试。"
+    except httpx.ConnectError:
+        check_current_cancelled()
+        return "网页连接失败（无法建立连接，可能是 DNS 解析失败、TLS 异常或站点不可达）；请勿反复重试同一地址，可改用其他来源。"
     except httpx.HTTPError:
         check_current_cancelled()
-        return "网页连接失败；请检查网络或稍后重试。"
+        return "网页请求失败；请检查网络、目标地址或改用其他来源。"
 
     decoded = data.decode("utf-8", errors="replace")
     if "html" in content_type or content_type == "":

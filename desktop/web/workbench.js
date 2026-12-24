@@ -2121,6 +2121,7 @@ function setBusy(busy) {
   pauseButton.classList.toggle("hidden", !busy);
   cancelButton.classList.toggle("hidden", !busy);
   sendButton.textContent = busy ? "运行中…" : "发送 ↑";
+  sendButton.classList?.toggle?.("is-busy", busy);
   pauseButton.disabled = false;
   pauseButton.textContent = "暂停";
   cancelButton.disabled = false;
@@ -2973,6 +2974,11 @@ function triggerFileRollback(fileItem) {
   addNotice(`已在输入框预填 ${fileItem.path} 的回滚指令（备份 ${backupId}），确认后发送并审批即可恢复。`);
 }
 
+function isReproScriptPath(filePath) {
+  const normalized = String(filePath || "").replace(/\\/g, "/").replace(/^\.\//, "");
+  return normalized.startsWith(".axu-repro/") || normalized.includes("/.axu-repro/");
+}
+
 function renderEngineeringVerify() {
   if (!engineeringCheckBadge || !engineeringFileList || !engineeringEmpty) return;
   const check = engineeringState.lastCheck;
@@ -3210,7 +3216,7 @@ function showEvent(event) {
         const fileEntries = Array.isArray(cached?.files) ? cached.files : (Array.isArray(card?.args?.edits) ? card.args.edits : []);
         fileEntries.forEach((entry, idx) => {
           const filePath = entry?.path;
-          if (!filePath) return;
+          if (!filePath || isReproScriptPath(filePath)) return;
           const itemBackups = backupIds.length === fileEntries.length ? [backupIds[idx]] : backupIds;
           engineeringState.files.set(filePath, {
             path: filePath,
@@ -3222,7 +3228,7 @@ function showEvent(event) {
         });
       } else {
         const filePath = cached?.path || card?.args?.path;
-        if (filePath) {
+        if (filePath && !isReproScriptPath(filePath)) {
           engineeringState.files.set(filePath, {
             path: filePath,
             backupIds,

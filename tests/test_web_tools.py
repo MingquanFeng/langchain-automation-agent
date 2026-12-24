@@ -161,3 +161,33 @@ def test_p6_web_tools_keep_loopback_block_and_acceptance_tool_requires_approval(
     assert supports_session_approval("run_local_acceptance") is False
     assert decide_tool_permission("run_local_acceptance", allow_write=True) == "require_approval"
     assert decide_tool_permission("run_local_acceptance", allow_write=True, has_plan_authorization=True) == "require_approval"
+
+
+def test_fetch_web_page_distinguishes_timeout_and_connect_errors(monkeypatch) -> None:
+    monkeypatch.setattr(
+        web_mod.socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
+    real_client = httpx.Client
+
+    def timeout_handler(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out")
+
+    monkeypatch.setattr(
+        web_mod.httpx,
+        "Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(timeout_handler), **kwargs),
+    )
+    assert "超时" in web_mod.fetch_web_page.invoke({"url": "https://example.com/slow"})
+
+    def connect_handler(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(
+        web_mod.httpx,
+        "Client",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(connect_handler), **kwargs),
+    )
+    out = web_mod.fetch_web_page.invoke({"url": "https://example.com/down"})
+    assert "无法建立连接" in out and "请勿反复重试" in out

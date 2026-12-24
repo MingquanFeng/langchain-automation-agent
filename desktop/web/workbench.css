@@ -569,7 +569,8 @@ main.chat-app {
 .composer textarea:focus { border: 0; box-shadow: none; }
 .composer textarea::placeholder { color: #99a4b9; }
 .composer-controls { flex: 0 0 auto; gap: 7px; }
-.send-button { width: 42px; height: 42px; display: grid; place-items: center; min-width: 42px; border-radius: 12px; padding: 0; box-shadow: 0 4px 12px #315fe837; }
+.send-button { width: auto; min-width: 62px; height: 42px; display: inline-flex; align-items: center; justify-content: center; border-radius: 12px; padding: 0 12px; white-space: nowrap; font-size: 11px; font-weight: 650; box-shadow: 0 4px 12px #315fe837; }
+.send-button.is-busy { min-width: 68px; }
 .send-button svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 
 .assistant-rail { position: absolute; z-index: 6; top: 10px; right: 10px; bottom: 10px; width: min(310px, calc(100vw - 80px)); min-height: 0; display: flex; flex-direction: column; gap: 10px; overflow: auto; padding: 10px; background: rgb(250 251 255 / 96%); box-shadow: 0 18px 46px #25375c26; transform: translateX(calc(100% + 24px)); opacity: 0; pointer-events: none; transition: transform .2s ease, opacity .15s ease; }
@@ -720,7 +721,7 @@ main.chat-app[data-rail-open="true"] .assistant-rail { transform: translateX(0);
   .working-directory-button { width: 36px; justify-content: center; padding: 0; }
   .working-directory-button span { display: none; }
   .composer textarea { min-height: 40px; }
-  .send-button { width: 37px; height: 37px; min-width: 37px; }
+  .send-button { width: auto; height: 37px; min-width: 56px; padding: 0 10px; }
 }
 @media (max-height: 720px) and (min-width: 701px) {
   .assistant-rail { gap: 7px; padding: 7px; }
