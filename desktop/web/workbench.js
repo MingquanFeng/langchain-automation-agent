@@ -237,6 +237,120 @@ let historyReloadPending = false;
 let memoryRecords = [];
 let sidebarRequest = 0;
 let recoveryRequest = 0;
+let historyWatchTimer = null;
+
+function stopHistoryRunWatch() {
+  if (historyWatchTimer) {
+    clearInterval(historyWatchTimer);
+    historyWatchTimer = null;
+  }
+}
+
+function parseStartedAtMs(raw) {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return raw > 1e12 ? raw : Math.round(raw * 1000);
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const num = Number(raw);
+    if (Number.isFinite(num)) return num > 1e12 ? num : Math.round(num * 1000);
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return Date.now();
+}
+
+function startHistoryRunWatch(run, scope, requestToken) {
+  stopHistoryRunWatch();
+  if (!run?.run_id) return;
+  const isSchedule = run.trigger === "schedule" || run.trigger_source === "schedule";
+  const baseLabel = isSchedule ? "定时任务后台执行中…" : "后台执行中…";
+
+  const liveGroup = document.createElement("section");
+  liveGroup.className = "tool-record-group";
+  liveGroup.dataset.state = "running";
+  liveGroup.hidden = true;
+  const liveDetails = document.createElement("details");
+  liveDetails.open = false;
+  const liveSummary = document.createElement("summary");
+  liveSummary.className = "tool-record-summary";
+  const liveTitle = document.createElement("span");
+  liveTitle.className = "tool-record-title";
+  liveTitle.textContent = "执行过程";
+  const liveMeta = document.createElement("span");
+  liveMeta.className = "tool-record-meta";
+  const liveCaret = document.createElement("span");
+  liveCaret.className = "tool-record-caret";
+  liveCaret.setAttribute("aria-hidden", "true");
+  liveCaret.textContent = "⌄";
+  liveSummary.append(liveTitle, liveMeta, liveCaret);
+  const liveList = document.createElement("div");
+  liveList.className = "tool-record-list";
+  liveDetails.append(liveSummary, liveList);
+  liveGroup.append(liveDetails);
+  messages.append(liveGroup);
+
+  liveThinkingStartedAt = parseStartedAtMs(run.started_at);
+  updateLiveThinking(baseLabel);
+  if (typeof setTaskState === "function") {
+    setTaskState("running", `${baseLabel}，完成后将自动刷新结果。`);
+  }
+
+  const syncCalls = (calls) => {
+    const toolCalls = Array.isArray(calls) ? calls.filter((c) => c && c.kind === "tool") : [];
+    if (!toolCalls.length) return;
+    liveGroup.hidden = false;
+    liveMeta.textContent = `${toolCalls.length} 次工具调用（点击展开）`;
+    const rows = toolCalls.map((c) => {
+      const row = document.createElement("div");
+      row.className = "timeline-note";
+      const statusText = c.status === "failed" ? "失败" : (c.status === "succeeded" ? "完成" : String(c.status || "执行中"));
+      const dur = typeof c.duration_ms === "number" ? ` · ${c.duration_ms} ms` : "";
+      row.textContent = `${c.name || "工具"} · ${statusText}${dur}`;
+      return row;
+    });
+    liveList.replaceChildren(...rows);
+    const last = toolCalls[toolCalls.length - 1];
+    if (liveThinkingEl?._textEl && last?.name) {
+      liveThinkingEl._textEl.textContent = `${isSchedule ? "定时任务执行中" : "后台执行中"} · 已完成 ${last.name}`;
+    }
+  };
+
+  const pollOnce = async () => {
+    if (requestToken !== recoveryRequest || activeRunId) {
+      stopHistoryRunWatch();
+      clearLiveThinking();
+      return;
+    }
+    try {
+      const [resp, callsResp] = await Promise.all([
+        serviceFetch(historyPath(`/runs/${encodeURIComponent(run.run_id)}`, scope)),
+        serviceFetch(historyPath(`/runs/${encodeURIComponent(run.run_id)}/calls`, scope)).catch(() => null),
+      ]);
+      if (callsResp && callsResp.ok) {
+        const calls = await callsResp.json().catch(() => []);
+        if (requestToken === recoveryRequest) syncCalls(calls);
+      }
+      if (!resp.ok) return;
+      const latest = await resp.json();
+      if (requestToken !== recoveryRequest) {
+        stopHistoryRunWatch();
+        clearLiveThinking();
+        return;
+      }
+      if (latest && latest.status && latest.status !== "running") {
+        stopHistoryRunWatch();
+        clearLiveThinking();
+        void loadSidebarThreads();
+        void recoverThread(latest, scope);
+      }
+    } catch (_err) {
+      // 网络瞬断忽略，下次轮询继续检查。
+    }
+  };
+
+  void pollOnce();
+  historyWatchTimer = setInterval(pollOnce, 3000);
+}
 let artifactRequest = 0;
 let lastCompletedRunId = null;
 let lastUserInstruction = "";
@@ -1845,6 +1959,7 @@ async function loadRunHistory(reset = false) {
 async function recoverThread(run, scope = "current") {
   if (sendButton.disabled) return false;
   const request = ++recoveryRequest;
+  stopHistoryRunWatch();
   try {
     const response = await serviceFetch(historyPath(`/threads/messages?thread_id=${encodeURIComponent(run.thread_id)}`, scope));
     if (!response.ok) throw await apiError(response, "读取会话内容失败");
@@ -1865,6 +1980,21 @@ async function recoverThread(run, scope = "current") {
     messages.classList.remove("empty-state");
 
     const historyMessages = Array.isArray(snapshot.messages) ? snapshot.messages : [];
+    if (!run?.status || !run?.run_id) {
+      try {
+        const runsResp = await serviceFetch(historyPath("/runs?limit=20&offset=0", scope));
+        if (runsResp.ok) {
+          const runsPayload = await runsResp.json();
+          const matched = Array.isArray(runsPayload)
+            ? runsPayload.find((item) => item && item.thread_id === (snapshot.thread_id || run.thread_id))
+            : null;
+          if (matched) run = { ...run, ...matched };
+        }
+      } catch (_err) {
+        // 补查运行状态失败不阻塞打开历史会话。
+      }
+      if (request !== recoveryRequest) return false;
+    }
     const historyPlans = Array.isArray(snapshot.plans) && snapshot.plans.length
       ? snapshot.plans
       : (snapshot.plan && Array.isArray(snapshot.plan.todos) ? [snapshot.plan] : []);
@@ -1908,11 +2038,84 @@ async function recoverThread(run, scope = "current") {
         }
       }
     }
-    turns.forEach((turn, idx) => {
-      for (const message of turn.messages) {
-        if (message.role === "user") addMessage("user", "你", message.content || "");
-        else addMessage("assistant", message.role === "tool" ? `工具 · ${message.name || "调用"}` : "Agent", message.content || "");
+    const isHistoryToolMessage = (msg) => {
+      if (!msg) return false;
+      if (msg.role === "tool") return true;
+      return msg.role === "assistant"
+        && typeof msg.content === "string"
+        && msg.content.startsWith("调用工具：");
+    };
+
+    const appendHistoryToolGroup = (items) => {
+      if (!items.length) return;
+      const container = document.createElement("section");
+      container.className = "tool-record-group";
+      container.dataset.state = "done";
+      const details = document.createElement("details");
+      details.open = false;
+      const summary = document.createElement("summary");
+      summary.className = "tool-record-summary";
+      const title = document.createElement("span");
+      title.className = "tool-record-title";
+      const resultCount = items.filter((m) => m.role === "tool").length;
+      const toolLabel = resultCount > 0 ? `${resultCount} 次工具调用` : `${items.length} 条记录`;
+      title.textContent = "执行过程";
+      const meta = document.createElement("span");
+      meta.className = "tool-record-meta";
+      meta.textContent = `${toolLabel}（点击展开）`;
+      const caret = document.createElement("span");
+      caret.className = "tool-record-caret";
+      caret.setAttribute("aria-hidden", "true");
+      caret.textContent = "⌄";
+      summary.append(title, meta, caret);
+      const list = document.createElement("div");
+      list.className = "tool-record-list";
+      for (const item of items) {
+        const entry = document.createElement("details");
+        entry.className = "history-tool-item";
+        entry.open = false;
+        const entrySummary = document.createElement("summary");
+        entrySummary.className = "history-tool-summary";
+        const roleLabel = document.createElement("span");
+        roleLabel.className = "history-tool-role";
+        roleLabel.textContent = item.role === "tool" ? `工具 · ${item.name || "调用"}` : "调用参数";
+        const preview = document.createElement("span");
+        preview.className = "history-tool-preview";
+        const firstLine = String(item.content || "").replace(/\s+/g, " ").trim();
+        preview.textContent = firstLine.length > 72 ? `${firstLine.slice(0, 71)}…` : firstLine;
+        const itemCaret = document.createElement("span");
+        itemCaret.className = "tool-record-caret";
+        itemCaret.setAttribute("aria-hidden", "true");
+        itemCaret.textContent = "⌄";
+        entrySummary.append(roleLabel, preview, itemCaret);
+        const body = document.createElement("pre");
+        body.className = "history-tool-body";
+        body.textContent = item.content || "";
+        entry.append(entrySummary, body);
+        list.append(entry);
       }
+      details.append(summary, list);
+      container.append(details);
+      messages.append(container);
+    };
+
+    turns.forEach((turn, idx) => {
+      let pendingTools = [];
+      const flushTools = () => {
+        if (!pendingTools.length) return;
+        appendHistoryToolGroup(pendingTools);
+        pendingTools = [];
+      };
+      for (const message of turn.messages) {
+        if (isHistoryToolMessage(message)) {
+          pendingTools.push(message);
+          continue;
+        }
+        flushTools();
+        if (message.role === "user") addMessage("user", "你", message.content || "");
+        else addMessage("assistant", "Agent", message.content || "");
+      }
+      flushTools();
       renderHistoryPlanForTurn(turn.userText, turn.hasTodo, idx === turns.length - 1);
     });
     if (!historyMessages.length) {
@@ -1925,7 +2128,7 @@ async function recoverThread(run, scope = "current") {
     if (scope === "legacy") addNotice(`发送下一条消息后，这个旧会话将归入「${directoryLabel(currentWorkingDirectory)}」。`);
     if (run.status === "interrupted") addNotice("这次运行在服务重启时中断；当前展示的是已保存内容。已执行操作不会回滚。", true);
     if (run.status === "cancelled") addNotice("这次运行已取消；已执行操作不会回滚，请先核对成果再继续。", true);
-    if (run.status === "running") addNotice("历史记录仍标记为执行中；打开会话不会重新启动任务。", true);
+    if (run.status === "running") startHistoryRunWatch(run, scope, request);
     // 若仍有未匹配到具体轮次的计划快照，按时间顺序补挂在末尾并折叠。
     historyPlans.forEach((planItem, idx) => {
       if (usedPlans.has(idx) || !planItem || !Array.isArray(planItem.todos) || !planItem.todos.length) return;
@@ -2492,7 +2695,9 @@ function updateLiveThinking(label = "正在思考下一步…") {
     liveThinkingEl.append(dots, textEl, timeEl);
     liveThinkingEl._textEl = textEl;
     liveThinkingEl._timeEl = timeEl;
-    liveThinkingStartedAt = Date.now();
+    if (!Number.isFinite(liveThinkingStartedAt) || liveThinkingStartedAt <= 0) {
+      liveThinkingStartedAt = Date.now();
+    }
   }
   if (liveThinkingEl._textEl) liveThinkingEl._textEl.textContent = label;
   const refreshTime = () => {
@@ -2517,6 +2722,7 @@ function clearLiveThinking() {
     liveThinkingEl.remove();
   }
   liveThinkingEl = null;
+  liveThinkingStartedAt = 0;
 }
 
 function formatToolTimelineAction(name, args, state = "running") {
@@ -2574,7 +2780,7 @@ function getToolRecordGroup(event) {
   container.className = "tool-record-group";
   container.dataset.state = "running";
   const details = document.createElement("details");
-  details.open = true;
+  details.open = false;
   const summary = document.createElement("summary");
   summary.className = "tool-record-summary";
   const title = document.createElement("span");

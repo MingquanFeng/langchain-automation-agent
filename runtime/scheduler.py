@@ -234,11 +234,8 @@ def _execute(task: ScheduledTask, *, workspace: str | None = None) -> None:
                 task_name=task.name,
                 trigger="schedule",
                 allow_write=task.allow_write,
-                # 同一任务共用一个 thread，保留跨天记忆
-                #
-                # 固定用 cron-{任务名}，
-                # 这样「每日待办汇总」每天跑都知道自己昨天推过什么。
-                thread_id=f"cron-{task.name}",
+                # 每次触发新开独立会话，避免定时任务长期复用同一 thread 导致历史消息与上下文无限膨胀。
+                thread_id=f"cron-{task.name}-{uuid.uuid4().hex[:8]}",
                 workspace=workspace,
             )
             logger.info("定时任务完成：%s -> %s", task_label, redact_sensitive_text(result["output"][:200]))

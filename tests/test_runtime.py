@@ -579,3 +579,27 @@ def test_p8_test_mode_desktop_entrypoint_disables_scheduler(monkeypatch):
     main_mod.main()
     assert server_mod.desktop_schedule_authorized(server_mod.app) is False
 
+
+def test_scheduler_execute_creates_new_thread_each_run(tmp_path, monkeypatch):
+    """同一条定时任务每次触发应新开独立会话，不再复用旧 thread_id 无限堆叠历史。"""
+    from runtime import scheduler as scheduler_mod
+    from runtime.tasks import ScheduledTask
+
+    monkeypatch.setattr(scheduler_mod, "_scheduler_lock_dir", lambda: tmp_path)
+    seen_threads: list[str] = []
+
+    def fake_run_task(**kwargs):
+        seen_threads.append(kwargs["thread_id"])
+        return {"output": "ok"}
+
+    monkeypatch.setattr(scheduler_mod, "run_task", fake_run_task)
+    task = ScheduledTask(name="daily-digest", cron="0 9 * * *", instruction="汇总待办", allow_write=False)
+
+    scheduler_mod._execute(task)
+    scheduler_mod._execute(task)
+
+    assert len(seen_threads) == 2
+    assert seen_threads[0].startswith("cron-daily-digest-")
+    assert seen_threads[1].startswith("cron-daily-digest-")
+    assert seen_threads[0] != seen_threads[1]
+
