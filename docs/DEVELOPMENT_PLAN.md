@@ -172,10 +172,9 @@ P3-1 首个门槛样本：以公开仓库指定版本的源码核对为固定任
       - **前缀缓存已健康**：`p9-flash-v5-compact.json` 命中 **82.4%～85.7%**，`p9-flash-v6-12k.json` 命中 **76.6%～86.9%**，桌面真实长任务（10～29 轮）命中 **70.2%～90.0%**；最近 20 次真实运行仅 1 次触发 `search_tools`。
       - **真实短板**：① 开发任务超时原在 `runtime/runs.py:_on_deadline()` 落为 `RunError(recoverable=False)` 而非可续跑的 `RunPaused`；② 真实长任务中 `write_todos`（4～8 次/轮）与 `review_copy_changes`（最多 12 次/轮）调用过于碎片化，叠加单次大输出慢响应（89.6s～137.2s）；③ `evals/analyze_p9_efficiency.py` 此前未输出 `cached_tokens` 与命中率。
     - **已落地最小修复**：`runtime/runs.py` 中开发任务超时（`dev_task_id` 非空或绑定 `plan_authorization`）改为吊销旧授权、设 `pause_event`、调 `abort_active(set_cancel=False)` 并落 `run.paused` 保留现场可续跑（普通单轮任务仍保持 `run.error`）；`evals/analyze_p9_efficiency.py` 补齐 `Cached Tokens` 与缓存命中率统计；补充 `test_dev_task_deadline_pauses_instead_of_error` 回归。
-  - **M2 改后必验运行时硬闸门（Verify-after-Edit，P0，待实施）**：针对 `dates-2` 改后未有效验证导致判分 `ReadError` 的假完成问题，将 [graph.py](../agent/graph.py) `SYSTEM_PROMPT` 第 24 条的软约束下沉为运行时确定性校验：
-    - 本轮存在源码写入（命中代码后缀且非纯文档/配置）但缺少对应 `passed` 状态检查命令回执时，在结束前触发 1 次确定性自检提醒或强制在交付卡片标红“未验证”；
-    - 用户显式拒绝执行命令或纯文档/问答任务不得陷入死循环，不替代现有 `run_command` 逐次审批。
-    - **涉及参考**：`agent/verification.py`、`agent/middleware/events.py`、`runtime/consumer.py`、`agent/task_delivery.py`。
+  - **M2 改后必验运行时硬闸门（Verify-after-Edit，P0，已实施最小闭环）**：
+    - 在 [agent/verification.py](../agent/verification.py) 新增 `EditVerificationTracker`（复用 `is_tracked_code_or_config` 与 `is_test_command_argv`），并在 [runtime/consumer.py](../runtime/consumer.py) 接入 `(ToolStart, ToolEnd)` 观测与收尾标注：本轮成功写入源码/关键配置但改后未跑通任何测试/检查命令或 `run_local_acceptance` 时，强制追加 `[未验证提醒]`（拒绝审批时明示“未获批准”；`git status` 等非检查命令不会误清除；正文已含 `未运行测试验证` 或开发任务已 `[交付受阻]` 时不重复叠加；纯文档任务不触发且零额外模型轮次）。
+    - 补充 `test_edit_verification_tracker_warns_unverified_and_clears_on_test_pass` 覆盖 7 类边界场景。
   - **M3 日常高频审批减摩与前端防回归（P1，待实施）**：
     - 在不削弱沙箱与 SSRF 边界的前提下，降低连续低风险操作弹窗打断（如评估 `fetch_web_page` 支持“本会话允许同一公开域名只读抓取”，跨域或重定向至新域名仍重新审批；评估隔离副本内常规检查减摩）；
     - 为 4,500+ 行的 `desktop/web/workbench.js` 补充关键路径冒烟/E2E 回归护栏，后续仅在修改触及区块时做局部模块拆分，不单独立项重写。

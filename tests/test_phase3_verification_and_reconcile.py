@@ -94,3 +94,51 @@ def test_write_todos_consecutive_failure_emits_stop_guidance():
     assert last_msg.status == "error"
     assert "连续失败 3 次" in last_msg.content
     assert "直接向用户汇报" in last_msg.content
+
+
+def test_edit_verification_tracker_warns_unverified_and_clears_on_test_pass():
+    """M2：改后未跑测试或仅跑 git status 须触发 [未验证提醒]；测试通过后清空。"""
+    from agent.verification import EditVerificationTracker
+    from runtime.events import ToolEnd, ToolStart
+
+    def _run_pair(tracker, cid, name, args, ok=True, cmd_res=None, preview=""):
+        tracker.observe(ToolStart(run_id="r1", call_id=cid, name=name, args=args))
+        tracker.observe(ToolEnd(
+            run_id="r1",
+            call_id=cid,
+            name=name,
+            ok=ok,
+            result_preview=preview,
+            command_result=cmd_res,
+        ))
+
+    # 1. 纯文档改动不触发
+    doc_tracker = EditVerificationTracker()
+    _run_pair(doc_tracker, "c1", "write_file", {"path": "docs/notes.md"})
+    assert doc_tracker.build_notice("已更新文档。") is None
+
+    # 2. 改源码后未跑检查 -> 触发提醒
+    t = EditVerificationTracker()
+    _run_pair(t, "c2", "edit_file", {"path": "app/main.py"})
+    notice = t.build_notice("已修复问题。")
+    assert notice is not None and "[未验证提醒]" in notice and "app/main.py" in notice
+
+    # 3. 仅跑 git status（非检查命令）不能清除待验证状态
+    _run_pair(t, "c3", "run_command", {"argv": ["git", "status"]}, cmd_res={"exit_code": 0, "status": "succeeded"})
+    assert t.build_notice("已修复。") is not None
+
+    # 4. 拒绝审批场景提示未获批准，不误报遗漏
+    rej_notice = t.build_notice("已修复。", approval_results={"c3": False})
+    assert rej_notice is not None and "未获批准" in rej_notice
+
+    # 5. 正文已明示“未运行测试验证”时不重复追加
+    assert t.build_notice("已完成修改（未运行测试验证）。") is None
+
+    # 6. 改后跑 pytest 通过 -> 清空待验证状态
+    _run_pair(t, "c4", "run_command", {"argv": ["pytest", "-q"]}, cmd_res={"exit_code": 0, "status": "passed"})
+    assert t.build_notice("全部修复完成。") is None
+
+    # 7. 测试通过后再次编辑源码 -> 重新登记待验证
+    _run_pair(t, "c5", "edit_files", {"edits": [{"path": "app/utils.py"}]})
+    again = t.build_notice("补充改动完成。")
+    assert again is not None and "app/utils.py" in again

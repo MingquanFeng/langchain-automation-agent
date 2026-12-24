@@ -880,3 +880,110 @@ def reconcile_final_reply_with_report(
         + "。"
     )
     return text.rstrip() + notice, True
+
+
+_EDIT_WRITE_TOOLS = frozenset({
+    "write_file",
+    "edit_file",
+    "edit_files",
+    "append_file",
+    "restore_file_backup",
+})
+
+
+class EditVerificationTracker:
+    """追踪单轮运行内源码修改与改后检查回执（M2 Verify-after-Edit 硬提醒）。
+
+    复用 `is_tracked_code_or_config` 与 `is_test_command_argv`：
+    - 仅在成功修改了源码/关键配置后才登记待验证文件；
+    - 仅在改后成功执行了测试/检查命令或 `run_local_acceptance` 时清空；
+    - `git status` 等非检查命令不会误消除待验证状态；
+    - 不拦截运行、不增加额外模型轮次，避免纯文档/拒绝审批场景死循环。
+    """
+
+    def __init__(self) -> None:
+        self._pending: dict[str, tuple[str, dict[str, Any]]] = {}
+        self.unverified_files: list[str] = []
+        self._seen_files: set[str] = set()
+        self.last_edit_seq = 0
+        self.last_pass_seq = 0
+        self._seq = 0
+
+    def _add_file(self, raw_path: Any) -> None:
+        if not isinstance(raw_path, str):
+            return
+        rel = raw_path.strip()
+        if not rel or not is_tracked_code_or_config(rel):
+            return
+        if rel not in self._seen_files:
+            self._seen_files.add(rel)
+            self.unverified_files.append(rel)
+        self.last_edit_seq = self._seq
+
+    def observe(self, event: Any) -> None:
+        etype = getattr(event, "type", None)
+        call_id = str(getattr(event, "call_id", "") or "")
+        if etype == "tool.start":
+            name = str(getattr(event, "name", "") or "")
+            args = getattr(event, "args", None)
+            self._pending[call_id] = (name, dict(args) if isinstance(args, dict) else {})
+            return
+        if etype != "tool.end":
+            return
+        self._seq += 1
+        name, args = self._pending.pop(call_id, (str(getattr(event, "name", "") or ""), {}))
+        ok = bool(getattr(event, "ok", False))
+        if name in _EDIT_WRITE_TOOLS and ok:
+            if name == "edit_files":
+                edits = args.get("edits")
+                if isinstance(edits, list):
+                    for item in edits:
+                        if isinstance(item, dict):
+                            self._add_file(item.get("path"))
+            else:
+                self._add_file(args.get("path"))
+            return
+        if name == "run_local_acceptance":
+            cmd_res = getattr(event, "command_result", None)
+            passed = (
+                isinstance(cmd_res, dict) and cmd_res.get("status") == "passed"
+            ) or (cmd_res is None and ok)
+            if passed:
+                self.unverified_files.clear()
+                self._seen_files.clear()
+                self.last_pass_seq = self._seq
+            return
+        if name == "run_command":
+            argv = args.get("argv")
+            if not (isinstance(argv, list) and is_test_command_argv([str(a) for a in argv])):
+                return
+            cmd_res = getattr(event, "command_result", None)
+            passed = False
+            if isinstance(cmd_res, dict):
+                passed = cmd_res.get("exit_code") == 0 or cmd_res.get("status") in {"passed", "succeeded"}
+            else:
+                preview = str(getattr(event, "result_preview", "") or "")
+                passed = ok and not any(tok in preview for tok in ("失败", "拒绝", "超时", "退出码："))
+            if passed:
+                self.unverified_files.clear()
+                self._seen_files.clear()
+                self.last_pass_seq = self._seq
+
+    def build_notice(self, output: str, approval_results: dict[str, Any] | None = None) -> str | None:
+        if not self.unverified_files or self.last_edit_seq <= self.last_pass_seq:
+            return None
+        text = str(output or "")
+        if any(mark in text for mark in ("[未验证提醒]", "[运行时验收对账修正]", "未运行测试验证")):
+            return None
+        shown = "、".join(self.unverified_files[:5])
+        if len(self.unverified_files) > 5:
+            shown += f" 等 {len(self.unverified_files)} 个文件"
+        rejected = False
+        if isinstance(approval_results, dict):
+            rejected = any(
+                val is False or (isinstance(val, dict) and val.get("approved") is False)
+                for val in approval_results.values()
+            )
+        if rejected:
+            return f"\n\n[未验证提醒] 本轮修改了源码（{shown}），因检查命令或相关审批未获批准，未运行测试验证。"
+        return f"\n\n[未验证提醒] 本轮修改了源码（{shown}），但改后尚未运行通过任何测试或检查命令（未运行测试验证）。"

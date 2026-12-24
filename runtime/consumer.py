@@ -71,6 +71,7 @@ from runtime.events import (
     ToolStart,
 )
 from runtime.redaction import redact_sensitive_text
+from agent.verification import EditVerificationTracker
 from runtime.report_verification import GeneralWriteVerifier, create_output_verifier
 
 # AgentContext：运行时上下文。
@@ -225,6 +226,7 @@ class StreamConsumer:
         turn_text_start = 0
         saw_tool_call_chunk = False
         verifier = None
+        edit_tracker = EditVerificationTracker()
 
         try:
             check_paused(ctx)
@@ -284,6 +286,8 @@ class StreamConsumer:
                             if isinstance(chunk, AIMessage) and chunk.tool_calls:
                                 continue
                             text_parts.append(event.text)
+                        if isinstance(event, (ToolStart, ToolEnd)):
+                            edit_tracker.observe(event)
                         if verifier is not None and isinstance(event, (ToolStart, ToolEnd)):
                             verifier.observe(event)
                         self._emit(event)
@@ -420,6 +424,10 @@ class StreamConsumer:
                 )
         if plan["delivery_blocked"] and plan["delivery_block_reason"]:
             output += f"\n\n[交付受阻] {plan['delivery_block_reason']}"
+        else:
+            unverified_notice = edit_tracker.build_notice(output, ctx.approval_results)
+            if unverified_notice:
+                output += unverified_notice
         repair = ctx.repair_session
         self._emit_terminal(RunEnd(
             run_id=self.run_id,
