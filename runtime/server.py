@@ -386,6 +386,9 @@ def get_runtime_settings_route() -> dict[str, Any]:
         "tool_embedding_base_url": os.getenv("TOOL_EMBEDDING_BASE_URL", "").strip(),
         "tool_embedding_api_key_set": bool(os.getenv("TOOL_EMBEDDING_API_KEY", "").strip()),
         "model_pricing_json": os.getenv("MODEL_PRICING_JSON", "").strip(),
+        "notify_channel": RUNTIME.notify_channel,
+        "notify_webhook_format": getattr(RUNTIME, "notify_webhook_format", "feishu"),
+        "notify_webhook_set": bool(RUNTIME.notify_webhook),
     }
 
 
@@ -458,10 +461,59 @@ async def update_runtime_settings_route(payload: dict[str, Any] = Body(...)) -> 
             updates["MODEL_PRICING_JSON"] = json.dumps(parsed, ensure_ascii=False)
         else:
             updates["MODEL_PRICING_JSON"] = ""
+    if "notify_channel" in payload and payload["notify_channel"] is not None:
+        from agent.tools.notify import VALID_NOTIFY_CHANNELS
+
+        ch = str(payload["notify_channel"]).strip().lower()
+        if ch not in VALID_NOTIFY_CHANNELS:
+            raise HTTPException(status_code=422, detail=f"notify_channel 必须是 {sorted(VALID_NOTIFY_CHANNELS)} 之一")
+        updates["NOTIFY_CHANNEL"] = ch
+    if "notify_webhook_format" in payload and payload["notify_webhook_format"] is not None:
+        from agent.tools.notify import VALID_WEBHOOK_FORMATS
+
+        fmt = str(payload["notify_webhook_format"]).strip().lower()
+        if fmt not in VALID_WEBHOOK_FORMATS:
+            raise HTTPException(status_code=422, detail=f"notify_webhook_format 必须是 {sorted(VALID_WEBHOOK_FORMATS)} 之一")
+        updates["NOTIFY_WEBHOOK_FORMAT"] = fmt
+    if "notify_webhook" in payload and isinstance(payload["notify_webhook"], str):
+        cleaned_wh = payload["notify_webhook"].strip()
+        if cleaned_wh:
+            if not cleaned_wh.startswith(("http://", "https://")):
+                raise HTTPException(status_code=422, detail="notify_webhook 必须以 http:// 或 https:// 开头")
+            updates["NOTIFY_WEBHOOK"] = cleaned_wh
     if updates:
         await asyncio.to_thread(_update_env_file, updates)
         await asyncio.to_thread(reload_runtime_config)
     return get_runtime_settings_route()
+
+
+@app.post("/settings/notify/test")
+async def test_notify_route(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+    """发送一条测试通知，验证通知渠道与 Webhook 连通性。"""
+    from agent.tools.notify import VALID_NOTIFY_CHANNELS, VALID_WEBHOOK_FORMATS, _deliver
+
+    channel = str(payload.get("notify_channel") or RUNTIME.notify_channel or "terminal").strip().lower()
+    if channel not in VALID_NOTIFY_CHANNELS:
+        raise HTTPException(status_code=422, detail=f"notify_channel 必须是 {sorted(VALID_NOTIFY_CHANNELS)} 之一")
+    fmt = str(payload.get("notify_webhook_format") or getattr(RUNTIME, "notify_webhook_format", "feishu")).strip().lower()
+    if fmt not in VALID_WEBHOOK_FORMATS:
+        raise HTTPException(status_code=422, detail=f"notify_webhook_format 必须是 {sorted(VALID_WEBHOOK_FORMATS)} 之一")
+    raw_wh = payload.get("notify_webhook")
+    webhook_url = str(raw_wh).strip() if isinstance(raw_wh, str) and raw_wh.strip() else RUNTIME.notify_webhook
+    if webhook_url and not webhook_url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=422, detail="notify_webhook 必须以 http:// 或 https:// 开头")
+    try:
+        message = await asyncio.to_thread(
+            _deliver,
+            channel,
+            "这是一条来自 阿序 · Axu 的测试通知。",
+            "阿序测试通知",
+            webhook_url=webhook_url,
+            webhook_format=fmt,
+        )
+        return {"ok": True, "message": message}
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 @app.post("/settings/embedding/check")

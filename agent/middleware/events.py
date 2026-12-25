@@ -44,6 +44,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+import json
 import logging
 import os
 
@@ -365,10 +366,12 @@ class EventBridgeMiddleware(AgentMiddleware):
             max_same = getattr(ctx, "max_same_tool_failures", 3)
             max_schema = getattr(ctx, "max_consecutive_schema_errors", 8)
             if max_total > 0 and getattr(ctx, "consecutive_tool_failures", 0) >= max_total:
+                ctx.force_final_answer = True
                 msg = f"本轮工具已连续失败 {ctx.consecutive_tool_failures} 次，触发防死循环熔断；请停止调用工具并向用户说明当前阻塞点。"
                 self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": msg})
                 return ToolMessage(content=msg, name=name, tool_call_id=call_id, status="error")
             if max_schema > 0 and getattr(ctx, "consecutive_schema_errors", 0) >= max_schema:
+                ctx.force_final_answer = True
                 msg = f"本轮工具参数校验已连续失败 {ctx.consecutive_schema_errors} 次，触发防死循环熔断；请停止调用工具并向用户说明当前阻塞点。"
                 self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": msg})
                 return ToolMessage(content=msg, name=name, tool_call_id=call_id, status="error")
@@ -376,6 +379,24 @@ class EventBridgeMiddleware(AgentMiddleware):
                 msg = f"工具 `{name}` 已连续失败 {ctx.same_tool_failures} 次，触发防死循环熔断；请换用其他方案或向用户说明阻塞原因。"
                 self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": msg})
                 return ToolMessage(content=msg, name=name, tool_call_id=call_id, status="error")
+            sig_map = getattr(ctx, "succeeded_tool_signatures", None)
+            if isinstance(sig_map, dict):
+                tool_sig = f"{name}:{json.dumps(args or {}, ensure_ascii=False, sort_keys=True, default=str)}"
+                prev_ok = sig_map.get(tool_sig, 0)
+                if name in {"notify", "notify_summary"} and prev_ok >= 1:
+                    ctx.loop_guard_hits = getattr(ctx, "loop_guard_hits", 0) + 1
+                    if ctx.loop_guard_hits >= 2:
+                        ctx.force_final_answer = True
+                    msg = "通知已使用相同内容推送成功，请勿重复调用，请直接向用户汇总最终结果并结束任务。"
+                    self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": msg})
+                    return ToolMessage(content=msg, name=name, tool_call_id=call_id, status="error")
+                if prev_ok >= 2:
+                    ctx.loop_guard_hits = getattr(ctx, "loop_guard_hits", 0) + 1
+                    if ctx.loop_guard_hits >= 2:
+                        ctx.force_final_answer = True
+                    msg = f"工具 `{name}` 已使用相同参数成功执行 {prev_ok} 次，触发防重复循环保护；请直接基于已有结果完成回答并结束任务，不要重复调用。"
+                    self._emit({"type": "tool.error", "name": name, "call_id": call_id, "message": msg})
+                    return ToolMessage(content=msg, name=name, tool_call_id=call_id, status="error")
 
         if blocked := self._check_single_attempt_quota(ctx, name, call_id):
             self._record_plan_receipt(ctx, name, ok=False, message=str(blocked.content))
@@ -592,6 +613,11 @@ class EventBridgeMiddleware(AgentMiddleware):
         cmd_status = command_result.get("status") if command_result is not None else None
         cmd_ok = command_result is None or cmd_status in {"succeeded", "passed"}
         self._reset_tool_failures(ctx)
+        if ctx is not None and cmd_ok:
+            sig_map = getattr(ctx, "succeeded_tool_signatures", None)
+            if isinstance(sig_map, dict):
+                tool_sig = f"{name}:{json.dumps(args or {}, ensure_ascii=False, sort_keys=True, default=str)}"
+                sig_map[tool_sig] = sig_map.get(tool_sig, 0) + 1
         if ctx is not None:
             if name in {"edit_file", "edit_files", "write_file", "append_file", "restore_file_backup"}:
                 code_paths = _extract_edited_code_paths(name, args)

@@ -37,6 +37,9 @@ from __future__ import annotations
 # 说明：
 # 这里没有 import json —— httpx 的 json= 参数会自己把 dict
 # 序列化成请求体，用不到标准库的 json 模块。
+import os
+import subprocess
+import sys
 import httpx
 
 # @tool：LangChain 的工具装饰器。
@@ -80,61 +83,110 @@ _CLIENT = httpx.Client(timeout=15)
 # 2. payload 组装
 # ============================================================
 
-def _format_payload(text: str, title: str) -> dict:
-    """按飞书群机器人格式组装。其他平台在这里换。"""
+VALID_NOTIFY_CHANNELS = frozenset({"terminal", "desktop", "webhook", "all"})
+VALID_WEBHOOK_FORMATS = frozenset({"feishu", "dingtalk", "wecom", "slack"})
 
-    # 飞书群机器人的文本消息格式：
-    # msg_type 固定为 text，
-    # content.text 里放正文。
-    #
-    # 标题和正文拼在一起发，
-    # 是因为各平台的文本消息都只有这一个可写字段。
-    return {"msg_type": "text", "content": {"text": f"{title}\n{text}"}}
+
+def _format_payload(text: str, title: str, fmt: str | None = None) -> dict:
+    """按配置平台组装 Webhook 消息体（默认飞书格式）。"""
+    kind = (fmt or getattr(RUNTIME, "notify_webhook_format", "feishu") or "feishu").strip().lower()
+    merged = f"{title}\n{text}" if title else text
+    if kind in {"dingtalk", "wecom"}:
+        return {"msgtype": "text", "text": {"content": merged}}
+    if kind == "slack":
+        return {"text": merged}
+    return {"msg_type": "text", "content": {"text": merged}}
+
+
+def _print_terminal(title: str, text: str) -> None:
+    from ..redaction import redact_sensitive_text
+
+    print(
+        f"\n{'=' * 60}\n"
+        f"[{redact_sensitive_text(title)}]\n"
+        f"{redact_sensitive_text(text)}\n"
+        f"{'=' * 60}"
+    )
+
+
+def _deliver_desktop(title: str, text: str) -> bool:
+    """发送本地系统通知并向流式前端发射 notify.sent 事件。"""
+    from ..redaction import redact_sensitive_text
+
+    clean_title = "".join(c for c in redact_sensitive_text(title or "阿序通知") if ord(c) >= 32)[:120].strip() or "阿序通知"
+    clean_body = "".join(c for c in redact_sensitive_text(text or "") if ord(c) >= 32)[:300].strip()
+    try:
+        from langgraph.config import get_stream_writer
+
+        writer = get_stream_writer()
+        if callable(writer):
+            writer({"type": "notify.sent", "title": clean_title, "text": clean_body})
+    except Exception:
+        pass
+    if sys.platform == "darwin" and os.getenv("AUTOMATION_AGENT_TEST_MODE") != "1":
+        try:
+            res = subprocess.run(
+                [
+                    "/usr/bin/osascript",
+                    "-e",
+                    "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run",
+                    "--",
+                    clean_title,
+                    clean_body or clean_title,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+            return res.returncode == 0
+        except Exception:
+            return False
+    return False
 
 
 # ============================================================
 # 3. 实际投递
 # ============================================================
 
-def _deliver(channel: str, text: str, title: str) -> str:
-    """实际投递。webhook 未配置时降级为终端输出。"""
+def _deliver(
+    channel: str,
+    text: str,
+    title: str,
+    *,
+    webhook_url: str | None = None,
+    webhook_format: str | None = None,
+) -> str:
+    """实际投递。支持 terminal / desktop / webhook / all，未配置 webhook 时降级。"""
+    ch = (channel or "terminal").strip().lower()
+    url = (RUNTIME.notify_webhook if webhook_url is None else webhook_url).strip()
+    fmt = (
+        getattr(RUNTIME, "notify_webhook_format", "feishu")
+        if webhook_format is None
+        else webhook_format
+    )
 
-    # 降级条件有两个，缺一不可：
-    #
-    # 1. channel 不是 webhook
-    #    —— 配置成了 terminal 就是只想看终端输出。
-    #
-    # 2. notify_webhook 为空
-    #    —— 环境变量没填 NOTIFY_WEBHOOK。
-    #
-    # 两个条件都满足时走终端分支，
-    # 好处是没配 webhook 也能把整条流程跑通，
-    # 不用为了调试专门去申请一个机器人地址。
-    if channel != "webhook" or not RUNTIME.notify_webhook:
-        from ..redaction import redact_sensitive_text
+    if ch == "desktop":
+        _print_terminal(title, text)
+        _deliver_desktop(title, text)
+        return "已发送桌面系统通知"
 
-        # 用等号框住内容，是为了在终端日志里一眼分辨出通知块，
-        # 免得和模型输出的日志混在一起。
-        print(
-            f"\n{'=' * 60}\n"
-            f"[{redact_sensitive_text(title)}]\n"
-            f"{redact_sensitive_text(text)}\n"
-            f"{'=' * 60}"
-        )
+    if ch == "all":
+        _print_terminal(title, text)
+        _deliver_desktop(title, text)
+        if not url:
+            return "已发送桌面系统通知（未配置 webhook）"
+        payload = _format_payload(text, title, fmt)
+        resp = _CLIENT.post(url, json=payload)
+        resp.raise_for_status()
+        return f"已发送桌面系统通知并推送到 webhook（HTTP {resp.status_code}）"
+
+    if ch != "webhook" or not url:
+        _print_terminal(title, text)
         return "已输出到终端（未配置 webhook）"
 
-    # 组装请求体。
-    payload = _format_payload(text, title)
-
-    # 向 webhook POST。
-    #
-    # 投递失败会抛异常，不会静默吞掉。
-    # 上层（Agent 工具调用）能看到失败，
-    # 配合 graph.py 里的工具重试中间件可以重试。
-    resp = _CLIENT.post(RUNTIME.notify_webhook, json=payload)
-
-    # 非 2xx 直接抛异常，
-    # 否则 webhook 返回 4xx/5xx 时会被当成投递成功。
+    payload = _format_payload(text, title, fmt)
+    resp = _CLIENT.post(url, json=payload)
     resp.raise_for_status()
     return f"已推送到 webhook（HTTP {resp.status_code}）"
 

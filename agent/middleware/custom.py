@@ -816,7 +816,7 @@ class ContextInjectionMiddleware(AgentMiddleware):
             available_tools = [tool for tool in available_tools if tool.name in allowed_names]
         if (ctx.single_command or ctx.single_install) and ctx.command_attempted:
             available_tools = []
-        if ctx.plan_state.terminated_by_user:
+        if ctx.plan_state.terminated_by_user or getattr(ctx, "force_final_answer", False):
             available_tools = []
 
         from ..config import RUNTIME, disabled_tool_names

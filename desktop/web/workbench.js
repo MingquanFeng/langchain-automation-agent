@@ -305,11 +305,15 @@ function startHistoryRunWatch(run, scope, requestToken) {
   const stepEntries = new Map();
   const stepOrder = [];
   let statusHint = "";
+  let autoOpened = false;
 
   const renderSteps = () => {
     if (!stepOrder.length) return;
     liveGroup.hidden = false;
-    liveDetails.open = true;
+    if (!autoOpened) {
+      liveDetails.open = true;
+      autoOpened = true;
+    }
     liveMeta.textContent = `${stepOrder.length} 个步骤`;
     const rows = stepOrder.map((key) => {
       const entry = stepEntries.get(key);
@@ -382,7 +386,12 @@ function startHistoryRunWatch(run, scope, requestToken) {
       return;
     }
     if (!stepOrder.length && modelCalls.length && liveThinkingEl?._textEl) {
-      liveThinkingEl._textEl.textContent = `${isSchedule ? "定时任务执行中" : "后台执行中"} · 已完成 ${modelCalls.length} 轮模型思考…`;
+      const okCount = modelCalls.filter((c) => c.status !== "failed").length;
+      const failCount = modelCalls.length - okCount;
+      const prefix = isSchedule ? "定时任务执行中" : "后台执行中";
+      liveThinkingEl._textEl.textContent = failCount && !okCount
+        ? `${prefix} · 模型连接失败，正在重试（第 ${failCount} 次）…`
+        : `${prefix} · 已完成 ${okCount} 轮模型思考…`;
     }
   };
 
@@ -2232,10 +2241,11 @@ async function recoverThread(run, scope = "current") {
     };
 
     turns.forEach((turn, idx) => {
+      const skipLiveTools = run.status === "running" && idx === turns.length - 1;
       let pendingTools = [];
       const flushTools = () => {
         if (!pendingTools.length) return;
-        appendHistoryToolGroup(pendingTools);
+        if (!skipLiveTools) appendHistoryToolGroup(pendingTools);
         pendingTools = [];
       };
       for (const message of turn.messages) {
@@ -2260,6 +2270,7 @@ async function recoverThread(run, scope = "current") {
     if (scope === "legacy") addNotice(`发送下一条消息后，这个旧会话将归入「${directoryLabel(currentWorkingDirectory)}」。`);
     if (run.status === "interrupted") addNotice("这次运行在服务重启时中断；当前展示的是已保存内容。已执行操作不会回滚。", true);
     if (run.status === "cancelled") addNotice("这次运行已取消；已执行操作不会回滚，请先核对成果再继续。", true);
+    if (run.status === "failed" && historyMessages.length && run.error) addNotice(`该次运行失败：${run.error}`, true);
     if (run.status === "running") startHistoryRunWatch(run, scope, request);
     // 若仍有未匹配到具体轮次的计划快照，按时间顺序补挂在末尾并折叠。
     historyPlans.forEach((planItem, idx) => {
@@ -2279,7 +2290,9 @@ async function recoverThread(run, scope = "current") {
     }
 
     setBusy(false);
-    setTaskState("idle", "已打开历史会话，可发送新消息；未完成任务不会自动续跑。");
+    if (run.status !== "running") {
+      setTaskState("idle", "已打开历史会话，可发送新消息；未完成任务不会自动续跑。");
+    }
     lastCompletedRunId = run?.run_id || null;
     const lastUserMsg = [...historyMessages].reverse().find((m) => m.role === "user");
     lastUserInstruction = lastUserMsg?.content || run?.instruction || "";
@@ -3501,7 +3514,6 @@ function showEvent(event) {
       renderRecentTasks();
     }
     setTaskState("running", "Agent 正在处理任务，执行过程会显示在对话中。");
-    addNotice(`开始运行 · ${event.run_id}`);
     if (typeof updateLiveThinking === "function") updateLiveThinking("正在思考…");
   } else if (event.type === "model.fallback") {
     addNotice(`主模型暂时不可用（${event.reason || "异常"}），已自动降级至备用模型 ${event.to_model || ""}。`, "warning");
@@ -5187,6 +5199,19 @@ async function loadAgentSettings() {
     if (embedStatusEl) embedStatusEl.textContent = "";
     const pricingEl = $("#cfgModelPricingJson");
     if (pricingEl) pricingEl.value = data.model_pricing_json ?? "";
+    const notifyChEl = $("#cfgNotifyChannel");
+    const notifyFmtEl = $("#cfgNotifyWebhookFormat");
+    const notifyWhEl = $("#cfgNotifyWebhook");
+    const notifyStatusEl = $("#cfgNotifyStatus");
+    if (notifyChEl) notifyChEl.value = data.notify_channel || "terminal";
+    if (notifyFmtEl) notifyFmtEl.value = data.notify_webhook_format || "feishu";
+    if (notifyWhEl) {
+      notifyWhEl.value = "";
+      notifyWhEl.placeholder = data.notify_webhook_set
+        ? "已保存（留空保留原地址）"
+        : "https://open.feishu.cn/open-apis/bot/v2/hook/...";
+    }
+    if (notifyStatusEl) notifyStatusEl.textContent = "";
     const disabled = new Set(data.disabled_tool_groups || []);
     cfgToolGroups.replaceChildren(...(data.available_tool_groups || []).map((group) => {
       const label = document.createElement("label");
@@ -5234,12 +5259,36 @@ agentSettingsForm?.addEventListener("submit", async (event) => {
         tool_embedding_base_url: $("#cfgToolEmbedBaseUrl")?.value ?? "",
         tool_embedding_api_key: $("#cfgToolEmbedApiKey")?.value ?? "",
         model_pricing_json: $("#cfgModelPricingJson")?.value ?? "",
+        notify_channel: $("#cfgNotifyChannel")?.value ?? "terminal",
+        notify_webhook_format: $("#cfgNotifyWebhookFormat")?.value ?? "feishu",
+        notify_webhook: $("#cfgNotifyWebhook")?.value ?? "",
       },
     });
     if (!resp.ok) throw await apiError(resp, "保存配置失败");
     agentSettingsStatus.textContent = "已保存并立即热生效。";
   } catch (error) {
     agentSettingsStatus.textContent = error.message;
+  }
+});
+
+$("#btnTestNotify")?.addEventListener("click", async () => {
+  const statusEl = $("#cfgNotifyStatus");
+  if (!statusEl) return;
+  statusEl.textContent = "正在发送测试通知…";
+  try {
+    const resp = await serviceFetch("/settings/notify/test", {
+      method: "POST",
+      body: {
+        notify_channel: $("#cfgNotifyChannel")?.value ?? "terminal",
+        notify_webhook_format: $("#cfgNotifyWebhookFormat")?.value ?? "feishu",
+        notify_webhook: $("#cfgNotifyWebhook")?.value ?? "",
+      },
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) throw new Error(data.error || data.detail || "测试通知发送失败");
+    statusEl.textContent = `发送成功：${data.message || "已投递"}`;
+  } catch (error) {
+    statusEl.textContent = error.message;
   }
 });
 

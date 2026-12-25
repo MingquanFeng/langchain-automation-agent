@@ -475,12 +475,19 @@ class RuntimeConfig:
         )
     )
 
-    # 默认通知渠道。
-    # terminal：终端输出。
+    # 默认通知渠道：terminal / desktop / webhook / all。
     notify_channel: str = field(
         default_factory=lambda: _env(
             "NOTIFY_CHANNEL",
             "terminal"
+        )
+    )
+
+    # Webhook 平台格式：feishu / dingtalk / wecom / slack。
+    notify_webhook_format: str = field(
+        default_factory=lambda: _env(
+            "NOTIFY_WEBHOOK_FORMAT",
+            "feishu"
         )
     )
 

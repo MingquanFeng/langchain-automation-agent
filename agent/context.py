@@ -1297,6 +1297,9 @@ class AgentContext:
     same_tool_failures: int = field(default=0, repr=False, compare=False)
     max_consecutive_tool_failures: int = field(default=5, repr=False, compare=False)
     max_same_tool_failures: int = field(default=3, repr=False, compare=False)
+    succeeded_tool_signatures: dict[str, int] = field(default_factory=dict, repr=False, compare=False)
+    loop_guard_hits: int = field(default=0, repr=False, compare=False)
+    force_final_answer: bool = field(default=False, repr=False, compare=False)
     consecutive_schema_errors: int = field(default=0, repr=False, compare=False)
     max_consecutive_schema_errors: int = field(default=8, repr=False, compare=False)
     # 审批等待中的工具调用。取消可在图提交 ToolMessage 前中断流消费器；

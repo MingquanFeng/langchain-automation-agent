@@ -363,6 +363,35 @@
           <legend style="font-size:12px;color:var(--muted);">模型单价表（MODEL_PRICING_JSON，单位：美元 / 百万 token，留空则显示未配价格）</legend>
           <textarea id="cfgModelPricingJson" rows="3" placeholder='{"provider/model": {"input_per_1m": 0.1, "output_per_1m": 0.4}}' style="width:100%;font-family:ui-monospace,monospace;font-size:11px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;resize:vertical;"></textarea>
         </fieldset>
+        <fieldset style="border:1px solid var(--line);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:8px;">
+          <legend style="font-size:12px;color:var(--muted);">通知推送（notify 工具渠道与 Webhook）</legend>
+          <label style="display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:12px;">
+            <span>推送渠道</span>
+            <select id="cfgNotifyChannel" style="min-width:170px;padding:5px 8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);color:var(--ink);">
+              <option value="terminal">仅终端输出</option>
+              <option value="desktop">桌面系统通知</option>
+              <option value="webhook">Webhook 群机器人</option>
+              <option value="all">桌面通知 + Webhook</option>
+            </select>
+          </label>
+          <label style="display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:12px;">
+            <span>Webhook 格式</span>
+            <select id="cfgNotifyWebhookFormat" style="min-width:170px;padding:5px 8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);color:var(--ink);">
+              <option value="feishu">飞书（Feishu）</option>
+              <option value="dingtalk">钉钉（DingTalk）</option>
+              <option value="wecom">企业微信（WeCom）</option>
+              <option value="slack">Slack / 通用</option>
+            </select>
+          </label>
+          <label style="display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:12px;">
+            <span>Webhook 地址</span>
+            <input id="cfgNotifyWebhook" type="url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." style="flex:1;min-width:0;padding:5px 8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);color:var(--ink);">
+          </label>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <span id="cfgNotifyStatus" style="font-size:12px;color:var(--muted);"></span>
+            <button type="button" id="btnTestNotify" class="history-action">发送测试通知</button>
+          </div>
+        </fieldset>
         <div style="display:flex;justify-content:flex-end;gap:8px;">
           <button type="submit" class="history-action">保存并热生效</button>
         </div>
