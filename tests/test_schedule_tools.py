@@ -17,6 +17,7 @@ from agent.tools.schedule import (
     list_scheduled_tasks,
     run_scheduled_task,
     save_scheduled_task,
+    update_scheduled_task,
 )
 from runtime import scheduler as scheduler_mod
 from runtime import tasks as tasks_mod
@@ -46,6 +47,7 @@ def test_schedule_tools_registered_and_risk_matrix():
     assert names == {
         "list_scheduled_tasks",
         "save_scheduled_task",
+        "update_scheduled_task",
         "delete_scheduled_task",
         "run_scheduled_task",
     }
@@ -55,7 +57,7 @@ def test_schedule_tools_registered_and_risk_matrix():
     for mode in ("standard", "readonly", "strict", "allow_all"):
         assert decide_tool_permission("list_scheduled_tasks", allow_write=False, execution_mode=mode) == "allow"
 
-    for tool_name in ("save_scheduled_task", "delete_scheduled_task", "run_scheduled_task"):
+    for tool_name in ("save_scheduled_task", "update_scheduled_task", "delete_scheduled_task", "run_scheduled_task"):
         assert TOOL_RISK_LEVELS[tool_name] == "capability_config"
         assert tool_name in ALWAYS_PER_CALL_APPROVAL_TOOLS
         assert supports_session_approval(tool_name) is False
@@ -118,6 +120,14 @@ def test_list_save_rename_delete_scheduled_tasks(isolated_task_registry):
     assert renamed["allow_write"] is True
     assert renamed["enabled"] is False
     assert [t.name for t in tasks_mod.all_tasks()] == ["新早报"]
+
+    # 原地局部修改（只改 cron，保留原 instruction / allow_write / enabled）
+    patched = json.loads(update_scheduled_task.invoke({"name": "新早报", "cron": "30 9 * * *"}))
+    assert patched["updated"] == "新早报"
+    assert patched["cron"] == "30 9 * * *"
+    assert patched["allow_write"] is True
+    assert patched["enabled"] is False
+    assert "未找到" in update_scheduled_task.invoke({"name": "不存在的任务", "cron": "30 9 * * *"})
 
     # 删除
     assert "已删除" in delete_scheduled_task.invoke({"name": "新早报"})

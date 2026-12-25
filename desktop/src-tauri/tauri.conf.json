@@ -17,7 +17,9 @@
         "minWidth": 640,
         "minHeight": 600,
         "center": true,
-        "resizable": true
+        "resizable": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true
       }
     ],
     "security": {

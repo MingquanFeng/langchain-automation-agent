@@ -181,6 +181,7 @@ const taskStateBadge = $("#taskStateBadge");
 const taskStateDescription = $("#taskStateDescription");
 const taskStateIcon = $("#taskStateIcon");
 const taskProgressTrack = $("#taskProgressTrack");
+const sidebarToggleButton = $("#sidebarToggleButton");
 const railToggleButton = $("#railToggleButton");
 const railCloseButton = $("#railCloseButton");
 const previewServiceBar = $("#previewServiceBar");
@@ -631,6 +632,7 @@ const toolDescriptions = {
   install_skill: "将安装或写入纯文本 SKILL.md（仅声明文件，不执行任何脚本）；请核对作用域、来源 URL 或正文后仅批准本次。",
   configure_mcp_server: "将新增或更新外部 MCP Server 配置（仅允许 ${ENV_VAR} 环境变量引用，不含明文凭据）；请核对服务地址、命令与沙箱说明后仅批准本次。",
   save_scheduled_task: "将新建或修改阿序的定时任务并同步到调度器；请核对任务名称、cron 表达式、指令、启用状态及 allow_write 写权限后仅批准本次。",
+  update_scheduled_task: "将原地修改指定定时任务（仅更新传入字段，未传字段保持原值）并同步到调度器；请核对变更内容后仅批准本次。",
   delete_scheduled_task: "将删除指定的定时任务并从调度器移除；请核对任务名称后仅批准本次。",
   run_scheduled_task: "将在后台独立会话中立即触发一次指定定时任务；请核对任务名称后仅批准本次。",
   git_stage: "将在当前工作区暂存或取消暂存指定文件；请核对分支名、文件路径与变更摘要后仅批准本次。",
@@ -743,6 +745,20 @@ function setRailOpen(open) {
   app.dataset.railOpen = open ? "true" : "false";
   railToggleButton?.setAttribute("aria-expanded", open ? "true" : "false");
 }
+
+function setSidebarCollapsed(collapsed) {
+  const app = document.querySelector("main.chat-app");
+  if (!app) return;
+  app.dataset.sidebarCollapsed = collapsed ? "true" : "false";
+  sidebarToggleButton?.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  sidebarToggleButton?.setAttribute("aria-label", collapsed ? "展开侧边栏" : "收起侧边栏");
+  if (sidebarToggleButton) sidebarToggleButton.title = collapsed ? "展开侧边栏" : "收起侧边栏";
+}
+
+sidebarToggleButton?.addEventListener("click", () => {
+  const collapsed = document.querySelector("main.chat-app")?.dataset.sidebarCollapsed === "true";
+  setSidebarCollapsed(!collapsed);
+});
 
 railToggleButton?.addEventListener("click", () => {
   const isOpen = document.querySelector("main.chat-app")?.dataset.railOpen === "true";

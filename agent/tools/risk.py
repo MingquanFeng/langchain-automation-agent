@@ -129,6 +129,7 @@ TOOL_RISK_LEVELS: dict[str, ToolRiskLevel] = {
     "install_skill": "capability_config",
     "configure_mcp_server": "capability_config",
     "save_scheduled_task": "capability_config",
+    "update_scheduled_task": "capability_config",
     "delete_scheduled_task": "capability_config",
     "run_scheduled_task": "capability_config",
 
@@ -164,6 +165,7 @@ ALWAYS_PER_CALL_APPROVAL_TOOLS: frozenset[str] = frozenset({
     "install_skill",
     "configure_mcp_server",
     "save_scheduled_task",
+    "update_scheduled_task",
     "delete_scheduled_task",
     "run_scheduled_task",
     "git_stage",

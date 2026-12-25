@@ -25,6 +25,13 @@
   </header>
 
   <main class="chat-app">
+    <button type="button" class="panel-toggle-btn sidebar-collapse-btn" id="sidebarToggleButton" aria-expanded="true" aria-label="收起侧边栏" title="收起侧边栏">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M9.5 4.5v15"/><rect x="3.5" y="4.5" width="6" height="15" rx="2.5" class="panel-toggle-fill"/></svg>
+    </button>
+    <button type="button" class="panel-toggle-btn rail-drawer-toggle" id="railToggleButton" aria-expanded="false" aria-controls="assistantRail" aria-label="交付与文件" title="交付与文件">
+      <span class="rail-drawer-dot" id="railDrawerDot" aria-hidden="true"></span>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M14.5 4.5v15"/></svg>
+    </button>
     <aside class="sidebar" aria-label="主导航">
       <div class="sidebar-brand">
         <img src="./assets/automation-agent-logo.png" alt="阿序标志">
@@ -76,24 +83,21 @@
 
     <section class="conversation-column" id="conversation">
       <section class="panel chat-panel" aria-label="Agent 聊天">
-        <div class="chat-panel-toolbar">
-          <div class="preview-service-pill" id="previewServiceBar" hidden>
-            <span class="preview-service-dot" aria-hidden="true"></span>
-            <span class="preview-service-label" id="previewServiceLabel">预览中</span>
-            <a class="preview-service-open" id="previewServiceOpen" href="#" target="_blank" rel="noopener">打开</a>
-            <button type="button" class="preview-service-stop" id="previewServiceStop">停止</button>
+        <div class="chat-panel-toolbar" data-tauri-drag-region>
+          <div class="chat-panel-toolbar-right">
+            <div class="preview-service-pill" id="previewServiceBar" hidden>
+              <span class="preview-service-dot" aria-hidden="true"></span>
+              <span class="preview-service-label" id="previewServiceLabel">预览中</span>
+              <a class="preview-service-open" id="previewServiceOpen" href="#" target="_blank" rel="noopener">打开</a>
+              <button type="button" class="preview-service-stop" id="previewServiceStop">停止</button>
+            </div>
           </div>
-          <button type="button" class="rail-drawer-toggle" id="railToggleButton" aria-expanded="false" aria-controls="assistantRail">
-            <span class="rail-drawer-dot" id="railDrawerDot" aria-hidden="true"></span>
-            <span id="railToggleLabel">交付与文件</span>
-          </button>
         </div>
         <div class="messages empty-state" id="messages" aria-live="polite" aria-relevant="additions text">
           <div class="welcome" id="welcome">
             <img class="welcome-mark" src="./assets/automation-agent-logo.png" alt="" aria-hidden="true">
             <div class="welcome-copy">
               <h2>你好，我是阿序 <span aria-hidden="true">✦</span></h2>
-              <p>你的个人桌面 AI Agent，可以帮你处理本地文件、整理数据和生成通知。</p>
             </div>
           </div>
         </div>

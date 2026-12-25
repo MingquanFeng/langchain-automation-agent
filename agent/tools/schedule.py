@@ -71,10 +71,9 @@ def save_scheduled_task(
     enabled: bool = True,
     old_name: str = "",
 ) -> str:
-    """新建、修改、重命名或启停阿序的定时任务，并立即同步到调度器。
+    """新建或覆盖阿序的定时任务，并立即同步到调度器。
 
-    修改已有任务（如改时间、改指令、暂停/启用）也直接调用本工具并传入原任务名即可；
-    不存在 update_scheduled_task 工具。
+    修改已有任务的部分字段（如只改时间或暂停）推荐优先使用 update_scheduled_task。
     注意：allow_write 默认为 False（只读执行）。只有任务指令确实需要调用 notify 推送通知
     或写入工作区文件时，才应设为 True。
 
@@ -130,6 +129,78 @@ def save_scheduled_task(
             "timezone": RUNTIME.timezone,
             "allow_write": task.allow_write,
             "enabled": task.enabled,
+            "synced": bool(RUNTIME.scheduler_enabled),
+        },
+        ensure_ascii=False,
+    )
+
+
+@tool(parse_docstring=True)
+def update_scheduled_task(
+    name: str,
+    cron: str = "",
+    instruction: str = "",
+    allow_write: bool | None = None,
+    enabled: bool | None = None,
+    new_name: str = "",
+) -> str:
+    """修改一个已存在的定时任务（原地更新，无需先删后建；未传入的字段保持原值）。
+
+    Args:
+        name: 原定时任务名称。
+        cron: 新的标准 5 段 cron 表达式；留空表示不修改。
+        instruction: 新的任务指令；留空表示不修改。
+        allow_write: 是否允许写操作或 notify 推送；不传表示保持原值。
+        enabled: 是否启用；不传表示保持原值。
+        new_name: 如需重命名请填新名称；留空表示不改名。
+    """
+    err = _schedule_mutation_error()
+    if err:
+        return err
+
+    clean_name = str(name or "").strip()
+    if not clean_name:
+        return "修改定时任务失败：原任务名称不能为空。"
+
+    from runtime.scheduler import start_scheduler
+    from runtime.tasks import ScheduledTask, add_task, all_tasks, remove_task
+
+    existing = next((t for t in all_tasks() if t.name == clean_name), None)
+    if existing is None:
+        return f"修改定时任务失败：未找到名为「{clean_name}」的任务。"
+
+    next_name = str(new_name or "").strip() or existing.name
+    next_cron = str(cron or "").strip() or existing.cron
+    next_instruction = str(instruction or "").strip() or existing.instruction
+    next_allow_write = existing.allow_write if allow_write is None else bool(allow_write)
+    next_enabled = existing.enabled if enabled is None else bool(enabled)
+
+    try:
+        CronTrigger.from_crontab(next_cron, timezone=RUNTIME.timezone)
+    except (TypeError, ValueError) as exc:
+        return f"修改定时任务失败：无效的 5 段 cron 表达式（{next_cron}）：{exc}"
+
+    if next_name != existing.name:
+        remove_task(existing.name)
+
+    updated = ScheduledTask(
+        name=next_name,
+        cron=next_cron,
+        instruction=next_instruction,
+        allow_write=next_allow_write,
+        enabled=next_enabled,
+    )
+    add_task(updated)
+    if RUNTIME.scheduler_enabled:
+        start_scheduler()
+
+    return json.dumps(
+        {
+            "updated": updated.name,
+            "cron": updated.cron,
+            "timezone": RUNTIME.timezone,
+            "allow_write": updated.allow_write,
+            "enabled": updated.enabled,
             "synced": bool(RUNTIME.scheduler_enabled),
         },
         ensure_ascii=False,
@@ -197,6 +268,7 @@ def run_scheduled_task(
 SCHEDULE_TOOLS = [
     list_scheduled_tasks,
     save_scheduled_task,
+    update_scheduled_task,
     delete_scheduled_task,
     run_scheduled_task,
 ]

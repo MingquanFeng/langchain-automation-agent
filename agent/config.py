@@ -562,7 +562,7 @@ TOOL_GROUPS: dict[str, frozenset[str]] = {
         "copy_file", "move_file", "delete_file", "copy_directory", "move_directory", "delete_directory",
     }),
     "mcp": frozenset({"install_skill", "configure_mcp_server", "call_mcp_tool", "read_mcp_resource", "get_mcp_prompt"}),
-    "schedule": frozenset({"list_scheduled_tasks", "save_scheduled_task", "delete_scheduled_task", "run_scheduled_task"}),
+    "schedule": frozenset({"list_scheduled_tasks", "save_scheduled_task", "update_scheduled_task", "delete_scheduled_task", "run_scheduled_task"}),
 }
 
 

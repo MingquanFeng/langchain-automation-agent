@@ -438,7 +438,7 @@ _CHART_TOOLS = frozenset({"generate_chart"})
 _WEB_TOOLS = frozenset({"web_search", "fetch_web_page", "github_source", "deepwiki_structure", "deepwiki_question"})
 _MCP_CAP_TOOLS = frozenset({"install_skill", "configure_mcp_server", "call_mcp_tool", "read_mcp_resource", "get_mcp_prompt"})
 _NOTIFY_TOOLS = frozenset({"notify", "notify_summary"})
-_SCHEDULE_TOOLS = frozenset({"list_scheduled_tasks", "save_scheduled_task", "delete_scheduled_task", "run_scheduled_task"})
+_SCHEDULE_TOOLS = frozenset({"list_scheduled_tasks", "save_scheduled_task", "update_scheduled_task", "delete_scheduled_task", "run_scheduled_task"})
 _MEMORY_ADMIN_TOOLS = frozenset({"delete_memory"})
 
 _CODING_HINT_RE = re.compile(
