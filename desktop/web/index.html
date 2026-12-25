@@ -49,80 +49,128 @@
     .workspace { position: relative; min-height: 0; }
     #workbench { display: block; width: 100%; height: 100%; border: 0; background: #f4f6f8; }
     #workbench[hidden] { display: none; }
-    /* 灵动胶囊（极光透镜收束）：保留原版阿序 Logo，就绪时向心收束切入工作台。 */
+    /* 冰川澄白（Glacier Clear）：雪白晴空中心 + 清透淡紫蓝/晴空蓝渐变氛围 + 锐利深海蓝字。 */
     .launch-scene {
       position: absolute; z-index: 1; inset: 0; display: grid; place-items: center; overflow: hidden;
-      padding: 16px; background: #090d1a; color: #f8fafc;
-      clip-path: circle(140% at 50% 50%);
-      transition: clip-path 520ms cubic-bezier(0.65, 0, 0.35, 1), opacity 260ms ease 240ms;
+      padding: 20px; color: #0F172A; isolation: isolate; user-select: none;
+      background:
+        radial-gradient(54% 50% at 50% 45%, rgba(255, 255, 255, 0.94) 0%, rgba(255, 255, 255, 0.68) 46%, transparent 82%),
+        radial-gradient(62% 58% at 14% 18%, rgba(196, 181, 253, 0.34) 0%, rgba(199, 210, 254, 0.14) 48%, transparent 78%),
+        radial-gradient(64% 60% at 86% 84%, rgba(125, 211, 252, 0.38) 0%, rgba(147, 197, 253, 0.18) 48%, transparent 78%),
+        linear-gradient(135deg, #F3F4FF 0%, #FFFFFF 48%, #EBF4FF 100%);
+      clip-path: circle(140% at 50% 46%);
+      transition: clip-path 540ms cubic-bezier(0.65, 0, 0.35, 1), opacity 280ms ease 200ms;
     }
     .launch-scene[data-state="ready"] {
-      clip-path: circle(0% at 50% 50%); opacity: 0; pointer-events: none;
+      clip-path: circle(0% at 50% 42%); opacity: 0; pointer-events: none;
     }
-    .launch-aurora {
-      position: absolute; border-radius: 50%; filter: blur(22px); pointer-events: none;
+    .launch-glacier-glow {
+      position: absolute; inset: 0; pointer-events: none;
+      background:
+        radial-gradient(52% 46% at 18% 24%, rgba(196, 181, 253, 0.24) 0%, transparent 72%),
+        radial-gradient(54% 48% at 82% 76%, rgba(147, 197, 253, 0.32) 0%, transparent 72%);
+      animation: glacier-drift 16s ease-in-out infinite alternate;
     }
-    .launch-aurora-1 {
-      width: min(460px, 72vw); height: min(320px, 52vh); top: -8%; left: -4%;
-      background: radial-gradient(circle, rgba(192, 114, 252, 0.34) 0%, transparent 70%);
-      animation: aurora-drift 6s ease-in-out infinite alternate;
+    .launch-center {
+      position: relative; z-index: 2; display: flex; flex-direction: column; align-items: center; text-align: center;
+      transform: translateY(-4px);
+      animation: launch-enter 400ms cubic-bezier(0.22, 1, 0.36, 1);
+      transition: transform 340ms cubic-bezier(0.2, 1.1, 0.3, 1);
     }
-    .launch-aurora-2 {
-      width: min(480px, 76vw); height: min(340px, 56vh); bottom: -10%; right: -6%;
-      background: radial-gradient(circle, rgba(24, 134, 248, 0.36) 0%, transparent 70%);
-      animation: aurora-drift 6s ease-in-out 1.4s infinite alternate-reverse;
+    .launch-scene[data-state="ready"] .launch-center { transform: translateY(-4px) scale(0.92); }
+    .launch-logo-stage {
+      position: relative; width: 176px; height: 148px; display: grid; place-items: center; margin-bottom: 12px;
     }
-    .launch-capsule {
-      position: relative; z-index: 2; display: flex; align-items: center; gap: 15px;
-      min-width: 290px; max-width: min(440px, calc(100vw - 32px));
-      padding: 13px 18px 13px 13px; border-radius: 26px;
-      background: linear-gradient(135deg, rgba(28, 37, 68, 0.94), rgba(16, 22, 43, 0.96));
-      border: 1px solid rgba(255, 255, 255, 0.18);
-      box-shadow: 0 24px 56px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.12);
-      animation: capsule-enter 380ms cubic-bezier(0.22, 1, 0.36, 1);
-      transition: transform 340ms cubic-bezier(0.2, 1.2, 0.3, 1);
+    .launch-orbit-3d-wrap {
+      position: absolute; width: 176px; height: 176px; display: grid; place-items: center;
+      transform: rotate(-18deg) scaleY(0.42); pointer-events: none; z-index: 1;
     }
-    .launch-scene[data-state="ready"] .launch-capsule { transform: scale(0.86); }
+    .launch-orbit-3d-wrap.is-front {
+      z-index: 3;
+      clip-path: inset(50% -20px -20px -20px);
+    }
+    .launch-orbit-3d-ring {
+      width: 172px; height: 172px; border-radius: 50%; position: relative;
+      border: 1.2px solid rgba(99, 132, 241, 0.22);
+      animation: orbit-spin 12s linear infinite;
+    }
+    .launch-orbit-3d-ring::before {
+      content: ""; position: absolute; inset: -1.5px; border-radius: 50%; padding: 2.2px;
+      background: conic-gradient(
+        from 0deg,
+        transparent 0deg,
+        rgba(129, 140, 248, 0.38) 42deg,
+        rgba(59, 130, 246, 0.90) 118deg,
+        rgba(56, 189, 248, 0.88) 154deg,
+        rgba(165, 180, 252, 0.42) 195deg,
+        transparent 240deg
+      );
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor; mask-composite: exclude;
+      filter: drop-shadow(0 0 4px rgba(59, 130, 246, 0.32));
+    }
+    .launch-logo-vessel {
+      position: relative; z-index: 2; width: 92px; height: 92px; border-radius: 22px; overflow: hidden;
+      box-shadow: 0 16px 32px rgba(37, 99, 235, 0.18), 0 4px 12px rgba(15, 23, 42, 0.08);
+      animation: logo-float 5.2s ease-in-out infinite;
+    }
     .launch-logo {
-      display: block; flex: 0 0 auto; width: 58px; height: 58px;
-      border-radius: 14px; object-fit: cover;
-      box-shadow: 0 6px 18px rgba(18, 28, 72, 0.45);
+      display: block; width: 100%; height: 100%; object-fit: cover;
     }
-    .launch-meta { min-width: 0; flex: 1; text-align: left; }
-    .launch-heading { display: flex; align-items: center; gap: 8px; }
-    .launch-title { margin: 0; font-size: 15px; font-weight: 620; letter-spacing: -.015em; color: #f8fafc; }
-    .launch-step-pill {
-      padding: 2px 8px; border-radius: 999px;
-      background: rgba(99, 102, 241, 0.28); color: #c7d2fe;
-      font: 600 11px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums;
+    .launch-brand {
+      margin: 0; font-size: 27px; font-weight: 750; letter-spacing: 0.22em; padding-left: 0.22em;
+      color: #0F172A; line-height: 1.15;
     }
-    .launch-scene[data-state="ready"] .launch-step-pill {
-      background: rgba(52, 211, 153, 0.24); color: #6ee7b7;
+    .launch-tagline {
+      margin: 7px 0 0; font-size: 10.5px; font-weight: 600; letter-spacing: 0.30em; padding-left: 0.30em;
+      color: #64748B; text-transform: uppercase;
     }
-    .launch-status {
-      margin: 4px 0 0; min-height: 18px; color: #cbd5e1; font-size: 12px; line-height: 1.5;
-      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px;
+    .launch-glass-loader {
+      margin-top: 24px; width: 184px; height: 4px; border-radius: 999px;
+      background: #E2E8F0; overflow: hidden;
     }
-    .launch-ring { flex: 0 0 auto; transform: rotate(-90deg); }
-    .launch-ring-arc { transition: stroke-dashoffset 420ms ease, stroke 280ms ease; }
-    @keyframes aurora-drift {
-      from { transform: translate(0, 0) scale(1); }
-      to { transform: translate(36px, 18px) scale(1.12); }
+    .launch-glass-fill {
+      height: 100%; width: 8%; border-radius: 999px; position: relative;
+      background: linear-gradient(90deg, #3B82F6 0%, #60A5FA 100%);
+      transition: width 180ms cubic-bezier(0.22, 1, 0.36, 1);
     }
-    @keyframes capsule-enter {
-      from { transform: translateY(10px) scale(0.96); }
-      to { transform: translateY(0) scale(1); }
+    .launch-glass-fill::after {
+      content: ""; position: absolute; inset: 0;
+      background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.55) 50%, transparent 100%);
+      animation: loader-shimmer 2s ease-in-out infinite;
+    }
+    @keyframes glacier-drift {
+      from { transform: translate3d(0, 0, 0) scale(1); opacity: 0.86; }
+      to   { transform: translate3d(18px, -12px, 0) scale(1.06); opacity: 1; }
+    }
+    @keyframes orbit-spin { to { transform: rotate(360deg); } }
+    @keyframes logo-float {
+      0%, 100% { transform: translate3d(0, 0, 0); }
+      50%      { transform: translate3d(0, -3.5px, 0); }
+    }
+    @keyframes loader-shimmer {
+      0%   { transform: translateX(-100%); }
+      100% { transform: translateX(180%); }
+    }
+    @keyframes launch-enter {
+      from { transform: translateY(8px) scale(0.97); opacity: 0; }
+      to   { transform: translateY(-4px) scale(1); opacity: 1; }
     }
     .workspace:not([data-mode="loading"]) .launch-scene { display: none; }
     .workspace[data-mode="loading"] .setup-card { display: none; }
+    .launch-scene[data-perf="low"] .launch-glacier-glow { animation: none; }
     @media (prefers-reduced-motion: reduce) {
-      .launch-scene, .launch-capsule, .launch-ring-arc { transition: none; }
-      .launch-aurora-1, .launch-aurora-2, .launch-capsule { animation: none; }
+      .launch-scene, .launch-center, .launch-glass-fill { transition: none; }
+      .launch-glacier-glow, .launch-orbit-3d-ring, .launch-logo-vessel,
+      .launch-glass-fill::after, .launch-center { animation: none; }
     }
-    @media (max-width: 420px) {
-      .launch-capsule { gap: 12px; padding: 11px 14px 11px 11px; border-radius: 22px; }
-      .launch-logo { width: 48px; height: 48px; border-radius: 12px; }
-      .launch-status { max-width: 170px; }
+    @media (max-width: 480px) {
+      .launch-logo-stage { width: 148px; height: 126px; margin-bottom: 10px; }
+      .launch-logo-vessel { width: 78px; height: 78px; border-radius: 19px; }
+      .launch-orbit-3d-wrap { width: 148px; height: 148px; }
+      .launch-orbit-3d-ring { width: 144px; height: 144px; }
+      .launch-brand { font-size: 23px; }
+      .launch-glass-loader { width: 160px; margin-top: 20px; }
     }
     .setup-card {
       position: absolute; z-index: 1; top: 50%; left: 50%; width: min(470px, calc(100vw - 32px));
@@ -259,21 +307,24 @@
   <main class="workspace" id="workspace" data-mode="loading">
     <iframe id="workbench" title="Agent 聊天工作台" hidden></iframe>
     <section class="launch-scene" id="launchScene" aria-labelledby="launchTitle">
-      <div class="launch-aurora launch-aurora-1" aria-hidden="true"></div>
-      <div class="launch-aurora launch-aurora-2" aria-hidden="true"></div>
-      <div class="launch-capsule">
-        <img class="launch-logo" src="./assets/automation-agent-logo-source.png" alt="" width="58" height="58">
-        <div class="launch-meta">
-          <div class="launch-heading">
-            <h1 class="launch-title" id="launchTitle">阿序 · Axu</h1>
-            <span class="launch-step-pill" id="launchStepPill">1/2</span>
+      <div class="launch-glacier-glow" aria-hidden="true"></div>
+      <div class="launch-center">
+        <div class="launch-logo-stage">
+          <div class="launch-orbit-3d-wrap is-back" aria-hidden="true">
+            <div class="launch-orbit-3d-ring"></div>
           </div>
-          <p class="launch-status" id="launchStatus" role="status" aria-live="polite">正在启动本机服务…</p>
+          <div class="launch-logo-vessel">
+            <img class="launch-logo" src="./assets/automation-agent-logo-source.png" alt="" width="92" height="92">
+          </div>
+          <div class="launch-orbit-3d-wrap is-front" aria-hidden="true">
+            <div class="launch-orbit-3d-ring"></div>
+          </div>
         </div>
-        <svg class="launch-ring" width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
-          <circle cx="16" cy="16" r="12" stroke="rgba(255,255,255,0.14)" stroke-width="3" fill="none" />
-          <circle class="launch-ring-arc" id="launchRingArc" cx="16" cy="16" r="12" stroke="#818cf8" stroke-width="3" fill="none" stroke-linecap="round" stroke-dasharray="75.4" stroke-dashoffset="50" />
-        </svg>
+        <h1 class="launch-brand" id="launchTitle">AXU</h1>
+        <p class="launch-tagline">PERSONAL AI AGENT</p>
+        <div class="launch-glass-loader" id="launchLoader" role="progressbar" aria-label="启动进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="8">
+          <div class="launch-glass-fill" id="launchLoaderFill"></div>
+        </div>
       </div>
     </section>
     <section class="setup-card" id="setupCard" data-open="true" aria-labelledby="setupTitle">
@@ -384,9 +435,9 @@
     const connectButton = $("#connectButton");
     const status = $("#setupStatus");
     const launchScene = $("#launchScene");
-    const launchStatus = $("#launchStatus");
-    const launchStepPill = $("#launchStepPill");
-    const launchRingArc = $("#launchRingArc");
+    const launchLoader = $("#launchLoader");
+    const launchLoaderFill = $("#launchLoaderFill");
+    if ((navigator.hardwareConcurrency || 8) <= 2) launchScene.dataset.perf = "low";
     const connection = $("#connection");
     const connectionText = $("#connectionText");
     const serviceLabel = $("#serviceLabel");
@@ -838,8 +889,24 @@
     let frameTimer = null;
     let runtimePollTimer = null;
     let launchFinishTimer = null;
+    let launchBrowserTickTimer = null;
+    let launchProgressValue = 8;
+    let launchStartedAt = Date.now();
     let pageActive = true;
     let modelProbeController = null;
+
+    function setLaunchProgress(percent, { reset = false } = {}) {
+      const clamped = Math.max(8, Math.min(100, Number(percent) || 8));
+      launchProgressValue = reset ? clamped : Math.max(launchProgressValue, clamped);
+      if (launchLoaderFill) launchLoaderFill.style.width = `${launchProgressValue.toFixed(1)}%`;
+      if (launchLoader) launchLoader.setAttribute("aria-valuenow", String(Math.round(launchProgressValue)));
+    }
+
+    function resetLaunchProgress(initial = 8) {
+      clearInterval(launchBrowserTickTimer);
+      launchStartedAt = Date.now();
+      setLaunchProgress(initial, { reset: true });
+    }
 
     function updateSettingsEntry() {
       setupSettingsToggle.hidden = !nativeInvoke || frameLoaded;
@@ -854,40 +921,36 @@
     }
 
     function updateLaunchProgress(stage) {
-      const stages = {
-        1: { pill: "1/2", offset: "44", color: "#818cf8" },
-        2: { pill: "2/2", offset: "12", color: "#60a5fa" },
-        ready: { pill: "OK", offset: "0", color: "#34d399" },
-      };
-      const cfg = stages[stage] || stages[1];
-      launchStepPill.textContent = cfg.pill;
-      launchRingArc.style.strokeDashoffset = cfg.offset;
-      launchRingArc.style.stroke = cfg.color;
+      if (stage === "ready") setLaunchProgress(100);
+      else if (stage === 3) setLaunchProgress(92);
+      else if (stage === 2) setLaunchProgress(80);
+      else setLaunchProgress(14);
     }
 
     function setStatus(state, text) {
       status.dataset.state = state;
       status.textContent = text;
-      launchStatus.textContent = text;
       if (state === "connected") {
         updateLaunchProgress("ready");
-      } else if (text.includes("载入桌面内置工作台") || text.includes("建立 Agent 连接") || text.includes("连接工作台")) {
+      } else if (text.includes("建立 Agent 连接") || text.includes("连接工作台")) {
+        updateLaunchProgress(3);
+      } else if (text.includes("载入桌面内置工作台")) {
         updateLaunchProgress(2);
-      } else {
-        updateLaunchProgress(1);
       }
     }
 
     function finishLaunch() {
       if (workspace.dataset.mode !== "loading" || launchScene.dataset.state === "ready") return;
       clearTimeout(launchFinishTimer);
+      clearInterval(launchBrowserTickTimer);
       setStatus("connected", "准备就绪");
+      setLaunchProgress(100);
       if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
         launchScene.dataset.state = "ready";
         workspace.dataset.mode = "app";
         return;
       }
-      // 先让 2/2 → OK 绿环点亮 140ms，再触发极光透镜收束，避免步骤一闪而过
+      // 确保进度条肉眼清晰推满至 100%（含 180ms 补间 + 140ms 满格停驻），再触发极光收束切入工作台
       launchFinishTimer = setTimeout(() => {
         if (workspace.dataset.mode !== "loading") return;
         launchScene.dataset.state = "ready";
@@ -896,7 +959,7 @@
             workspace.dataset.mode = "app";
           }
         }, 620);
-      }, 140);
+      }, 320);
     }
 
     function onLaunchTransitionEnd(event) {
@@ -911,8 +974,9 @@
     function failLaunch() {
       if (workspace.dataset.mode !== "loading") return;
       clearTimeout(launchFinishTimer);
+      clearInterval(launchBrowserTickTimer);
       launchScene.dataset.state = "";
-      updateLaunchProgress(1);
+      resetLaunchProgress(8);
       workspace.dataset.mode = "setup";
       showSettings(true);
     }
@@ -1065,6 +1129,17 @@
         setStatus("", "正在载入桌面内置工作台…");
         launchScene.dataset.state = "";
         workspace.dataset.mode = "loading";
+        setLaunchProgress(managed ? 80 : 22);
+        if (!managed) {
+          clearInterval(launchBrowserTickTimer);
+          launchBrowserTickTimer = setInterval(() => {
+            if (workspace.dataset.mode !== "loading" || frameLoaded) {
+              clearInterval(launchBrowserTickTimer);
+              return;
+            }
+            setLaunchProgress(launchProgressValue + (76 - launchProgressValue) * 0.18);
+          }, 90);
+        }
         frameLoaded = false;
         updateSettingsEntry();
         frame.hidden = false;
@@ -1146,6 +1221,7 @@
       clearTimeout(frameTimer);
       clearTimeout(runtimePollTimer);
       clearTimeout(launchFinishTimer);
+      clearInterval(launchBrowserTickTimer);
       window.removeEventListener("message", onWorkbenchMessage);
       launchScene.removeEventListener("transitionend", onLaunchTransitionEnd);
     }, { once: true });
@@ -1246,12 +1322,14 @@
 
     async function waitForManagedRuntime() {
       managedRuntime = null;
+      resetLaunchProgress(10);
       const deadline = Date.now() + 95000;
       while (pageActive && Date.now() < deadline) {
         const info = await nativeInvoke("runtime_info");
         runtimeDetails.hidden = false;
         runtimeDetails.textContent = `配置文件：${info.configPath}\n启动日志：${info.logPath}`;
         if (info.status === "ready") {
+          setLaunchProgress(76);
           rememberManagedRuntime(info);
           restartRuntimeButton.hidden = true;
           runtimeActions.hidden = false;
@@ -1274,6 +1352,11 @@
           showSettings(true);
           return;
         }
+        // 根据真实 sidecar 进程拉起与健康探测耗时做平滑渐近推进（最高至 72%，绝不在真实就绪前满格）
+        const elapsed = Date.now() - launchStartedAt;
+        const base = info.sidecarPid ? 16 : 10;
+        const span = info.sidecarPid ? 56 : 10;
+        setLaunchProgress(base + span * (1 - Math.exp(-elapsed / 1600)));
         await new Promise((resolve) => { runtimePollTimer = setTimeout(resolve, 75); });
       }
       if (!pageActive) return;

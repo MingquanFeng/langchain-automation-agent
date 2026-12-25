@@ -116,7 +116,16 @@ def handle_route(route):
             assert payload.get("delivery_mode") == "branch"
             body = {"ok": True, "delivery_mode": "branch", "branch_name": payload.get("branch_name"), "commit_sha": "abc1234", "changelog": "mock changelog"}
         else:
-            body = {"items": [], "threads": [], "ok": True}
+            if p == "/threads":
+                qs = urllib.parse.parse_qs(url.query)
+                lim = int(qs.get("limit", ["6"])[0])
+                all_threads = [
+                    {"thread_id": f"th-smoke-{i}", "title": f"示例会话 {i}", "message_count": i}
+                    for i in range(1, 11)
+                ]
+                body = {"items": [], "threads": all_threads[:lim], "ok": True}
+            else:
+                body = {"items": [], "threads": [], "ok": True}
         route.fulfill(status=200, content_type="application/json", body=json.dumps(body, ensure_ascii=False))
     else:
         route.continue_()
@@ -142,6 +151,9 @@ try:
         page.goto(f"{base_url}/workbench.html?service={urllib.parse.quote(base_url)}&token=smoke", wait_until="domcontentloaded")
         page.wait_for_selector("#messageInput", timeout=5000)
 
+        # 验证项目区标题
+        assert page.locator("#sidebarThreadTitle").inner_text().strip() == "项目"
+
         # 验证新会话空态快捷任务胶囊可见、点击可填入输入框，发消息后自动隐藏
         assert page.locator("#welcomePrompts").is_visible(), "welcomePrompts should be visible in empty state"
         page.locator(".welcome-prompt-chip").first.click()
@@ -155,6 +167,12 @@ try:
         assert not page.locator("#welcomePrompts").is_visible(), "welcomePrompts should hide after leaving empty state"
         page.locator("#approvalApproveButton, button:has-text('仅允许本次'), button:has-text('允许')").first.click()
         page.wait_for_function("() => document.body.innerText.includes('[未验证提醒]')", timeout=3000)
+
+        # 验证项目下默认显示 6 条会话、点击显示更多可展开剩余会话
+        page.wait_for_function("() => document.querySelectorAll('#sidebarThreadList .thread-item').length === 6", timeout=3000)
+        assert page.locator("#sidebarThreadExpandButton").is_visible(), "expand button should be visible"
+        page.locator("#sidebarThreadExpandButton").click()
+        page.wait_for_function("() => document.querySelectorAll('#sidebarThreadList .thread-item').length === 10", timeout=3000)
 
         # 额外冒烟：fetch_web_page 域名级会话放行文案
         page.evaluate("""() => {

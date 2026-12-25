@@ -46,23 +46,23 @@
       </nav>
       <section class="thread-rail" aria-labelledby="sidebarThreadTitle">
         <div class="thread-rail-head">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5h6l1.7 2h9.3v9.8a1.2 1.2 0 0 1-1.2 1.2H4.7a1.2 1.2 0 0 1-1.2-1.2V7.7a1.2 1.2 0 0 1 0-1.2Z"/></svg>
-          <span id="sidebarThreadTitle">工作目录</span>
-          <button class="directory-add" id="sidebarChooseDirectory" type="button">添加目录</button>
+          <span id="sidebarThreadTitle">项目</span>
+          <button class="directory-add" id="sidebarChooseDirectory" type="button" aria-label="添加项目" title="添加项目">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
         </div>
         <div class="directory-groups">
           <div class="thread-project" id="sidebarProject">
             <div class="thread-project-row">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5h6l1.7 2h9.3v9.8a1.2 1.2 0 0 1-1.2 1.2H4.7a1.2 1.2 0 0 1-1.2-1.2V7.7a1.2 1.2 0 0 1 0-1.2Z"/></svg>
-              <div class="thread-project-copy"><div class="thread-project-name" id="sidebarProjectName" title="当前工作目录">工作目录</div><div class="thread-project-path" id="sidebarProjectPath">选择一个工作目录开始</div></div>
-              <button class="directory-collapse" id="sidebarDirectoryCollapse" type="button" aria-label="收起工作目录会话" aria-controls="sidebarThreadList" aria-expanded="true" title="收起会话列表"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+              <div class="thread-project-copy"><div class="thread-project-name" id="sidebarProjectName" title="当前项目">项目</div><div class="thread-project-path" id="sidebarProjectPath">选择一个项目目录开始</div></div>
+              <button class="directory-collapse" id="sidebarDirectoryCollapse" type="button" aria-label="收起项目会话" aria-controls="sidebarThreadList" aria-expanded="true" title="收起会话列表"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
             </div>
             <div class="thread-list" id="sidebarThreadList" aria-live="polite"></div>
             <div class="thread-rail-status" id="sidebarThreadStatus">连接后加载最近会话</div>
+            <button class="thread-expand-more" id="sidebarThreadExpandButton" type="button" hidden>显示更多</button>
           </div>
           <div class="saved-directories" id="sidebarSavedDirectories"></div>
         </div>
-        <button class="thread-more" id="sidebarThreadMoreButton" type="button">查看历史会话</button>
       </section>
       <div class="sidebar-bottom" id="sidebarConnection" data-state="connecting" role="status">
         <div class="connection-summary-head">

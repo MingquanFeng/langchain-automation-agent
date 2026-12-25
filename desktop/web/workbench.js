@@ -175,7 +175,11 @@ const directoryContextMenu = $("#directoryContextMenu");
 const removeDirectoryMenuItem = $("#removeDirectoryMenuItem");
 const sidebarThreadList = $("#sidebarThreadList");
 const sidebarThreadStatus = $("#sidebarThreadStatus");
-const sidebarThreadMoreButton = $("#sidebarThreadMoreButton");
+const sidebarThreadExpandButton = $("#sidebarThreadExpandButton");
+const SIDEBAR_INITIAL_THREADS = 6;
+const SIDEBAR_EXPAND_STEP = 12;
+let sidebarThreadLimit = SIDEBAR_INITIAL_THREADS;
+let sidebarHasMoreThreads = false;
 const taskStatusCard = $("#taskStatusCard");
 const taskStateBadge = $("#taskStateBadge");
 const taskStateDescription = $("#taskStateDescription");
@@ -474,7 +478,7 @@ function directoryChoice(path) {
   const shortPath = path.replace(/^\/Users\/[^/]+/, "~");
   detail.textContent = isMissing ? `${shortPath} · 目录不存在` : shortPath;
   copy.append(name, detail);
-  button.append(sidebarProject.querySelector("svg").cloneNode(true), copy);
+  button.append(copy);
   button.addEventListener("click", () => {
     closeDirectoryMenu();
     directoryDialog.close();
@@ -529,6 +533,9 @@ function setWorkingDirectory(path, directories) {
     recentTasks.length = 0;
     renderRecentTasks();
     sidebarThreadList.replaceChildren();
+    sidebarThreadLimit = SIDEBAR_INITIAL_THREADS;
+    sidebarHasMoreThreads = false;
+    if (sidebarThreadExpandButton) sidebarThreadExpandButton.hidden = true;
   }
   currentWorkingDirectory = typeof path === "string" ? path : "";
   restoreHistorySelection();
@@ -1453,21 +1460,37 @@ function renderSidebarThread(session) {
   return item;
 }
 
-async function loadSidebarThreads() {
+async function loadSidebarThreads({ reset = true } = {}) {
   const request = ++sidebarRequest;
+  if (reset) sidebarThreadLimit = SIDEBAR_INITIAL_THREADS;
   sidebarThreadStatus.textContent = "正在加载会话…";
   try {
-    const response = await serviceFetch("/threads?limit=8&offset=0");
+    const response = await serviceFetch(`/threads?limit=${sidebarThreadLimit + 1}&offset=0`);
     if (!response.ok) throw await apiError(response, "读取会话列表失败");
     const payload = await response.json();
     if (request !== sidebarRequest) return;
     if (!Array.isArray(payload.threads)) throw new Error("会话列表格式无效");
-    sidebarThreadList.replaceChildren(...payload.threads.map(renderSidebarThread));
-    sidebarThreadStatus.textContent = payload.threads.length ? "" : "还没有已保存的会话";
+    const hasMore = Boolean(payload.has_more) || payload.threads.length > sidebarThreadLimit;
+    sidebarHasMoreThreads = hasMore;
+    const visibleThreads = payload.threads.slice(0, sidebarThreadLimit);
+    sidebarThreadList.replaceChildren(...visibleThreads.map(renderSidebarThread));
+    sidebarThreadStatus.textContent = visibleThreads.length ? "" : "还没有已保存的会话";
+    if (sidebarThreadExpandButton) {
+      if (hasMore) {
+        sidebarThreadExpandButton.textContent = "显示更多";
+        sidebarThreadExpandButton.hidden = false;
+      } else if (sidebarThreadLimit > SIDEBAR_INITIAL_THREADS && visibleThreads.length > SIDEBAR_INITIAL_THREADS) {
+        sidebarThreadExpandButton.textContent = "收起";
+        sidebarThreadExpandButton.hidden = false;
+      } else {
+        sidebarThreadExpandButton.hidden = true;
+      }
+    }
   } catch (error) {
     if (request !== sidebarRequest) return;
     sidebarThreadList.replaceChildren();
     sidebarThreadStatus.textContent = error.message;
+    if (sidebarThreadExpandButton) sidebarThreadExpandButton.hidden = true;
   }
 }
 
@@ -4002,10 +4025,13 @@ sidebarDirectoryCollapse.addEventListener("click", () => {
   sidebarDirectoryCollapse.setAttribute("aria-label", collapsed ? "展开工作目录会话" : "收起工作目录会话");
   sidebarDirectoryCollapse.title = collapsed ? "展开会话列表" : "收起会话列表";
 });
-sidebarThreadMoreButton.addEventListener("click", () => {
-  historyDialog.showModal();
-  void loadThreadHistory(true);
-  void loadRunHistory(true);
+sidebarThreadExpandButton?.addEventListener("click", () => {
+  if (sidebarHasMoreThreads) {
+    sidebarThreadLimit += SIDEBAR_EXPAND_STEP;
+  } else {
+    sidebarThreadLimit = SIDEBAR_INITIAL_THREADS;
+  }
+  void loadSidebarThreads({ reset: false });
 });
 refreshHistoryButton.addEventListener("click", () => {
   void loadThreadHistory(true);

@@ -452,11 +452,22 @@ main.chat-app[data-sidebar-collapsed="true"] .conversation-column { padding-left
 .side-nav .new-chat svg { width: 18px; height: 18px; }
 /* 工作目录是会话的容器：左栏只放近期入口，完整管理仍在运行历史。 */
 .thread-rail { min-height: 0; display: flex; flex: 1; flex-direction: column; margin: 20px 0 5px; border-top: 1px solid #e5e9e6; padding-top: 15px; }
-.thread-rail-head { display: flex; align-items: center; gap: 8px; padding: 0 5px 11px; color: #536059; font-size: 12px; font-weight: 720; }
-.thread-rail-head svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.thread-rail-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 4px 10px; color: #536059; font-size: 12px; font-weight: 720; }
 .thread-project-tools { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 5px 8px; }
 .thread-project-name { min-width: 0; overflow: hidden; color: #24362b; font-size: 13px; font-weight: 720; text-overflow: ellipsis; white-space: nowrap; }
 .thread-project-path { min-width: 0; overflow: hidden; color: #89968f; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
+.thread-rail-head .directory-add {
+  width: 24px; height: 24px; display: inline-grid; place-items: center; flex: 0 0 auto;
+  border: 1px solid transparent; border-radius: 7px; padding: 0;
+  color: #52715d; background: transparent; cursor: pointer;
+  opacity: 0; pointer-events: none; transform: scale(0.92);
+  transition: opacity .15s ease, transform .15s ease, background .15s ease, border-color .15s ease, color .15s ease;
+}
+.thread-rail:hover .directory-add,
+.thread-rail:focus-within .directory-add { opacity: 1; pointer-events: auto; transform: scale(1); }
+@media (hover: none) { .thread-rail-head .directory-add { opacity: 1; pointer-events: auto; transform: none; } }
+.thread-rail-head .directory-add svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.thread-rail-head .directory-add:hover { color: #217045; border-color: #c9dfcf; background: #edf6f0; }
 .directory-add { border: 1px solid #d9e5dc; border-radius: 999px; padding: 4px 8px; color: #52715d; background: #fff; font-size: 9px; font-weight: 680; white-space: nowrap; }
 .directory-add:hover { color: #217045; border-color: #b9d7c2; background: #f4faf5; }
 .directory-groups { min-height: 0; overflow-y: auto; }
@@ -465,7 +476,6 @@ main.chat-app[data-sidebar-collapsed="true"] .conversation-column { padding-left
 .saved-directory-item { min-width: 0; display: flex; align-items: center; gap: 3px; }
 .saved-directory-item.is-missing .saved-directory { opacity: 0.52; }
 .saved-directory-item.is-missing .thread-project-path { color: #a94442; }
-.saved-directory-item.is-missing .thread-project-row > svg { stroke: #8a9490; }
 .saved-directory { width: auto; min-width: 0; flex: 1; border: 0; border-radius: 10px; padding: 8px 10px; background: transparent; text-align: left; }
 .saved-directory:hover, .saved-directory[aria-current="true"] { background: #eff7f1; }
 .saved-directory .thread-project-copy, .saved-directory .thread-project-name, .saved-directory .thread-project-path { display: block; }
@@ -477,9 +487,8 @@ main.chat-app[data-sidebar-collapsed="true"] .conversation-column { padding-left
 .directory-menu-item:hover:not(:disabled) { background: #fff0ed; }
 .directory-menu-item:disabled { cursor: not-allowed; opacity: .5; }
 .directory-menu-item svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-.thread-project { min-height: 0; border-radius: 13px; padding: 10px; background: linear-gradient(120deg, #eff7f1, #f7fbf8); }
-.thread-project-row { display: flex; align-items: center; gap: 8px; }
-.thread-project-row > svg { width: 17px; height: 17px; flex: 0 0 auto; fill: none; stroke: #26844c; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.thread-project { min-height: 0; border-radius: 13px; padding: 10px 10px 8px; background: linear-gradient(120deg, #eff7f1, #f7fbf8); }
+.thread-project-row { display: flex; align-items: center; gap: 8px; padding: 0 2px; }
 .thread-project-copy { min-width: 0; flex: 1; }
 .directory-collapse {
   width: 25px; height: 25px; display: grid; place-items: center; flex: 0 0 auto;
@@ -489,18 +498,23 @@ main.chat-app[data-sidebar-collapsed="true"] .conversation-column { padding-left
 .directory-collapse svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; transition: transform .16s ease; }
 .thread-project[data-collapsed="true"] .directory-collapse svg { transform: rotate(-90deg); }
 .thread-project[data-collapsed="true"] .thread-list,
-.thread-project[data-collapsed="true"] .thread-rail-status, .thread-rail-status:empty { display: none; }
-.thread-list { min-height: 0; flex: 1; display: grid; align-content: start; gap: 2px; overflow: auto; margin: 7px 0 0 26px; padding: 0 0 1px; }
-.thread-item { width: 100%; min-width: 0; display: block; position: relative; border: 0; border-radius: 9px; padding: 7px 8px 7px 28px; color: #47554d; background: transparent; text-align: left; }
-.thread-item::before { content: ""; position: absolute; top: 9px; left: 9px; width: 11px; height: 8px; border: 1.5px solid currentColor; border-radius: 3px; opacity: .72; }
-.thread-item::after { content: ""; position: absolute; top: 15px; left: 12px; width: 3px; height: 3px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(45deg); opacity: .72; }
+.thread-project[data-collapsed="true"] .thread-rail-status,
+.thread-project[data-collapsed="true"] .thread-expand-more,
+.thread-rail-status:empty { display: none; }
+.thread-list { min-height: 0; flex: 1; display: grid; align-content: start; gap: 2px; overflow: auto; margin: 8px 0 0; padding: 0 0 1px; }
+.thread-item { width: 100%; min-width: 0; display: block; position: relative; border: 0; border-radius: 9px; padding: 7px 9px; color: #47554d; background: transparent; text-align: left; }
 .thread-item:hover { color: #207445; background: #edf6f0; }
 .thread-item.active { color: #176c3b; background: #e4f1e7; font-weight: 680; }
 .thread-item-title { display: block; overflow: hidden; font-size: 10px; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }
 .thread-item-meta { display: block; overflow: hidden; margin-top: 2px; color: #9ba59e; font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
-.thread-rail-status { padding: 9px 8px; color: #98a39c; font-size: 10px; line-height: 1.5; }
-.thread-more { align-self: flex-start; border: 0; padding: 8px 8px 2px 34px; color: #6f8075; background: transparent; font-size: 10px; font-weight: 680; }
-.thread-more:hover { color: #207445; }
+.thread-rail-status { padding: 9px 4px; color: #98a39c; font-size: 10px; line-height: 1.5; }
+.thread-expand-more {
+  width: 100%; margin-top: 4px; border: 0; border-radius: 8px; padding: 6px 9px;
+  color: #52715d; background: transparent; text-align: left; font-size: 10px; font-weight: 650; cursor: pointer;
+  transition: background .15s ease, color .15s ease;
+}
+.thread-expand-more[hidden] { display: none; }
+.thread-expand-more:hover { color: #176c3b; background: #e4f1e7; }
 .chat-panel { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; border: 1px solid #e6e8ee; border-radius: 12px; background: #fff; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03); }
 .chat-panel-toolbar { flex: 0 0 auto; height: 0; display: flex; align-items: center; justify-content: flex-end; padding: 0; background: transparent; border: 0; position: relative; }
 .chat-panel-toolbar-right { position: fixed; top: 1px; right: 46px; z-index: 20; display: flex; align-items: center; gap: 6px; -webkit-app-region: no-drag; }
@@ -864,6 +878,10 @@ html[data-theme="dark"] .history-item-meta, html[data-theme="dark"] .bubble { co
 html[data-theme="dark"] .nav-item:hover, html[data-theme="dark"] .nav-item.active,
 html[data-theme="dark"] .thread-item:hover, html[data-theme="dark"] .thread-item.active,
 html[data-theme="dark"] .saved-directory:hover { color: #9ce0b8; background: #29443c; }
+html[data-theme="dark"] .thread-rail-head .directory-add { color: var(--muted); background: transparent; border-color: transparent; }
+html[data-theme="dark"] .thread-rail-head .directory-add:hover { color: #9ce0b8; background: #29443c; border-color: #36574c; }
+html[data-theme="dark"] .thread-expand-more { color: var(--muted); }
+html[data-theme="dark"] .thread-expand-more:hover { color: #9ce0b8; background: #29443c; }
 html[data-theme="dark"] .saved-directory-item.is-missing .thread-project-path { color: #e28b88; }
 html[data-theme="dark"] .side-nav .new-chat, html[data-theme="dark"] .working-directory-button, html[data-theme="dark"] .composer-icon-btn,
 html[data-theme="dark"] .settings-close, html[data-theme="dark"] .memory-close,
