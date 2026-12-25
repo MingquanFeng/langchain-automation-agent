@@ -3945,11 +3945,21 @@ newChatButton.addEventListener("click", () => {
   inlineTodoCards.clear();
   renderExecutionTodos([], 0);
   closePendingApprovals();
-  messages.innerHTML = `<div class="welcome" id="welcome"><img class="welcome-mark" src="./assets/automation-agent-logo.png" alt="" aria-hidden="true"><div class="welcome-copy"><h2>你好，我是阿序 <span aria-hidden="true">✦</span></h2><p>你的个人桌面 AI Agent，可以帮你处理本地文件、整理数据和生成通知。</p></div></div>`;
+  messages.innerHTML = `<div class="welcome" id="welcome"><img class="welcome-mark" src="./assets/automation-agent-logo.png" alt="" aria-hidden="true"><div class="welcome-copy"><h2>你好，我是阿序 <span aria-hidden="true">✦</span></h2></div></div>`;
   messages.classList.add("empty-state");
   setBusy(false);
   setTaskState("idle", "随时待命，开始你的任务吧。");
   input.focus();
+});
+
+document.getElementById("welcomePrompts")?.addEventListener("click", (event) => {
+  const chip = event.target.closest(".welcome-prompt-chip");
+  if (!chip || input.disabled) return;
+  const prompt = chip.dataset.prompt || "";
+  if (!prompt) return;
+  input.value = prompt;
+  input.focus();
+  input.setSelectionRange(prompt.length, prompt.length);
 });
 
 document.querySelectorAll(".nav-item[data-nav-target]").forEach((button) => {
@@ -4050,9 +4060,6 @@ sidebarSettingsButton.addEventListener("click", () => {
 settingsDialog.addEventListener("close", () => {
   sidebarSettingsButton.classList.remove("active");
   sidebarSettingsButton.removeAttribute("aria-current");
-  const homeButton = document.querySelector('[data-nav-target="chat"]');
-  homeButton.classList.add("active");
-  homeButton.setAttribute("aria-current", "page");
 });
 closeSettingsDialogButton.addEventListener("click", () => settingsDialog.close());
 themeSelect.addEventListener("change", () => {

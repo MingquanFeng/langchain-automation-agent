@@ -142,11 +142,17 @@ try:
         page.goto(f"{base_url}/workbench.html?service={urllib.parse.quote(base_url)}&token=smoke", wait_until="domcontentloaded")
         page.wait_for_selector("#messageInput", timeout=5000)
 
+        # 验证新会话空态快捷任务胶囊可见、点击可填入输入框，发消息后自动隐藏
+        assert page.locator("#welcomePrompts").is_visible(), "welcomePrompts should be visible in empty state"
+        page.locator(".welcome-prompt-chip").first.click()
+        assert len(page.locator("#messageInput").input_value().strip()) > 0, "clicking welcome chip should fill input"
+
         # 发送任务并走通 工具卡 -> 审批 -> 完成
         composer = page.locator("#messageInput")
         composer.fill("执行前端冒烟测试")
         composer.press("Enter")
         page.wait_for_selector("#approvalPanel:not([hidden])", timeout=3000)
+        assert not page.locator("#welcomePrompts").is_visible(), "welcomePrompts should hide after leaving empty state"
         page.locator("#approvalApproveButton, button:has-text('仅允许本次'), button:has-text('允许')").first.click()
         page.wait_for_function("() => document.body.innerText.includes('[未验证提醒]')", timeout=3000)
 

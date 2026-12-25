@@ -33,16 +33,9 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M14.5 4.5v15"/></svg>
     </button>
     <aside class="sidebar" aria-label="主导航">
-      <div class="sidebar-brand">
-        <img src="./assets/automation-agent-logo.png" alt="阿序标志">
-        <div><strong>阿序 · Axu</strong><span>个人桌面 AI Agent</span></div>
-      </div>
       <nav class="side-nav">
         <button class="nav-item new-chat" id="newChatButton" type="button" aria-label="新会话" title="新会话">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>新建会话</span><kbd>⌘ N</kbd>
-        </button>
-        <button class="nav-item active" type="button" data-nav-target="chat" aria-label="首页" title="首页" aria-current="page">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3.5 10 8.5-7 8.5 7v9.5a1 1 0 0 1-1 1h-15a1 1 0 0 1-1-1V10Z"/><path d="M9 20.5v-7h6v7"/></svg><span>首页</span>
         </button>
         <button class="nav-item" id="sidebarTasksButton" type="button" aria-label="定时任务" title="定时任务">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="m8 5 1-2M16 5l-1-2M8 12l2 2 5-5"/></svg><span>定时任务</span>
@@ -159,6 +152,12 @@
               </div>
             </div>
           </form>
+          <div class="welcome-prompts" id="welcomePrompts" aria-label="快捷任务示例">
+            <button type="button" class="welcome-prompt-chip" data-prompt="帮我创建一个每天早上 9 点执行的定时任务，汇总当前工作区的待办事项和最新改动。">定时汇总</button>
+            <button type="button" class="welcome-prompt-chip" data-prompt="帮我查看当前工作目录的文件结构，按类型整理归档建议并列出可以清理的冗余文件。">整理文件</button>
+            <button type="button" class="welcome-prompt-chip" data-prompt="帮我检索并总结以下主题的最新资料：">查网页</button>
+            <button type="button" class="welcome-prompt-chip" data-prompt="帮我写一个 Python 自动化脚本，实现以下需求：">写脚本</button>
+          </div>
         </div>
       </section>
     </section>
