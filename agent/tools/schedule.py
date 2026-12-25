@@ -73,6 +73,8 @@ def save_scheduled_task(
 ) -> str:
     """新建、修改、重命名或启停阿序的定时任务，并立即同步到调度器。
 
+    修改已有任务（如改时间、改指令、暂停/启用）也直接调用本工具并传入原任务名即可；
+    不存在 update_scheduled_task 工具。
     注意：allow_write 默认为 False（只读执行）。只有任务指令确实需要调用 notify 推送通知
     或写入工作区文件时，才应设为 True。
 

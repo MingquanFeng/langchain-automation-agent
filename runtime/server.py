@@ -35,6 +35,7 @@ from .routes_history import (
     router as history_router,
 )
 from .routes_memories import router as memories_router
+from .routes_models import router as models_router
 from .routes_tasks import (
     ScheduledTaskRequest,
     create_task,
@@ -535,6 +536,7 @@ def cleanup_old_runs_route(payload: dict[str, Any] = Body(...)) -> dict[str, Any
 
 
 app.include_router(tasks_router)
+app.include_router(models_router)
 app.include_router(memories_router)
 app.include_router(history_router)
 app.include_router(capabilities_router)

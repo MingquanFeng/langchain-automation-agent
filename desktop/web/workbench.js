@@ -2326,12 +2326,18 @@ function setBusy(busy) {
   document.querySelectorAll(".saved-directory, .directory-menu-trigger, .thread-item").forEach((item) => { item.disabled = busy; });
   pauseButton.classList.toggle("hidden", !busy);
   cancelButton.classList.toggle("hidden", !busy);
-  sendButton.textContent = busy ? "运行中…" : "发送 ↑";
+  sendButton.classList.toggle("hidden", busy);
+  if (executionModeSelect) executionModeSelect.classList.toggle("hidden", busy);
+  const modelBtn = document.querySelector("#modelSwitchButton");
+  if (modelBtn) modelBtn.disabled = busy;
+  if (busy) document.querySelector("#modelSwitchMenu")?.classList.add("hidden");
   sendButton.classList?.toggle?.("is-busy", busy);
   pauseButton.disabled = false;
-  pauseButton.textContent = "暂停";
+  pauseButton.title = "暂停";
+  pauseButton.setAttribute("aria-label", "暂停");
   cancelButton.disabled = false;
-  cancelButton.textContent = "取消";
+  cancelButton.title = "取消（Esc）";
+  cancelButton.setAttribute("aria-label", "取消");
 }
 
 function scrollToBottom() {
@@ -3758,6 +3764,7 @@ function connect() {
       setConnection("connected", "已连接");
       void loadSidebarThreads();
       void loadArtifacts();
+      void loadModelPresets();
       void recoverInterruptedRepairs();
       void restoreActiveBackgroundRuns(currentSocket);
       resolve(currentSocket);
@@ -3890,7 +3897,8 @@ pauseButton.addEventListener("click", () => {
   if (socket && socket.readyState === WebSocket.OPEN && activeRunId) {
     socket.send(JSON.stringify({ type: "pause", run_id: activeRunId }));
     pauseButton.disabled = true;
-    pauseButton.textContent = "正在暂停…";
+    pauseButton.title = "正在暂停…";
+    pauseButton.setAttribute("aria-label", "正在暂停…");
     finishCurrentTask("pausing", "已请求暂停，正在等待当前调用完成并在安全边界停下。");
   }
 });
@@ -3899,7 +3907,8 @@ cancelButton.addEventListener("click", () => {
   if (socket && socket.readyState === WebSocket.OPEN && activeRunId) {
     socket.send(JSON.stringify({ type: "cancel", run_id: activeRunId }));
     cancelButton.disabled = true;
-    cancelButton.textContent = "正在取消…";
+    cancelButton.title = "正在取消…";
+    cancelButton.setAttribute("aria-label", "正在取消…");
     closePendingApprovals();
     finishCurrentTask("cancelling", "已请求取消，正在等待当前调用退出；已完成的操作不会回滚。");
   }
@@ -4821,6 +4830,7 @@ async function downloadExportedLogs(format) {
 
 logSearchButton.addEventListener("click", () => { void runLogSearch(); });
 logSearchInput.addEventListener("keydown", (event) => {
+  if (event.isComposing || event.keyCode === 229) return;
   if (event.key === "Enter") {
     event.preventDefault();
     void runLogSearch();
@@ -5220,7 +5230,18 @@ workingDirectoryButton?.addEventListener("click", () => {
   else requestDirectory();
 });
 
+let inputComposing = false;
+let lastCompositionEndAt = 0;
+input.addEventListener("compositionstart", () => {
+  inputComposing = true;
+});
+input.addEventListener("compositionend", () => {
+  inputComposing = false;
+  lastCompositionEndAt = Date.now();
+});
 input.addEventListener("keydown", (event) => {
+  // WKWebView 中文输入法按回车上屏英文时，compositionend 可能早于 keydown 触发
+  if (event.isComposing || event.keyCode === 229 || inputComposing || Date.now() - lastCompositionEndAt < 50) return;
   if (event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();
     if (!sendButton.disabled) form.requestSubmit();
@@ -5252,6 +5273,10 @@ if (window.parent !== window) {
     }
     if (event.data?.type === "automation-agent.working-directory") {
       setWorkingDirectory(event.data.path, event.data.directories);
+      return;
+    }
+    if (event.data?.type === "automation-agent.model-presets-updated") {
+      void loadModelPresets();
       return;
     }
     if (event.data?.type !== "automation-agent.reconnect") return;
@@ -5704,4 +5729,114 @@ if (syncTaskReportButton) syncTaskReportButton.addEventListener("click", async (
     // 交付成功后保持按钮禁用避免重复提交；仅未交付且失败/异常时恢复可点击。
     syncTaskReportButton.disabled = delivered || latestSyncState === "delivered";
   }
+});
+
+// ==================== 模型预设与输入栏热切换 ====================
+const modelSwitchButton = $("#modelSwitchButton");
+const modelSwitchLabel = $("#modelSwitchLabel");
+const modelSwitchMenu = $("#modelSwitchMenu");
+
+let modelPresetsState = { active: { id: "", provider: "", model: "", base_url: "" }, items: [] };
+
+function closeModelSwitchMenu() {
+  if (!modelSwitchMenu || !modelSwitchButton) return;
+  modelSwitchMenu.classList.add("hidden");
+  modelSwitchButton.setAttribute("aria-expanded", "false");
+}
+
+function renderModelSwitchUI() {
+  if (!modelSwitchLabel || !modelSwitchMenu) return;
+  const active = modelPresetsState.active || {};
+  const activeItem = (modelPresetsState.items || []).find((it) => it.id && it.id === active.id);
+  modelSwitchLabel.textContent = activeItem?.label || active.model || "模型";
+  if (modelSwitchButton) {
+    modelSwitchButton.title = active.model ? `当前模型：${active.model}（${active.provider || ""}）` : "切换模型";
+  }
+  modelSwitchMenu.innerHTML = "";
+  for (const item of modelPresetsState.items || []) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "model-switch-option";
+    btn.setAttribute("role", "menuitemradio");
+    const isActive = item.id ? item.id === active.id : item.model === active.model && item.provider === active.provider;
+    btn.setAttribute("aria-checked", isActive ? "true" : "false");
+    const left = document.createElement("span");
+    left.textContent = item.label || item.model;
+    const right = document.createElement("span");
+    right.className = "model-switch-option-meta";
+    right.textContent = isActive ? "✓" : item.provider;
+    btn.append(left, right);
+    btn.addEventListener("click", async () => {
+      closeModelSwitchMenu();
+      if (isActive || !item.id) return;
+      await switchModelPreset(item.id);
+    });
+    modelSwitchMenu.append(btn);
+  }
+  const divider = document.createElement("div");
+  divider.className = "model-switch-divider";
+  const manageBtn = document.createElement("button");
+  manageBtn.type = "button";
+  manageBtn.className = "model-switch-option";
+  manageBtn.setAttribute("role", "menuitem");
+  manageBtn.textContent = "＋ 管理模型预设…";
+  manageBtn.addEventListener("click", () => {
+    closeModelSwitchMenu();
+    if (window.parent !== window) {
+      window.parent.postMessage({ type: "automation-agent.open-model-settings" }, window.location.origin);
+    }
+  });
+  modelSwitchMenu.append(divider, manageBtn);
+}
+
+async function loadModelPresets() {
+  try {
+    const resp = await serviceFetch("/model/presets");
+    if (!resp.ok) return;
+    const data = await resp.json();
+    modelPresetsState = {
+      active: data.active || { id: "", provider: "", model: "", base_url: "" },
+      items: Array.isArray(data.items) ? data.items : [],
+    };
+    renderModelSwitchUI();
+  } catch {
+    // 连接尚未就绪或离线时忽略
+  }
+}
+
+async function switchModelPreset(presetId) {
+  if (activeRunId) {
+    addNotice("当前有任务正在运行，请先完成或取消后再切换模型。", "warning");
+    return;
+  }
+  try {
+    const resp = await serviceFetch("/model/switch", {
+      method: "POST",
+      body: { preset_id: presetId },
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "切换失败");
+    await loadModelPresets();
+    addNotice(`已切换模型：${data.model}（${data.provider}）`);
+  } catch (err) {
+    addNotice(err.message || "切换模型失败", "error");
+  }
+}
+
+modelSwitchButton?.addEventListener("click", (event) => {
+  event.stopPropagation();
+  if (!modelSwitchMenu) return;
+  const isHidden = modelSwitchMenu.classList.contains("hidden");
+  if (isHidden) {
+    void loadModelPresets();
+    modelSwitchMenu.classList.remove("hidden");
+    modelSwitchButton.setAttribute("aria-expanded", "true");
+  } else {
+    closeModelSwitchMenu();
+  }
+});
+
+document.addEventListener("click", (event) => {
+  if (!modelSwitchMenu || modelSwitchMenu.classList.contains("hidden")) return;
+  if (!event.target.closest?.("#modelSwitcher")) closeModelSwitchMenu();
 });

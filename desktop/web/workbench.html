@@ -126,21 +126,33 @@
           <div class="composer-attachments" id="composerAttachments" hidden aria-label="待发送图片附件"></div>
           <form class="composer" id="chatForm">
             <input id="workspaceUploadInput" type="file" multiple hidden>
-            <button class="composer-icon-btn" id="workspaceUploadButton" type="button" aria-label="导入文件到当前工作区" title="导入文件到当前工作区（支持拖拽）">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
-            </button>
             <span class="working-directory-status" id="workingDirectoryAnnouncement" aria-live="polite"></span>
             <textarea id="messageInput" required rows="2" placeholder="输入你的任务…"></textarea>
-            <div class="composer-controls">
-              <select class="working-directory-button" id="executionModeSelect" aria-label="执行模式" title="选择执行模式">
-                <option value="standard" selected>标准模式</option>
-                <option value="readonly">只读模式</option>
-                <option value="strict">严格审批</option>
-                <option value="allow_all">完全允许</option>
-              </select>
-              <button class="pause-inline hidden" id="pauseButton" type="button">暂停</button>
-              <button class="cancel-inline hidden" id="cancelButton" type="button">取消</button>
-              <button class="send-button" id="sendButton" type="submit" aria-label="发送任务"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 3-7.5 18-3.8-7.7L2 9.5 21 3Z"/><path d="M9.7 13.3 21 3"/></svg></button>
+            <div class="composer-toolbar">
+              <div class="composer-toolbar-left">
+                <button class="composer-icon-btn" id="workspaceUploadButton" type="button" aria-label="导入文件到当前工作区" title="导入文件到当前工作区（支持拖拽）">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                </button>
+                <div class="model-switcher" id="modelSwitcher">
+                  <button class="model-switch-button" id="modelSwitchButton" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="切换模型" title="切换模型">
+                    <svg class="model-switch-spark" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5 14.3 9.7 21.5 12l-7.2 2.3L12 21.5l-2.3-7.2L2.5 12l7.2-2.3Z"/></svg>
+                    <span class="model-switch-label" id="modelSwitchLabel">模型</span>
+                    <svg class="model-switch-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                  </button>
+                  <div class="model-switch-menu hidden" id="modelSwitchMenu" role="menu" aria-label="模型预设列表"></div>
+                </div>
+              </div>
+              <div class="composer-controls">
+                <select class="working-directory-button" id="executionModeSelect" aria-label="执行模式" title="选择执行模式">
+                  <option value="standard" selected>标准模式</option>
+                  <option value="readonly">只读模式</option>
+                  <option value="strict">严格审批</option>
+                  <option value="allow_all">完全允许</option>
+                </select>
+                <button class="pause-inline hidden" id="pauseButton" type="button" aria-label="暂停" title="暂停"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="5" width="3.8" height="14" rx="1.2"/><rect x="13.7" y="5" width="3.8" height="14" rx="1.2"/></svg></button>
+                <button class="cancel-inline hidden" id="cancelButton" type="button" aria-label="取消" title="取消（Esc）"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="6.5" width="11" height="11" rx="2"/></svg></button>
+                <button class="send-button" id="sendButton" type="submit" aria-label="发送任务"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 3-7.5 18-3.8-7.7L2 9.5 21 3Z"/><path d="M9.7 13.3 21 3"/></svg></button>
+              </div>
             </div>
           </form>
         </div>

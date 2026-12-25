@@ -154,9 +154,57 @@
     .runtime-details { margin: 10px 0 0 !important; color: #667085; font-size: 11px !important; line-height: 1.65; overflow-wrap: anywhere; }
     .runtime-actions { display: flex; gap: 8px; margin-top: 10px; }
     .runtime-log { max-height: 220px; overflow: auto; margin: 10px 0 0; padding: 10px; border-radius: 7px; background: #101828; color: #e4e7ec; font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
-    .model-dialog { width: min(420px, calc(100vw - 32px)); border: 1px solid #e1e5ea; border-radius: 14px; padding: 0; color: #1d2939; box-shadow: 0 24px 80px #15223835; }
+    .model-dialog { width: min(580px, calc(100vw - 32px)); max-height: min(90vh, 860px); border: 1px solid #e1e5ea; border-radius: 14px; padding: 0; color: #1d2939; box-shadow: 0 24px 80px #15223835; }
     .model-dialog::backdrop { background: #15223870; backdrop-filter: blur(2px); }
-    .model-form { padding: 24px; }
+    .model-form { padding: 22px 24px; }
+    .provider-list { display: flex; flex-direction: column; gap: 10px; margin: 0 0 16px; }
+    .provider-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 12px; }
+    .provider-toolbar .model-slot-add { width: auto; height: 32px; padding: 0 12px; font-size: 12px; margin: 0; flex: 0 0 auto; }
+    .provider-toolbar-hint { font-size: 12px; color: #667085; }
+    .model-footer-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 12px; }
+    .fast-model-details { margin: 14px 0 0; padding: 10px 12px; border: 1px solid #e4e9f2; border-radius: 10px; background: #fafbfd; }
+    .fast-model-details summary { cursor: pointer; font-size: 12.5px; font-weight: 600; color: #475467; }
+    .fast-model-body { margin-top: 10px; display: grid; gap: 8px; }
+    .fast-model-save-row { display: flex; justify-content: flex-end; margin-top: 4px; }
+    .fast-model-save-row button { width: auto; height: 34px; margin: 0; padding: 0 16px; }
+    .provider-card { border: 1px solid #dfe5ef; border-radius: 11px; background: #fff; overflow: hidden; transition: border-color .15s, box-shadow .15s; }
+    .provider-card[data-expanded="true"] { border-color: #93b0f5; box-shadow: 0 4px 16px #2f58cf12; }
+    .provider-row-head { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 14px; border: 0; background: #fafbfd; color: #24324a; text-align: left; cursor: pointer; }
+    .provider-row-head:hover { background: #f2f6ff; }
+    .provider-card[data-expanded="true"] .provider-row-head { background: #eef3ff; border-bottom: 1px solid #dde6fa; }
+    .provider-row-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .provider-name { font-size: 13.5px; font-weight: 680; }
+    .provider-active-pill { border-radius: 999px; padding: 2px 7px; background: #2f58cf; color: #fff; font-size: 10px; font-weight: 650; }
+    .provider-row-right { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; font-size: 11.5px; color: #667085; }
+    .provider-chevron { font-size: 12px; color: #7a88a1; transition: transform .15s; }
+    .provider-card[data-expanded="true"] .provider-chevron { transform: rotate(90deg); }
+    .provider-body { display: flex; flex-direction: column; gap: 10px; padding: 14px; background: #fff; }
+    .provider-body[hidden] { display: none; }
+    .provider-field-row { display: flex; flex-direction: column; gap: 4px; }
+    .provider-field-row label { margin: 0; font-size: 11.5px; font-weight: 650; color: #475467; }
+    .provider-field-row input { width: 100%; height: 36px; margin: 0; border: 1px solid #d0d7e2; border-radius: 8px; padding: 0 10px; font: 12.5px ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .provider-key-row { display: flex; gap: 8px; align-items: center; }
+    .provider-key-row input { flex: 1; min-width: 0; }
+    .model-fetch-btn { height: 36px; padding: 0 12px; flex: 0 0 auto; border: 1px solid #c9d7f5; border-radius: 8px; background: #f2f6ff; color: #2f58cf; font-size: 12px; font-weight: 620; cursor: pointer; white-space: nowrap; }
+    .model-fetch-btn:hover:not(:disabled) { background: #e6eeff; }
+    .model-fetch-btn:disabled { opacity: 0.6; cursor: wait; }
+    .provider-slots-head { display: flex; align-items: center; justify-content: space-between; margin-top: 2px; }
+    .provider-slots-head span { font-size: 11.5px; font-weight: 650; color: #475467; }
+    .model-slot-add { border: 1px dashed #b7c6e4; border-radius: 7px; padding: 2px 8px; background: #f8faff; color: #2f58cf; font-size: 11px; font-weight: 620; cursor: pointer; }
+    .provider-slots-list { display: flex; flex-direction: column; gap: 6px; }
+    .provider-slot-item { display: flex; align-items: center; gap: 6px; }
+    .provider-slot-index { width: 42px; flex: 0 0 auto; font-size: 11px; color: #667085; }
+    .provider-slot-input { flex: 1; min-width: 0; height: 32px !important; margin: 0 !important; border: 1px solid #d4dbe7; border-radius: 7px; padding: 0 8px; font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .provider-slot-use { height: 30px; padding: 0 9px; flex: 0 0 auto; border: 1px solid #d0d7e2; border-radius: 7px; background: #fff; color: #344054; font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+    .provider-slot-use:hover:not(:disabled) { border-color: #2f58cf; color: #2f58cf; background: #f2f6ff; }
+    .provider-slot-use[data-current="true"] { border-color: #2f58cf; background: #2f58cf; color: #fff; }
+    .provider-slot-del { width: 26px; height: 30px; flex: 0 0 auto; border: 0; border-radius: 7px; background: transparent; color: #8a96aa; font-size: 15px; cursor: pointer; }
+    .provider-slot-del:hover { background: #fee4e2; color: #b42318; }
+    .model-fetched-chips { display: flex; flex-wrap: wrap; gap: 5px; max-height: 86px; overflow: auto; padding-top: 2px; }
+    .model-fetched-chip { border: 1px solid #dbe3f2; border-radius: 999px; padding: 2px 8px; background: #f7f9fe; color: #36455f; font-size: 11px; cursor: pointer; }
+    .model-fetched-chip:hover { background: #eaf0ff; border-color: #a8bdef; color: #244ed0; }
+    .provider-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px; border-top: 1px solid #eef2f7; }
+    .provider-actions button { height: 34px; padding: 0 14px; font-size: 12px; width: auto; margin: 0; }
     .dialog-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
     .dialog-heading h1 { margin: 0; font-size: 19px; letter-spacing: -.02em; }
     .dialog-close { width: 30px; height: 30px; border: 0; border-radius: 6px; background: transparent; color: #667085; cursor: pointer; font-size: 20px; line-height: 1; }
@@ -264,33 +312,47 @@
       <div class="dialog-heading">
         <div>
           <h1 id="modelTitle">配置模型</h1>
-          <p class="model-description">配置模型供应商、名称、服务地址与凭证。</p>
+          <p class="model-description" id="modelSubtitle">仅显示已配置的厂商；同厂商共用 Base URL 与 API Key。</p>
         </div>
         <button class="dialog-close" id="closeModelDialog" type="button" aria-label="关闭">×</button>
       </div>
-      <label for="modelProvider">供应商</label>
-      <select id="modelProvider"><option value="openai">OpenAI 兼容接口</option><option value="deepseek">DeepSeek</option><option value="stepfun">阶跃星辰（StepFun）</option><option value="mimo">小米 MiMo</option></select>
-      <label for="modelName">模型名</label>
-      <input id="modelName" type="text" autocomplete="off" spellcheck="false" maxlength="128" required>
-      <label for="modelBaseUrl">Base URL（供应商默认地址可留空）</label>
-      <input id="modelBaseUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://api.example.com/v1">
-      <label for="modelApiKey">API Key</label>
-      <input id="modelApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="已保存的 Key 不会回显">
-      <details id="fastModelDetails" style="margin: 10px 0 12px;">
-        <summary style="cursor: pointer; font-size: 13px; color: var(--muted);">可选：快模型路由（FAST_MODEL，用于探索/摘要/审查）</summary>
-        <div style="margin-top: 8px; display: grid; gap: 6px;">
-          <label for="fastModelProvider">快模型供应商</label>
-          <select id="fastModelProvider"><option value="">继承主模型供应商</option><option value="openai">OpenAI 兼容接口</option><option value="deepseek">DeepSeek</option><option value="stepfun">阶跃星辰（StepFun）</option><option value="mimo">小米 MiMo</option></select>
-          <label for="fastModelName">快模型名（留空则禁用快模型，回退主模型）</label>
-          <input id="fastModelName" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="例如 deepseek-chat">
-          <label for="fastModelBaseUrl">快模型 Base URL（留空则继承主模型或默认地址）</label>
-          <input id="fastModelBaseUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://api.example.com/v1">
+      <div id="configuredProvidersView">
+        <div class="provider-toolbar">
+          <span class="provider-toolbar-hint">已配置厂商</span>
+          <button class="model-slot-add" id="openProviderPickerButton" type="button">＋ 添加厂商</button>
         </div>
-      </details>
-      <button class="primary-button" id="saveModelKey" type="submit">保存模型配置</button>
-      <button class="secondary-button" id="testModel" type="button">测试当前运行模型</button>
+        <div class="provider-list" id="providerList" aria-label="已配置模型厂商"></div>
+        <details id="fastModelDetails" class="fast-model-details">
+          <summary>可选：快模型路由（FAST_MODEL，用于探索/摘要/审查）</summary>
+          <div class="fast-model-body">
+            <label for="fastModelProvider">快模型供应商</label>
+            <select id="fastModelProvider"><option value="">继承主模型供应商</option><option value="openai">OpenAI 兼容接口</option><option value="deepseek">DeepSeek</option><option value="stepfun">阶跃星辰（StepFun）</option><option value="mimo">小米 MiMo</option></select>
+            <label for="fastModelName">快模型名（留空则禁用快模型，回退主模型）</label>
+            <input id="fastModelName" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="例如 deepseek-chat">
+            <label for="fastModelBaseUrl">快模型 Base URL（留空则继承主模型或默认地址）</label>
+            <input id="fastModelBaseUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://api.example.com/v1">
+            <div class="fast-model-save-row">
+              <button class="primary-button" id="saveModelKey" type="submit">保存快模型设置</button>
+            </div>
+          </div>
+        </details>
+        <div class="model-footer-actions">
+          <button class="secondary-button" id="testModel" type="button" style="width:auto;margin:0;height:36px;padding:0 14px;">测试当前运行模型</button>
+        </div>
+      </div>
+      <div id="providerPickerView" hidden>
+        <div class="provider-toolbar">
+          <button class="model-slot-add" id="backToConfiguredButton" type="button">← 返回已配置</button>
+          <span class="provider-toolbar-hint">点击厂商添加到配置列表</span>
+        </div>
+        <div class="provider-list" id="providerPickerList" aria-label="全部可选厂商"></div>
+      </div>
+      <input id="modelProvider" type="hidden" value="deepseek">
+      <input id="modelName" type="hidden" value="">
+      <input id="modelBaseUrl" type="hidden" value="">
+      <input id="modelApiKey" type="hidden" value="">
       <p class="model-status" id="modelStatus" role="status" aria-live="polite"></p>
-      <p class="model-note">Key 留空可保留已有凭证；切换供应商或地址时需输入新 Key。保存后重启应用，再测试当前运行模型。</p>
+      <p class="model-note">展开厂商后点击「拉取模型」，会自动填充最新 3 个模型到卡槽；保存后可在输入栏下拉一键热切换。</p>
     </form>
   </dialog>
   <dialog class="desktop-settings-dialog" id="desktopSettingsDialog" aria-labelledby="desktopSettingsTitle">
@@ -336,6 +398,408 @@
     const modelName = $("#modelName");
     const modelBaseUrl = $("#modelBaseUrl");
     const modelApiKey = $("#modelApiKey");
+    const providerListEl = $("#providerList");
+    const configuredProvidersView = $("#configuredProvidersView");
+    const providerPickerView = $("#providerPickerView");
+    const providerPickerListEl = $("#providerPickerList");
+    const openProviderPickerButton = $("#openProviderPickerButton");
+    const backToConfiguredButton = $("#backToConfiguredButton");
+    const modelSubtitle = $("#modelSubtitle");
+    const modelTitle = $("#modelTitle");
+    let providerEntries = [];
+    let addedProviders = new Set();
+    let activeModelInfo = { provider: "", model: "", base_url: "" };
+    let expandedProvider = "";
+    const providerDrafts = {};
+    const providerFetchedModels = {};
+
+    function showModelDialogView(view) {
+      const picking = view === "picker";
+      if (configuredProvidersView) configuredProvidersView.hidden = picking;
+      if (providerPickerView) providerPickerView.hidden = !picking;
+      if (modelTitle) modelTitle.textContent = picking ? "选择模型厂商" : "配置模型";
+      if (modelSubtitle) {
+        modelSubtitle.textContent = picking
+          ? "选择一个厂商加入配置页，然后填写共用 Key 并拉取最新模型。"
+          : "仅显示已配置的厂商；同厂商共用 Base URL 与 API Key。";
+      }
+      if (picking) renderProviderPicker();
+    }
+
+    function renderProviderPicker() {
+      if (!providerPickerListEl) return;
+      providerPickerListEl.innerHTML = "";
+      for (const entry of providerEntries) {
+        const isConfigured = Boolean(entry.configured || addedProviders.has(entry.provider));
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "provider-row-head";
+        btn.style.cssText = "border:1px solid #dfe5ef;border-radius:10px;background:#fafbfd;";
+        const left = document.createElement("div");
+        left.className = "provider-row-left";
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "provider-name";
+        nameSpan.textContent = entry.name;
+        left.append(nameSpan);
+        const right = document.createElement("div");
+        right.className = "provider-row-right";
+        right.textContent = isConfigured ? "已添加 · 点击编辑 ▸" : "添加 ▸";
+        btn.append(left, right);
+        btn.addEventListener("click", () => {
+          addedProviders.add(entry.provider);
+          expandedProvider = entry.provider;
+          showModelDialogView("configured");
+          renderProviderList();
+        });
+        providerPickerListEl.append(btn);
+      }
+    }
+
+    openProviderPickerButton?.addEventListener("click", () => showModelDialogView("picker"));
+    backToConfiguredButton?.addEventListener("click", () => showModelDialogView("configured"));
+
+    function notifyFrameModelPresetsUpdated() {
+      if (!frameLoaded) return;
+      frame.contentWindow?.postMessage({ type: "automation-agent.model-presets-updated" }, window.location.origin);
+    }
+
+    function getDraft(entry) {
+      if (!providerDrafts[entry.provider]) {
+        const models = Array.isArray(entry.models) ? [...entry.models] : [];
+        while (models.length < 3) models.push("");
+        providerDrafts[entry.provider] = {
+          base_url: entry.base_url || "",
+          api_key: "",
+          models,
+        };
+      }
+      return providerDrafts[entry.provider];
+    }
+
+    async function saveProviderConfig(entry) {
+      if (!managedRuntime?.origin || !managedRuntime?.token) return null;
+      const draft = getDraft(entry);
+      const resp = await fetch(`${managedRuntime.origin}/model/providers/${encodeURIComponent(entry.provider)}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${managedRuntime.token}`,
+        },
+        body: JSON.stringify({
+          base_url: draft.base_url.trim(),
+          api_key: draft.api_key.trim(),
+          models: draft.models.map((m) => String(m || "").trim()).filter(Boolean),
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || "保存厂商配置失败");
+      draft.api_key = "";
+      entry.base_url = data.base_url;
+      entry.has_api_key = data.has_api_key;
+      entry.models = data.models;
+      notifyFrameModelPresetsUpdated();
+      return data;
+    }
+
+    async function activateProviderModel(entry, modelId) {
+      const cleanModel = String(modelId || "").trim();
+      if (!cleanModel) {
+        setModelStatus("error", "请先填写或拉取选择模型名。");
+        return;
+      }
+      try {
+        const saved = await saveProviderConfig(entry);
+        const switchResp = await fetch(`${managedRuntime.origin}/model/switch`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${managedRuntime.token}`,
+          },
+          body: JSON.stringify({
+            provider: entry.provider,
+            model: cleanModel,
+            base_url: saved?.base_url ?? entry.base_url ?? "",
+          }),
+        });
+        const switchData = await switchResp.json();
+        if (!switchResp.ok) throw new Error(switchData.detail || "切换模型失败");
+        activeModelInfo = { provider: switchData.provider, model: switchData.model, base_url: switchData.base_url || "" };
+        modelProvider.value = switchData.provider;
+        modelName.value = switchData.model;
+        modelBaseUrl.value = switchData.base_url || "";
+        notifyFrameModelPresetsUpdated();
+        renderProviderList();
+        setModelStatus("saved", `已设为当前模型：${switchData.model}（${entry.name}）`);
+      } catch (err) {
+        setModelStatus("error", err.message || "切换失败");
+      }
+    }
+
+    function renderProviderList() {
+      if (!providerListEl) return;
+      providerListEl.innerHTML = "";
+      const visibleEntries = providerEntries.filter(
+        (entry) => entry.configured || addedProviders.has(entry.provider) || entry.provider === expandedProvider
+      );
+      if (visibleEntries.length === 0) {
+        const empty = document.createElement("div");
+        empty.style.cssText = "padding:18px 14px;border:1px dashed #d5dde9;border-radius:10px;text-align:center;color:#667085;font-size:12.5px;";
+        empty.textContent = "尚未配置任何模型厂商，请点击右上角「＋ 添加厂商」。";
+        providerListEl.append(empty);
+        return;
+      }
+      for (const entry of visibleEntries) {
+        const draft = getDraft(entry);
+        const isExpanded = expandedProvider === entry.provider;
+        const isActiveProv = activeModelInfo.provider === entry.provider;
+        const cardEl = document.createElement("div");
+        cardEl.className = "provider-card";
+        cardEl.dataset.expanded = String(isExpanded);
+
+        const headBtn = document.createElement("button");
+        headBtn.type = "button";
+        headBtn.className = "provider-row-head";
+        const left = document.createElement("div");
+        left.className = "provider-row-left";
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "provider-name";
+        nameSpan.textContent = entry.name;
+        left.append(nameSpan);
+        if (isActiveProv) {
+          const pill = document.createElement("span");
+          pill.className = "provider-active-pill";
+          pill.textContent = "当前";
+          left.append(pill);
+        }
+        const right = document.createElement("div");
+        right.className = "provider-row-right";
+        const count = (entry.models || []).filter(Boolean).length;
+        const meta = document.createElement("span");
+        meta.textContent = `${entry.has_api_key ? "已配 Key" : "未配 Key"}${count ? ` · ${count} 模型` : ""}`;
+        const chev = document.createElement("span");
+        chev.className = "provider-chevron";
+        chev.textContent = "▸";
+        right.append(meta, chev);
+        headBtn.append(left, right);
+        headBtn.addEventListener("click", () => {
+          expandedProvider = isExpanded ? "" : entry.provider;
+          renderProviderList();
+        });
+
+        const body = document.createElement("div");
+        body.className = "provider-body";
+        body.hidden = !isExpanded;
+
+        // 共用 Base URL
+        const urlWrap = document.createElement("div");
+        urlWrap.className = "provider-field-row";
+        const urlLabel = document.createElement("label");
+        urlLabel.textContent = "共用 Base URL（留空使用官方默认）";
+        const urlInput = document.createElement("input");
+        urlInput.type = "url";
+        urlInput.value = draft.base_url;
+        urlInput.placeholder = entry.default_base_url || "https://api.example.com/v1";
+        urlInput.addEventListener("input", () => { draft.base_url = urlInput.value; });
+        urlWrap.append(urlLabel, urlInput);
+
+        // 共用 API Key + 拉取按钮
+        const keyWrap = document.createElement("div");
+        keyWrap.className = "provider-field-row";
+        const keyLabel = document.createElement("label");
+        keyLabel.textContent = "共用 API Key";
+        const keyRow = document.createElement("div");
+        keyRow.className = "provider-key-row";
+        const keyInput = document.createElement("input");
+        keyInput.type = "password";
+        keyInput.autocomplete = "off";
+        keyInput.value = draft.api_key;
+        keyInput.placeholder = entry.has_api_key ? "已保存；留空保留" : "输入 API Key";
+        keyInput.addEventListener("input", () => { draft.api_key = keyInput.value; });
+        const fetchBtn = document.createElement("button");
+        fetchBtn.type = "button";
+        fetchBtn.className = "model-fetch-btn";
+        fetchBtn.textContent = "拉取模型";
+        fetchBtn.addEventListener("click", async () => {
+          if (!managedRuntime?.origin || !managedRuntime?.token) {
+            setModelStatus("error", "本机 Agent 服务尚未就绪，无法拉取模型。");
+            return;
+          }
+          fetchBtn.disabled = true;
+          fetchBtn.textContent = "拉取中…";
+          setModelStatus("", `正在从 ${entry.name} 拉取最新模型…`);
+          try {
+            const resp = await fetch(`${managedRuntime.origin}/model/fetch`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${managedRuntime.token}`,
+              },
+              body: JSON.stringify({
+                provider: entry.provider,
+                base_url: draft.base_url.trim(),
+                api_key: draft.api_key.trim(),
+              }),
+            });
+            const data = await resp.json();
+            if (!resp.ok) throw new Error(data.detail || "拉取模型失败");
+            const models = Array.isArray(data.models) ? data.models : [];
+            const latest3 = Array.isArray(data.latest_models) && data.latest_models.length
+              ? data.latest_models.slice(0, 3)
+              : models.slice(0, 3);
+            providerFetchedModels[entry.provider] = models;
+            // 三个卡槽永远保持为最新拉取到的前 3 个对话模型，并自动保存
+            if (latest3.length > 0) {
+              draft.models = [...latest3];
+              while (draft.models.length < 3) draft.models.push("");
+              await saveProviderConfig(entry);
+            }
+            renderProviderList();
+            setModelStatus(
+              "saved",
+              latest3.length
+                ? `已拉取 ${models.length} 个模型，3 个卡槽已自动更新为最新对话模型并保存。`
+                : "厂商未返回任何可用模型。"
+            );
+          } catch (err) {
+            setModelStatus("error", err.message || "拉取模型失败。");
+          } finally {
+            fetchBtn.disabled = false;
+            fetchBtn.textContent = "拉取模型";
+          }
+        });
+        keyRow.append(keyInput, fetchBtn);
+        keyWrap.append(keyLabel, keyRow);
+
+        // 模型卡槽列表
+        const slotsHead = document.createElement("div");
+        slotsHead.className = "provider-slots-head";
+        const slotsTitle = document.createElement("span");
+        slotsTitle.textContent = "最新 3 个对话模型卡槽（拉取后自动刷新）";
+        const addSlotBtn = document.createElement("button");
+        addSlotBtn.type = "button";
+        addSlotBtn.className = "model-slot-add";
+        addSlotBtn.textContent = "＋ 新增卡槽";
+        addSlotBtn.addEventListener("click", () => {
+          draft.models.push("");
+          renderProviderList();
+        });
+        slotsHead.append(slotsTitle, addSlotBtn);
+
+        const slotsList = document.createElement("div");
+        slotsList.className = "provider-slots-list";
+        draft.models.forEach((mVal, idx) => {
+          const row = document.createElement("div");
+          row.className = "provider-slot-item";
+          const idxLabel = document.createElement("span");
+          idxLabel.className = "provider-slot-index";
+          idxLabel.textContent = idx < 3 ? `最新 ${idx + 1}` : `扩展 ${idx - 2}`;
+          const mInput = document.createElement("input");
+          mInput.type = "text";
+          mInput.className = "provider-slot-input";
+          mInput.value = mVal;
+          mInput.placeholder = "输入模型名或点击下方标签填入";
+          mInput.addEventListener("input", () => { draft.models[idx] = mInput.value; });
+          const isCur = Boolean(mVal && activeModelInfo.provider === entry.provider && activeModelInfo.model === mVal.trim());
+          const useBtn = document.createElement("button");
+          useBtn.type = "button";
+          useBtn.className = "provider-slot-use";
+          useBtn.dataset.current = String(isCur);
+          useBtn.textContent = isCur ? "● 当前" : "设为当前";
+          useBtn.disabled = isCur;
+          useBtn.addEventListener("click", () => void activateProviderModel(entry, mInput.value));
+          row.append(idxLabel, mInput, useBtn);
+          if (draft.models.length > 1) {
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "provider-slot-del";
+            delBtn.textContent = "×";
+            delBtn.title = "移除此卡槽";
+            delBtn.addEventListener("click", () => {
+              draft.models.splice(idx, 1);
+              renderProviderList();
+            });
+            row.append(delBtn);
+          }
+          slotsList.append(row);
+        });
+
+        body.append(urlWrap, keyWrap, slotsHead, slotsList);
+
+        // 其他拉取到的模型标签（点击追加到空卡槽或新卡槽）
+        const fetched = providerFetchedModels[entry.provider] || [];
+        if (fetched.length > 3) {
+          const chipBox = document.createElement("div");
+          chipBox.className = "model-fetched-chips";
+          for (const mid of fetched.slice(3)) {
+            const chip = document.createElement("button");
+            chip.type = "button";
+            chip.className = "model-fetched-chip";
+            chip.textContent = `+ ${mid}`;
+            chip.title = "点击加入卡槽";
+            chip.addEventListener("click", () => {
+              if (draft.models.includes(mid)) return;
+              const emptyIdx = draft.models.findIndex((x) => !String(x || "").trim());
+              if (emptyIdx >= 0) draft.models[emptyIdx] = mid;
+              else draft.models.push(mid);
+              renderProviderList();
+            });
+            chipBox.append(chip);
+          }
+          body.append(chipBox);
+        }
+
+        const actions = document.createElement("div");
+        actions.className = "provider-actions";
+        const saveBtn = document.createElement("button");
+        saveBtn.type = "button";
+        saveBtn.className = "primary-button";
+        saveBtn.textContent = "保存配置";
+        saveBtn.addEventListener("click", async () => {
+          saveBtn.disabled = true;
+          saveBtn.textContent = "保存中…";
+          try {
+            await saveProviderConfig(entry);
+            renderProviderList();
+            setModelStatus("saved", `已保存「${entry.name}」的共用配置和 ${(entry.models || []).length} 个模型卡槽。`);
+          } catch (err) {
+            setModelStatus("error", err.message || "保存失败");
+          } finally {
+            saveBtn.disabled = false;
+            saveBtn.textContent = "保存配置";
+          }
+        });
+        actions.append(saveBtn);
+        body.append(actions);
+
+        cardEl.append(headBtn, body);
+        providerListEl.append(cardEl);
+      }
+    }
+
+    async function loadSlotsFromRuntime() {
+      if (!managedRuntime?.origin || !managedRuntime?.token) return;
+      try {
+        const resp = await fetch(`${managedRuntime.origin}/model/providers`, {
+          cache: "no-store",
+          headers: { Authorization: `Bearer ${managedRuntime.token}` },
+        });
+        if (!resp.ok) throw new Error();
+        const data = await resp.json();
+        activeModelInfo = data.active || { provider: "", model: "", base_url: "" };
+        providerEntries = Array.isArray(data.providers) ? data.providers : [];
+        // 重置草稿缓存以反映最新已保存状态
+        for (const key of Object.keys(providerDrafts)) delete providerDrafts[key];
+        addedProviders = new Set();
+        const firstConfigured = providerEntries.find((e) => e.configured);
+        if (!expandedProvider) {
+          expandedProvider = activeModelInfo.provider || firstConfigured?.provider || "";
+        }
+        showModelDialogView("configured");
+        renderProviderList();
+      } catch {
+        setModelStatus("error", "无法读取厂商模型列表，请检查本机服务状态。");
+      }
+    }
     const fastModelDetails = $("#fastModelDetails");
     const fastModelProvider = $("#fastModelProvider");
     const fastModelName = $("#fastModelName");
@@ -505,22 +969,21 @@
       if (!nativeInvoke) return;
       setModelStatus("", "");
       modelApiKey.value = "";
+      expandedProvider = "";
       modelDialog.showModal();
       try {
         const settings = await nativeInvoke("get_model_settings");
-        modelProvider.value = settings.provider;
-        modelName.value = settings.model;
-        modelBaseUrl.value = settings.baseUrl;
-        applyProviderDefaults(settings.provider);
-        modelApiKey.placeholder = settings.hasApiKey ? "已保存；留空则保留" : "输入 API Key";
+        modelProvider.value = settings.provider || "deepseek";
+        modelName.value = settings.model || "";
+        modelBaseUrl.value = settings.baseUrl || "";
         fastModelProvider.value = settings.fastProvider || "";
         fastModelName.value = settings.fastModel || "";
         fastModelBaseUrl.value = settings.fastBaseUrl || "";
         if (fastModelDetails) fastModelDetails.open = Boolean(settings.fastModel);
-        modelName.focus();
       } catch {
         setModelStatus("error", "无法读取模型设置，请检查本机配置文件。");
       }
+      await loadSlotsFromRuntime();
     }
 
     function showSettings(open) {
@@ -709,9 +1172,6 @@
     });
 
     closeModelDialog.addEventListener("click", () => modelDialog.close());
-    modelProvider.addEventListener("change", () => {
-      applyProviderDefaults(modelProvider.value, { resetValues: true });
-    });
     modelDialog.addEventListener("close", () => {
       modelApiKey.value = "";
       modelProbeController?.abort();
@@ -719,47 +1179,40 @@
 
     modelForm.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const apiKey = modelApiKey.value.trim();
       if (!nativeInvoke) {
         setModelStatus("error", "请在桌面应用中配置模型。");
         return;
       }
-
       saveModelKeyButton.disabled = true;
       saveModelKeyButton.textContent = "正在保存…";
       try {
         await nativeInvoke("save_model_settings", {
-          provider: modelProvider.value, model: modelName.value,
-          baseUrl: modelBaseUrl.value, apiKey,
+          provider: modelProvider.value,
+          model: modelName.value,
+          baseUrl: modelBaseUrl.value,
+          apiKey: "",
           fastProvider: fastModelProvider.value,
           fastModel: fastModelName.value,
           fastBaseUrl: fastModelBaseUrl.value,
         });
-        modelApiKey.value = "";
         if (managedRuntime?.origin && managedRuntime?.token) {
-          try {
-            const reloadResp = await fetch(`${managedRuntime.origin}/model/reload`, {
-              method: "POST", cache: "no-store",
-              headers: { Authorization: `Bearer ${managedRuntime.token}` },
-            });
-            if (reloadResp.ok) {
-              setModelStatus("saved", "已保存并热切换生效，可直接点击测试按钮验证。");
-            } else if (reloadResp.status === 409) {
-              setModelStatus("saved", "已保存；当前有任务正在运行，将在空闲或重启后生效。");
-            } else {
-              setModelStatus("saved", "已保存。重启桌面应用后，新配置生效；测试按钮检查当前运行配置。");
-            }
-          } catch {
-            setModelStatus("saved", "已保存。重启桌面应用后，新配置生效；测试按钮检查当前运行配置。");
-          }
+          const reloadResp = await fetch(`${managedRuntime.origin}/model/reload`, {
+            method: "POST",
+            cache: "no-store",
+            headers: { Authorization: `Bearer ${managedRuntime.token}` },
+          });
+          setModelStatus(
+            "saved",
+            reloadResp.ok ? "快模型设置已保存并生效。" : "快模型设置已保存，将在空闲或重启后生效。"
+          );
         } else {
-          setModelStatus("saved", "已保存。重启桌面应用后，新配置生效；测试按钮检查当前运行配置。");
+          setModelStatus("saved", "快模型设置已保存，重启应用后生效。");
         }
       } catch (error) {
         setModelStatus("error", `保存失败：${error.message || error}`);
       } finally {
         saveModelKeyButton.disabled = false;
-        saveModelKeyButton.textContent = "保存模型配置";
+        saveModelKeyButton.textContent = "保存快模型设置";
       }
     });
 
