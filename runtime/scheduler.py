@@ -234,6 +234,7 @@ def _execute(task: ScheduledTask, *, workspace: str | None = None) -> None:
                 task_name=task.name,
                 trigger="schedule",
                 allow_write=task.allow_write,
+                allow_external_read=task.allow_external_read,
                 # 每次触发新开独立会话，避免定时任务长期复用同一 thread 导致历史消息与上下文无限膨胀。
                 thread_id=f"cron-{task.name}-{uuid.uuid4().hex[:8]}",
                 workspace=workspace,

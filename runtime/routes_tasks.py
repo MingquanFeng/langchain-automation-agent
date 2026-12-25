@@ -21,6 +21,7 @@ class ScheduledTaskRequest(BaseModel):
     cron: str = Field(..., description="cron 表达式，如 '0 9 * * *'")
     instruction: str
     allow_write: bool = False
+    allow_external_read: bool = False
     enabled: bool = True
 
 
@@ -33,6 +34,7 @@ def list_scheduled_tasks() -> list[dict]:
             "cron": t.cron,
             "instruction": t.instruction,
             "allow_write": t.allow_write,
+            "allow_external_read": t.allow_external_read,
             "enabled": t.enabled,
         }
         for t in all_tasks()
@@ -93,6 +95,7 @@ def create_task(req: ScheduledTaskRequest, request: Request) -> dict:
         cron=req.cron,
         instruction=req.instruction,
         allow_write=req.allow_write,
+        allow_external_read=req.allow_external_read,
         enabled=req.enabled,
     )
     server_mod.add_task(task)
@@ -121,6 +124,7 @@ def update_task(name: str, req: ScheduledTaskRequest, request: Request) -> dict:
         cron=req.cron,
         instruction=req.instruction,
         allow_write=req.allow_write,
+        allow_external_read=req.allow_external_read,
         enabled=req.enabled,
     )
     if req.name != name:

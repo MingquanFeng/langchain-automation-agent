@@ -248,6 +248,7 @@ def _default_tasks() -> list[dict]:
             "cron": "0 9 * * *",
             "instruction": "整理每日摘要",
             "allow_write": False,
+            "allow_external_read": False,
             "enabled": True,
         },
         {
@@ -255,6 +256,7 @@ def _default_tasks() -> list[dict]:
             "cron": "0 18 * * *",
             "instruction": "检查工作目录",
             "allow_write": True,
+            "allow_external_read": False,
             "enabled": False,
         },
     ]

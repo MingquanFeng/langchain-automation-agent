@@ -175,3 +175,42 @@ def test_tool_profile_mounts_schedule_tools_on_hint():
     _, ro_tools = _select_run_tool_profile("帮我每天定时汇总待办", ctx_ro)
     assert "list_scheduled_tasks" in ro_tools
     assert "save_scheduled_task" not in ro_tools
+
+
+def test_scheduled_task_allow_external_read_permission(isolated_task_registry, monkeypatch):
+    """定时任务显式开启 allow_external_read 后放行联网只读工具，但不放行命令执行。"""
+    import json
+    from agent.tools.risk import decide_tool_permission
+    from agent.tools.schedule import save_scheduled_task, update_scheduled_task
+    from runtime import scheduler as scheduler_mod
+    from runtime.tasks import all_tasks
+
+    assert decide_tool_permission("fetch_web_page", allow_write=False, allow_external_read=False) == "require_approval"
+    assert decide_tool_permission("fetch_web_page", allow_write=False, allow_external_read=True) == "allow"
+    assert decide_tool_permission("web_search", allow_write=False, allow_external_read=True) == "allow"
+    assert decide_tool_permission("run_command", allow_write=False, allow_external_read=True) == "require_approval"
+
+    saved = json.loads(save_scheduled_task.invoke({
+        "name": "热榜抓取",
+        "cron": "0 8 * * *",
+        "instruction": "抓取 GitHub Trending",
+        "allow_write": False,
+        "allow_external_read": True,
+    }))
+    assert saved["allow_external_read"] is True
+
+    updated = json.loads(update_scheduled_task.invoke({"name": "热榜抓取", "allow_write": True}))
+    assert updated["allow_write"] is True
+    assert updated["allow_external_read"] is True
+
+    seen = {}
+
+    def fake_run_task(**kwargs):
+        seen.update(kwargs)
+        return {"output": "ok"}
+
+    monkeypatch.setattr(scheduler_mod, "run_task", fake_run_task)
+    task = next(t for t in all_tasks() if t.name == "热榜抓取")
+    scheduler_mod._execute(task)
+    assert seen["allow_external_read"] is True
+    assert seen["allow_write"] is True

@@ -1212,6 +1212,7 @@ class AgentContext:
     # 保留原代码默认值 True。
     # 无人值守场景建议考虑默认 False。
     allow_write: bool = True
+    allow_external_read: bool = False
     execution_mode: ExecutionMode = "standard"
 
     # WebSocket 交互任务提供的单次工具授权回调。

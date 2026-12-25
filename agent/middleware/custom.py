@@ -169,6 +169,7 @@ class TaskGateMiddleware(AgentMiddleware):
             decision = decide_tool_permission(
                 tc.get("name"),
                 allow_write=ctx.allow_write,
+                allow_external_read=getattr(ctx, "allow_external_read", False),
                 execution_mode=getattr(ctx, "execution_mode", "standard"),
                 has_active_plan=has_active_plan,
                 has_plan_authorization=has_plan_auth,

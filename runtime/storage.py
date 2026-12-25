@@ -187,10 +187,19 @@ class RuntimeStore:
                         cron TEXT NOT NULL,
                         instruction TEXT NOT NULL,
                         allow_write INTEGER NOT NULL,
+                        allow_external_read INTEGER NOT NULL DEFAULT 0,
                         enabled INTEGER NOT NULL
                     )
                     """
                 )
+                task_columns = {
+                    row["name"]
+                    for row in connection.execute("PRAGMA table_info(scheduled_tasks)")
+                }
+                if "allow_external_read" not in task_columns:
+                    connection.execute(
+                        "ALTER TABLE scheduled_tasks ADD COLUMN allow_external_read INTEGER NOT NULL DEFAULT 0"
+                    )
 
                 # 执行记录表保留输入、输出、状态与耗时，供 `/runs` 查询。
                 connection.execute(
@@ -821,8 +830,8 @@ class RuntimeStore:
                 # 只在新数据库第一次读任务时种入默认列表，不覆盖用户后续编辑。
                 connection.executemany(
                     """
-                    INSERT INTO scheduled_tasks(name, cron, instruction, allow_write, enabled)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO scheduled_tasks(name, cron, instruction, allow_write, allow_external_read, enabled)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     [
                         (
@@ -830,6 +839,7 @@ class RuntimeStore:
                             task["cron"],
                             task["instruction"],
                             int(task["allow_write"]),
+                            int(bool(task.get("allow_external_read", False))),
                             int(task["enabled"]),
                         )
                         for task in defaults
@@ -843,7 +853,7 @@ class RuntimeStore:
 
             # rowid 保留任务首次进入注册表的顺序，方便 UI 保持稳定排序。
             rows = connection.execute(
-                "SELECT name, cron, instruction, allow_write, enabled "
+                "SELECT name, cron, instruction, allow_write, allow_external_read, enabled "
                 "FROM scheduled_tasks ORDER BY rowid"
             ).fetchall()
         # SQLite 的 0/1 整数转换回 Python bool，避免向业务层泄露存储细节。
@@ -853,6 +863,7 @@ class RuntimeStore:
                 "cron": row["cron"],
                 "instruction": row["instruction"],
                 "allow_write": bool(row["allow_write"]),
+                "allow_external_read": bool(row["allow_external_read"]),
                 "enabled": bool(row["enabled"]),
             }
             for row in rows
@@ -862,24 +873,27 @@ class RuntimeStore:
         """插入或覆盖一个任务定义。
 
         参数：
-            task：含 `name`、`cron`、`instruction`、`allow_write`、`enabled` 的字典。
+            task：含 `name`、`cron`、`instruction`、`allow_write`、`allow_external_read`、`enabled` 的字典。
         """
         self.initialize()
         with self._connect() as connection:
             # 以任务名为唯一键；同名 POST 更新已有定义，不生成重复任务。
             connection.execute(
                 """
-                INSERT INTO scheduled_tasks(name, cron, instruction, allow_write, enabled)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO scheduled_tasks(name, cron, instruction, allow_write, allow_external_read, enabled)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(name) DO UPDATE SET
                     cron = excluded.cron,
                     instruction = excluded.instruction,
                     allow_write = excluded.allow_write,
+                    allow_external_read = excluded.allow_external_read,
                     enabled = excluded.enabled
                 """,
                 (
                     task["name"], task["cron"], task["instruction"],
-                    int(task["allow_write"]), int(task["enabled"]),
+                    int(task["allow_write"]),
+                    int(bool(task.get("allow_external_read", False))),
+                    int(task["enabled"]),
                 ),
             )
 

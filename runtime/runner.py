@@ -19,6 +19,7 @@ Agent 调用封装。调度器和 Python 调用方都走这里，保证行为一
 from __future__ import annotations
 
 # uuid：标准库，用来生成随机的会话 ID。
+from contextlib import closing
 import uuid
 import logging
 import time
@@ -105,6 +106,7 @@ def run_task(
     task_name: str | None = None,
     trigger: Trigger = "cli",
     allow_write: bool = False,
+    allow_external_read: bool = False,
     thread_id: str | None = None,
     *,
     cancel_event: threading.Event | None = None,
@@ -161,6 +163,7 @@ def run_task(
         task_name=task_name or instruction[:30],
         trigger=trigger,
         allow_write=allow_write,
+        allow_external_read=allow_external_read,
         notify_channel=RUNTIME.notify_channel,
         cancel_event=cancel_event,
         runtime_store=store,
@@ -226,9 +229,41 @@ def _execute_task(instruction, ctx, config, run_id, resolved_thread_id) -> dict[
         check_cancelled(ctx)
         agent = get_agent()
         check_cancelled(ctx)
-        result = agent.invoke(
-            {"messages": [HumanMessage(content=instruction)]}, config, context=ctx
-        )
+        if callable(getattr(agent, "stream", None)):
+            from runtime.events import StreamNormalizer
+
+            normalizer = StreamNormalizer(run_id)
+            seq = 0
+            result = None
+            stream = agent.stream(
+                {"messages": [HumanMessage(content=instruction)]},
+                config,
+                context=ctx,
+                stream_mode=["messages", "values", "custom"],
+            )
+            with closing(stream):
+                for mode, payload in stream:
+                    check_cancelled(ctx)
+                    if mode == "values":
+                        result = payload
+                        continue
+                    if not recorded:
+                        continue
+                    for event in normalizer.normalize(mode, payload):
+                        if event.type == "model.text":
+                            continue
+                        seq += 1
+                        event.sequence = seq
+                        try:
+                            store.record_run_event(run_id, seq, event.type, event.model_dump())
+                        except Exception:
+                            logger.debug("跳过后台运行事件写入：%s", run_id)
+            if result is None:
+                result = {"messages": []}
+        else:
+            result = agent.invoke(
+                {"messages": [HumanMessage(content=instruction)]}, config, context=ctx
+            )
         check_cancelled(ctx)
         # Agent 跑完后最后一条是 AIMessage（最终回答）。
         output = result["messages"][-1].content

@@ -355,6 +355,7 @@ def decide_tool_permission(
     tool_name: str | None,
     *,
     allow_write: bool,
+    allow_external_read: bool = False,
     execution_mode: str = "standard",
     has_active_plan: bool = False,
     has_plan_authorization: bool = False,
@@ -389,6 +390,8 @@ def decide_tool_permission(
         return "allow"
     if has_plan_authorization:
         return "require_approval"
+    if risk_level == "external_read" and allow_external_read:
+        return "allow"
     # 命令执行不能被旧的整轮 allow_write 绕过：它只在工作台获得本次授权
     # 后才会执行；没有 approval_handler 的入口默认拒绝。
     if risk_level in {"workspace_command", "external_read", "capability_config", "git_write"}:

@@ -96,6 +96,7 @@ const taskNameInput = $("#taskNameInput");
 const taskCronInput = $("#taskCronInput");
 const taskInstructionInput = $("#taskInstructionInput");
 const taskAllowWriteInput = $("#taskAllowWriteInput");
+const taskAllowExternalReadInput = $("#taskAllowExternalReadInput");
 const taskEnabledInput = $("#taskEnabledInput");
 const cancelTaskFormButton = $("#cancelTaskFormButton");
 const tasksList = $("#tasksList");
@@ -300,23 +301,88 @@ function startHistoryRunWatch(run, scope, requestToken) {
     setTaskState("running", `${baseLabel}，完成后将自动刷新结果。`);
   }
 
-  const syncCalls = (calls) => {
-    const toolCalls = Array.isArray(calls) ? calls.filter((c) => c && c.kind === "tool") : [];
-    if (!toolCalls.length) return;
+  let afterSeq = 0;
+  const stepEntries = new Map();
+  const stepOrder = [];
+  let statusHint = "";
+
+  const renderSteps = () => {
+    if (!stepOrder.length) return;
     liveGroup.hidden = false;
-    liveMeta.textContent = `${toolCalls.length} 次工具调用（点击展开）`;
-    const rows = toolCalls.map((c) => {
+    liveDetails.open = true;
+    liveMeta.textContent = `${stepOrder.length} 个步骤`;
+    const rows = stepOrder.map((key) => {
+      const entry = stepEntries.get(key);
       const row = document.createElement("div");
       row.className = "timeline-note";
-      const statusText = c.status === "failed" ? "失败" : (c.status === "succeeded" ? "完成" : String(c.status || "执行中"));
-      const dur = typeof c.duration_ms === "number" ? ` · ${c.duration_ms} ms` : "";
-      row.textContent = `${c.name || "工具"} · ${statusText}${dur}`;
+      const action = formatToolTimelineAction(entry.name, entry.args, entry.state === "running" ? "running" : "done");
+      const statusText = entry.state === "running" ? "执行中…" : (entry.state === "error" ? "失败" : "完成");
+      const dur = typeof entry.duration_ms === "number" ? ` · ${entry.duration_ms} ms` : "";
+      row.textContent = `${action.verb} ${action.target} · ${statusText}${dur}`;
       return row;
     });
     liveList.replaceChildren(...rows);
-    const last = toolCalls[toolCalls.length - 1];
-    if (liveThinkingEl?._textEl && last?.name) {
-      liveThinkingEl._textEl.textContent = `${isSchedule ? "定时任务执行中" : "后台执行中"} · 已完成 ${last.name}`;
+    if (liveThinkingEl?._textEl && statusHint) {
+      liveThinkingEl._textEl.textContent = statusHint;
+    }
+  };
+
+  const syncEvents = (events) => {
+    if (!Array.isArray(events) || !events.length) return false;
+    let changed = false;
+    for (const ev of events) {
+      if (!ev || typeof ev !== "object") continue;
+      if (typeof ev.sequence === "number" && ev.sequence > afterSeq) afterSeq = ev.sequence;
+      if (ev.type === "tool.start") {
+        const key = ev.call_id || `idx-${stepOrder.length}`;
+        if (!stepEntries.has(key)) stepOrder.push(key);
+        stepEntries.set(key, { call_id: key, name: ev.name || "工具", args: ev.args || {}, state: "running" });
+        statusHint = `${isSchedule ? "定时任务执行中" : "后台执行中"} · 正在调用 ${ev.name || "工具"}…`;
+        changed = true;
+      } else if (ev.type === "tool.end" || ev.type === "tool.error") {
+        const key = ev.call_id || `idx-${stepOrder.length}`;
+        const prev = stepEntries.get(key) || { call_id: key, name: ev.name || "工具", args: {} };
+        if (!stepEntries.has(key)) stepOrder.push(key);
+        const failed = ev.type === "tool.error" || ev.ok === false;
+        stepEntries.set(key, {
+          ...prev,
+          name: ev.name || prev.name,
+          state: failed ? "error" : "done",
+          duration_ms: ev.duration_ms,
+        });
+        statusHint = `${isSchedule ? "定时任务执行中" : "后台执行中"} · ${failed ? "失败" : "已完成"} ${ev.name || prev.name}`;
+        changed = true;
+      } else if (ev.type === "todo.updated" && Array.isArray(ev.todos)) {
+        renderExecutionTodos(ev.todos, ev.plan_version, run.run_id);
+      }
+    }
+    if (changed) renderSteps();
+    return changed;
+  };
+
+  const syncCalls = (calls) => {
+    if (!Array.isArray(calls) || !calls.length) return;
+    const toolCalls = calls.filter((c) => c && c.kind === "tool");
+    const modelCalls = calls.filter((c) => c && c.kind === "model");
+    if (!stepOrder.length && toolCalls.length) {
+      toolCalls.forEach((c, idx) => {
+        const key = c.call_id || `call-${idx}`;
+        stepOrder.push(key);
+        stepEntries.set(key, {
+          call_id: key,
+          name: c.name || "工具",
+          args: {},
+          state: c.status === "failed" ? "error" : "done",
+          duration_ms: c.duration_ms,
+        });
+      });
+      const last = toolCalls[toolCalls.length - 1];
+      statusHint = `${isSchedule ? "定时任务执行中" : "后台执行中"} · 已完成 ${last?.name || "工具"}`;
+      renderSteps();
+      return;
+    }
+    if (!stepOrder.length && modelCalls.length && liveThinkingEl?._textEl) {
+      liveThinkingEl._textEl.textContent = `${isSchedule ? "定时任务执行中" : "后台执行中"} · 已完成 ${modelCalls.length} 轮模型思考…`;
     }
   };
 
@@ -327,10 +393,15 @@ function startHistoryRunWatch(run, scope, requestToken) {
       return;
     }
     try {
-      const [resp, callsResp] = await Promise.all([
+      const [resp, eventsResp, callsResp] = await Promise.all([
         serviceFetch(historyPath(`/runs/${encodeURIComponent(run.run_id)}`, scope)),
+        serviceFetch(historyPath(`/runs/${encodeURIComponent(run.run_id)}/events?after_sequence=${afterSeq}`, scope)).catch(() => null),
         serviceFetch(historyPath(`/runs/${encodeURIComponent(run.run_id)}/calls`, scope)).catch(() => null),
       ]);
+      if (eventsResp && eventsResp.ok) {
+        const evData = await eventsResp.json().catch(() => null);
+        if (requestToken === recoveryRequest && evData?.events) syncEvents(evData.events);
+      }
       if (callsResp && callsResp.ok) {
         const calls = await callsResp.json().catch(() => []);
         if (requestToken === recoveryRequest) syncCalls(calls);
@@ -2112,7 +2183,20 @@ async function recoverThread(run, scope = "current") {
       summary.append(title, meta, caret);
       const list = document.createElement("div");
       list.className = "tool-record-list";
-      for (const item of items) {
+      const grouped = [];
+      for (let i = 0; i < items.length; i += 1) {
+        const cur = items[i];
+        const next = items[i + 1];
+        if (cur.role !== "tool" && next && next.role === "tool") {
+          grouped.push({ call: cur, result: next });
+          i += 1;
+        } else if (cur.role === "tool") {
+          grouped.push({ call: null, result: cur });
+        } else {
+          grouped.push({ call: cur, result: null });
+        }
+      }
+      for (const pair of grouped) {
         const entry = document.createElement("details");
         entry.className = "history-tool-item";
         entry.open = false;
@@ -2120,10 +2204,12 @@ async function recoverThread(run, scope = "current") {
         entrySummary.className = "history-tool-summary";
         const roleLabel = document.createElement("span");
         roleLabel.className = "history-tool-role";
-        roleLabel.textContent = item.role === "tool" ? `工具 · ${item.name || "调用"}` : "调用参数";
+        const toolName = pair.result?.name || (String(pair.call?.content || "").match(/^调用工具：([^(]+)/)?.[1] || "调用").trim();
+        roleLabel.textContent = pair.result ? `工具 · ${toolName}` : "调用参数";
         const preview = document.createElement("span");
         preview.className = "history-tool-preview";
-        const firstLine = String(item.content || "").replace(/\s+/g, " ").trim();
+        const previewSource = pair.result?.content || pair.call?.content || "";
+        const firstLine = String(previewSource).replace(/\s+/g, " ").trim();
         preview.textContent = firstLine.length > 72 ? `${firstLine.slice(0, 71)}…` : firstLine;
         const itemCaret = document.createElement("span");
         itemCaret.className = "tool-record-caret";
@@ -2132,7 +2218,11 @@ async function recoverThread(run, scope = "current") {
         entrySummary.append(roleLabel, preview, itemCaret);
         const body = document.createElement("pre");
         body.className = "history-tool-body";
-        body.textContent = item.content || "";
+        if (pair.call && pair.result) {
+          body.textContent = `${pair.call.content || ""}\n\n返回结果：\n${pair.result.content || ""}`;
+        } else {
+          body.textContent = (pair.result?.content || pair.call?.content || "");
+        }
         entry.append(entrySummary, body);
         list.append(entry);
       }
@@ -4547,6 +4637,7 @@ function openTaskFormForEdit(item) {
   taskCronInput.value = item.cron;
   taskInstructionInput.value = item.instruction;
   taskAllowWriteInput.checked = Boolean(item.allow_write);
+  taskAllowExternalReadInput.checked = Boolean(item.allow_external_read);
   taskEnabledInput.checked = Boolean(item.enabled);
   taskForm.hidden = false;
   taskCronInput.focus();
@@ -4627,6 +4718,7 @@ function renderTasksList(tasks, jobs, missed) {
               cron: item.cron,
               instruction: item.instruction,
               allow_write: Boolean(item.allow_write),
+              allow_external_read: Boolean(item.allow_external_read),
               enabled: !item.enabled,
             },
           });
@@ -4735,6 +4827,7 @@ taskForm.addEventListener("submit", async (event) => {
         cron: taskCronInput.value.trim(),
         instruction: taskInstructionInput.value.trim(),
         allow_write: taskAllowWriteInput.checked,
+        allow_external_read: taskAllowExternalReadInput.checked,
         enabled: taskEnabledInput.checked,
       },
     });

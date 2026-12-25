@@ -387,6 +387,7 @@ class EventBridgeMiddleware(AgentMiddleware):
         decision = decide_tool_permission(
             name,
             allow_write=bool(getattr(ctx, "allow_write", False)),
+            allow_external_read=bool(getattr(ctx, "allow_external_read", False)),
             execution_mode=getattr(ctx, "execution_mode", "standard"),
             has_active_plan=scope_ver > 0 or plan_auth is not None,
             has_plan_authorization=plan_auth is not None and not getattr(plan_auth, "revoked", False),

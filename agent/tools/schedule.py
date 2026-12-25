@@ -46,6 +46,7 @@ def list_scheduled_tasks() -> str:
             "cron": task.cron,
             "instruction": task.instruction,
             "allow_write": task.allow_write,
+            "allow_external_read": task.allow_external_read,
             "enabled": task.enabled,
             "next_run": jobs_by_id.get(task.name),
         }
@@ -68,20 +69,22 @@ def save_scheduled_task(
     cron: str,
     instruction: str,
     allow_write: bool = False,
+    allow_external_read: bool = False,
     enabled: bool = True,
     old_name: str = "",
 ) -> str:
     """新建或覆盖阿序的定时任务，并立即同步到调度器。
 
     修改已有任务的部分字段（如只改时间或暂停）推荐优先使用 update_scheduled_task。
-    注意：allow_write 默认为 False（只读执行）。只有任务指令确实需要调用 notify 推送通知
-    或写入工作区文件时，才应设为 True。
+    注意：allow_write 与 allow_external_read 默认为 False。只有任务确实需要写入/推送通知
+    或需要联网抓取网页/搜索时，才应分别设为 True。
 
     Args:
         name: 任务名称（人类可读，同时作为唯一 ID）。
         cron: 标准 5 段 cron 表达式（分 时 日 月 周），如 "0 9 * * *" 表示每天 9:00。
         instruction: 到点时交给阿序执行的自然语言指令。
         allow_write: 是否允许该任务执行写操作或 notify 推送通知，默认 False。
+        allow_external_read: 是否允许该任务调用联网只读工具（fetch_web_page / web_search），默认 False。
         enabled: 是否启用该任务，默认 True。设为 False 可暂停任务而不删除。
         old_name: 重命名已有任务时填写原任务名；新建或原地修改时留空。
     """
@@ -116,6 +119,7 @@ def save_scheduled_task(
         cron=clean_cron,
         instruction=clean_instruction,
         allow_write=bool(allow_write),
+        allow_external_read=bool(allow_external_read),
         enabled=bool(enabled),
     )
     add_task(task)
@@ -128,6 +132,7 @@ def save_scheduled_task(
             "cron": task.cron,
             "timezone": RUNTIME.timezone,
             "allow_write": task.allow_write,
+            "allow_external_read": task.allow_external_read,
             "enabled": task.enabled,
             "synced": bool(RUNTIME.scheduler_enabled),
         },
@@ -141,6 +146,7 @@ def update_scheduled_task(
     cron: str = "",
     instruction: str = "",
     allow_write: bool | None = None,
+    allow_external_read: bool | None = None,
     enabled: bool | None = None,
     new_name: str = "",
 ) -> str:
@@ -151,6 +157,7 @@ def update_scheduled_task(
         cron: 新的标准 5 段 cron 表达式；留空表示不修改。
         instruction: 新的任务指令；留空表示不修改。
         allow_write: 是否允许写操作或 notify 推送；不传表示保持原值。
+        allow_external_read: 是否允许联网抓取网页或搜索；不传表示保持原值。
         enabled: 是否启用；不传表示保持原值。
         new_name: 如需重命名请填新名称；留空表示不改名。
     """
@@ -173,6 +180,7 @@ def update_scheduled_task(
     next_cron = str(cron or "").strip() or existing.cron
     next_instruction = str(instruction or "").strip() or existing.instruction
     next_allow_write = existing.allow_write if allow_write is None else bool(allow_write)
+    next_allow_external_read = existing.allow_external_read if allow_external_read is None else bool(allow_external_read)
     next_enabled = existing.enabled if enabled is None else bool(enabled)
 
     try:
@@ -188,6 +196,7 @@ def update_scheduled_task(
         cron=next_cron,
         instruction=next_instruction,
         allow_write=next_allow_write,
+        allow_external_read=next_allow_external_read,
         enabled=next_enabled,
     )
     add_task(updated)
@@ -200,6 +209,7 @@ def update_scheduled_task(
             "cron": updated.cron,
             "timezone": RUNTIME.timezone,
             "allow_write": updated.allow_write,
+            "allow_external_read": updated.allow_external_read,
             "enabled": updated.enabled,
             "synced": bool(RUNTIME.scheduler_enabled),
         },

@@ -603,3 +603,28 @@ def test_scheduler_execute_creates_new_thread_each_run(tmp_path, monkeypatch):
     assert seen_threads[1].startswith("cron-daily-digest-")
     assert seen_threads[0] != seen_threads[1]
 
+
+def test_run_task_records_stream_events(tmp_path, monkeypatch):
+    """run_task 在 agent 支持 stream 时应持久化 tool.start / tool.end 供后台进度展示。"""
+    from langchain_core.messages import AIMessage
+    from runtime import runner as runner_mod
+    from runtime.storage import RuntimeStore
+
+    store = RuntimeStore(tmp_path / "runtime.sqlite3")
+    monkeypatch.setattr(runner_mod, "get_runtime_store", lambda: store)
+
+    class StreamingFakeAgent:
+        def stream(self, _inputs, _config, *, context=None, stream_mode=None):
+            yield ("custom", {"type": "tool.start", "name": "fetch_web_page", "call_id": "c1", "args": {"url": "https://example.com"}})
+            yield ("custom", {"type": "tool.end", "name": "fetch_web_page", "call_id": "c1", "ok": True, "duration_ms": 120})
+            yield ("values", {"messages": [AIMessage(content="完成抓取")]})
+
+    monkeypatch.setattr(runner_mod, "get_agent", lambda: StreamingFakeAgent())
+
+    result = runner_mod.run_task(instruction="抓取网页", trigger="schedule", thread_id="cron-test-1")
+    events = store.list_run_events(result["run_id"], after_sequence=0)
+    assert events is not None
+    assert [e["type"] for e in events] == ["tool.start", "tool.end"]
+    assert events[0]["name"] == "fetch_web_page"
+    assert events[1]["duration_ms"] == 120
+

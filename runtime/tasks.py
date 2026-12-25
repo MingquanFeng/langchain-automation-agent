@@ -87,6 +87,7 @@ class ScheduledTask:
     # 需要 notify 推送通知时必须显式设成 True，
     # 因为 notify 属于写工具。
     allow_write: bool = False
+    allow_external_read: bool = False
 
     # --------------------------------------------------------
     # 1.5 启用开关
@@ -145,6 +146,7 @@ def configure_persistence(store: Any) -> None:
             "cron": task.cron,
             "instruction": task.instruction,
             "allow_write": task.allow_write,
+            "allow_external_read": task.allow_external_read,
             "enabled": task.enabled,
         }
         for task in TASKS
@@ -156,6 +158,7 @@ def configure_persistence(store: Any) -> None:
             cron=row["cron"],
             instruction=row["instruction"],
             allow_write=row["allow_write"],
+            allow_external_read=bool(row.get("allow_external_read", False)),
             enabled=row["enabled"],
         )
         for row in rows
@@ -202,6 +205,7 @@ def add_task(task: ScheduledTask) -> None:
             "cron": task.cron,
             "instruction": task.instruction,
             "allow_write": task.allow_write,
+            "allow_external_read": task.allow_external_read,
             "enabled": task.enabled,
         })
     _registry[task.name] = task
