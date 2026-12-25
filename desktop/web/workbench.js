@@ -1540,10 +1540,10 @@ function renderSidebarThread(session) {
   return item;
 }
 
-async function loadSidebarThreads({ reset = true } = {}) {
+async function loadSidebarThreads({ reset = true, silent = false } = {}) {
   const request = ++sidebarRequest;
   if (reset) sidebarThreadLimit = SIDEBAR_INITIAL_THREADS;
-  sidebarThreadStatus.textContent = "正在加载会话…";
+  if (!silent) sidebarThreadStatus.textContent = "正在加载会话…";
   try {
     const response = await serviceFetch(`/threads?limit=${sidebarThreadLimit + 1}&offset=0`);
     if (!response.ok) throw await apiError(response, "读取会话列表失败");
@@ -1567,10 +1567,56 @@ async function loadSidebarThreads({ reset = true } = {}) {
       }
     }
   } catch (error) {
-    if (request !== sidebarRequest) return;
+    if (request !== sidebarRequest || silent) return;
     sidebarThreadList.replaceChildren();
     sidebarThreadStatus.textContent = error.message;
     if (sidebarThreadExpandButton) sidebarThreadExpandButton.hidden = true;
+  }
+}
+
+let sidebarSyncTimer = null;
+let lastSidebarRunsSig = "";
+
+async function syncBackgroundRunsToSidebar() {
+  if ((typeof document !== "undefined" && document.hidden) || !serviceOrigin) return;
+  try {
+    const resp = await serviceFetch(historyPath("/runs?limit=10&offset=0", "current"));
+    if (!resp.ok) return;
+    const runs = await resp.json();
+    if (!Array.isArray(runs)) return;
+    const nextRunning = new Set();
+    for (const r of runs) {
+      if (r && r.status === "running" && r.thread_id) nextRunning.add(r.thread_id);
+    }
+    if (activeRunId && threadId) nextRunning.add(threadId);
+    const sig = runs.slice(0, 6).map((r) => `${r.run_id || ""}:${r.status || ""}`).join("|");
+    const runningChanged = nextRunning.size !== runningThreadIds.size
+      || [...nextRunning].some((id) => !runningThreadIds.has(id));
+    if (runningChanged || (lastSidebarRunsSig && sig !== lastSidebarRunsSig)) {
+      runningThreadIds.clear();
+      for (const id of nextRunning) runningThreadIds.add(id);
+      lastSidebarRunsSig = sig;
+      void loadSidebarThreads({ reset: false, silent: true });
+    } else if (!lastSidebarRunsSig) {
+      lastSidebarRunsSig = sig;
+      if (nextRunning.size) {
+        for (const id of nextRunning) runningThreadIds.add(id);
+        void loadSidebarThreads({ reset: false, silent: true });
+      }
+    }
+  } catch {
+    // 后台轮询静默忽略瞬时异常。
+  }
+}
+
+function startSidebarBackgroundSync() {
+  if (sidebarSyncTimer || typeof setInterval !== "function") return;
+  void syncBackgroundRunsToSidebar();
+  sidebarSyncTimer = setInterval(() => { void syncBackgroundRunsToSidebar(); }, 5000);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) void syncBackgroundRunsToSidebar();
+    });
   }
 }
 
@@ -3908,6 +3954,7 @@ function connect() {
       void loadModelPresets();
       void recoverInterruptedRepairs();
       void restoreActiveBackgroundRuns(currentSocket);
+      startSidebarBackgroundSync();
       resolve(currentSocket);
     }, { once: true });
     currentSocket.addEventListener("error", () => {
